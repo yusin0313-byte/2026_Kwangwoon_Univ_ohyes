@@ -1,0 +1,44 @@
+{
+  "policy_id": "lecture_auto_open",
+  "description": "강의실 입장 시 강의 자료 자동 열기",
+  "target": {
+    "type": "directory",
+    "path": "/home/user/CAAFS/test/test1"
+  },
+  "action": {
+    "type": "open",
+    "program": "evince"
+  },
+  "conditions": {
+    "operator": "AND",
+    "rules": [
+      {
+        "type": "time",
+        "start": "09:00",
+        "end": "18:00",
+        "days": ["MON", "WED", "FRI"]
+      },
+      {
+        "type": "process",
+        "match": "extension",
+        "value": ".pdf"
+      },
+      {
+        "type": "location",
+        "method": "wifi",
+        "ssid_list": ["Classroom-WiFi", "Univ-5G"]
+      },
+      {
+        "type": "location",
+        "method": "gps",
+        "latitude": 37.5665,
+        "longitude": 126.9780,
+        "radius_meters": 100
+      },
+      {
+        "type": "bluetooth",
+        "device_name": "ClassroomBeacon-101"
+      }
+    ]
+  }
+}
