@@ -4,13 +4,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/*opendir, readdir, closedir to read the list from the policy path*/
 #include <dirent.h>
 
 
 
+/*about the trigger*/
 typedef struct
 {
-    char time[10];
+    char time[10];/*00:00~23:59*/
     char days[7][4]; /*["MON", "TUE", "WED",]*/
     char date[11]; /*2026-04-11*/
 
@@ -20,6 +23,7 @@ typedef struct
     char bt_device[64]; /*blue tooth dev*/
 
 }Rule;
+
 
 typedef struct
 {
@@ -38,6 +42,7 @@ typedef struct
     
 }policy;
 
+/*===외부에서 사용 할 함수들이 있다면 밑에 작성===*/
 
 
 
