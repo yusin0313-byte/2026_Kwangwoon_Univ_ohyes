@@ -1,6 +1,19 @@
-CC=gcc
-monitor: context_monitor.c
-	$(CC) context_monitor.c  -o context_monitor 
+CC:=gcc
+CFLAGS := -Wall -Iinclude
+
+SRCS := src/context_monitor.c 
+
+OBJS := $(SRCS:.c=.o)
+
+TARGET := context_monitor
+
+all: $(TARGET)
+
+$(TARGET): $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS)
+
+%.o:%.c
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 clean:
-	rm -f *.o context_monitor
+	rm -f $(OBJS) $(TARGET)
