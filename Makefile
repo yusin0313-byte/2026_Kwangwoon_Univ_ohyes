@@ -1,7 +1,8 @@
 CC:=gcc
 CFLAGS := -Wall -Iinclude
 
-SRCS := src/context_monitor.c 
+SRCS := src/context_monitor.c \
+		src/cJSON.c
 
 OBJS := $(SRCS:.c=.o)
 
