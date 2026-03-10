@@ -2,14 +2,17 @@
 {
   "policy_id": "office_hours_restrict",
   "description": "업무 시간 외 회사 문서 접근 차단",
-  "target": {
+  "target": 
+  {
     "type": "directory",
     "path": "/home/user/CAAFS/test/test2"
   },
-  "action": {
+  "action": 
+  {
     "type": "deny"
   },
-  "conditions": {
+  "conditions": 
+  {
     "operator": "OR",
     "rules": [
       {

@@ -7,7 +7,7 @@
 
 /*opendir, readdir, closedir to read the list from the policy path*/
 #include <dirent.h>
-
+#include <cJSON.h>
 
 
 /*about the trigger*/
