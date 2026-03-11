@@ -1,9 +1,7 @@
 #define _DEFAULT_SOURCE /*DT_REG를 감싼 dirent.h의 __USE_MISC 매크로를 활성화:gemini*/
 #include "context_monitor.h"
 
-#define POLICY_PATH "/home/user/CAAFS/json_folder"
-#define MAX_POLICIES 64 /*임시 value*/
-#define MAX_PATH_LENGTH 256 /*임시 value*/
+#define EXAMPLE_SOCK_NAME "example_sock.sock" /*.sock 는 없어도 됨*/
 
 policy policies[MAX_POLICIES]={'\0',};
 
@@ -15,7 +13,7 @@ int monitor_init()
 {
     memset(policies,0,sizeof(policies)); /*init the 정책배열*/
     
-    /*=======reading policies=======*/
+    /*======================= reading policies =======================*/
     /*open dir to read the policy files list*/
     POLICY_DIR = opendir(POLICY_PATH);
     if(POLICY_DIR == NULL){printf("[MONITOR] opendir failed.\n"); return 1;}
@@ -33,7 +31,7 @@ int monitor_init()
         }
         printf("[MONITOR] init: read file %s\n",dent->d_name);
 
-        /*========parsing json========*/
+        /*======================== parsing json ========================*/
         /*make some path*/
         char temp_path[MAX_PATH_LENGTH]= {'\0',};
         snprintf(temp_path,sizeof(temp_path),"%s/%s",POLICY_PATH,dent->d_name);/*하드코딩 주의*/
@@ -73,16 +71,39 @@ int monitor_init()
         if(cJSON_IsString(end))
         {
             fprintf(stdout,"end time : %s\n",end->valuestring);
-
         }
-
         /*free cJSON*/
         cJSON_Delete(json_root);
 
     }
 
-
     return 0;
+}
+
+/*mk dir for sock and clean sock files if already exist, 유닉스는 소켓 생성 시 기존 파일이 있다면 에러남.*/
+int set_sock_env(const char* cwd)
+{
+    char* temp = strdup(cwd);
+    dirname(temp); /*상위dir's path, CAAFS/src*/
+    dirname(temp); /*상위dir's path, CAAFS*/
+    strcat(temp,"/sock");
+    
+    /*make dir for sock & check existence of socket file and directory*/
+    if((mkdir(temp,0755) != 0) && (errno != EEXIST))
+    { fprintf(stderr,"[SOCKENV] mkdir failed.\n"); perror(errno); exit(1);}
+    else if(errno == EEXIST) /*이미 socket file 있는 경우는 삭제*/
+    {
+        /*소켓 파일 이름들 넣기, 이미 존재하는 소켓 파일 삭제*/
+        strcat(temp,"/");
+        strcat(temp,EXAMPLE_SOCK_NAME); /*지우고 싶은 소켓 파일*/
+        if(unlink(temp))
+        {fprintf(stderr,"[SOCKENV] unlink failed.\n"); perror(errno); exit(1);}
+        dirname(temp); /*다시 부모 경로로 만듦*/
+    }
+
+
+    free(temp);
+
 }
 
 /*end of the contxt_monitor*/
@@ -94,9 +115,48 @@ void monitor_destroy()
 
 int main()
 {
+    /*===================== init monitor ======================*/
     if(monitor_init() == 1) return 1;
     
-    printf("testing\n");
+    char* cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
+    fprintf(stdout,"CWD: %s\n",cwd);
+    if(cwd == NULL) { fprintf(stderr,"[MAIN] getcwd failed.\n"); return 1;}
+
+    /*================ unix socket communication ==============*/
+    /*소켓용 환경 만들기*/
+    if(set_sock_env(cwd) != 0)
+    { fprintf(stderr,"[MAIN] set_sock_env failed.\n"); return 1;}
+
+    /*소켓 만들기*/
+    /*fd 생성*/
+    int example_socket = socket(PF_FILE,SOCK_DGRAM,0); /*연결 유지해야하면 SOCK_STREAM*/
+    
+    /*binding*/
+    struct sockaddr_un addr;
+    addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
+    char* sock_path = strdup(cwd);
+    dirname(sock_path);
+    dirname(sock_path);
+    strcat(sock_path,"/sock");
+    strcat(sock_path,"/");
+    strcat(sock_path,EXAMPLE_SOCK_NAME);
+    strcpy(addr.sun_path,sock_path); /*set socket path*/
+
+    bind(example_socket,(struct sockaddr*)&addr,sizeof(addr));
+
+    /*waiting, 실제로는 epoll로 대기. 지금은 그냥 대기*/
+    char sock_buff[MAX_POLICY_LENGTH] = {'\0',};
+    recvfrom(example_socket, sock_buff, sizeof(sock_buff), 0, NULL, NULL);
+
+
+    
+    // int fd_epoll = epoll_create(EPOLL_SIZE);
+    // if(fd_epoll== -1){ printf("[MAIN] epoll creation Failed.\n"); return 1;}
+
+
+
+    free(cwd);
+    monitor_destroy();
     return 0;
 
 }
