@@ -83,11 +83,11 @@ int monitor_init()
 /*mk dir for sock and clean sock files if already exist, 유닉스는 소켓 생성 시 기존 파일이 있다면 에러남.*/
 int set_sock_env(const char* cwd)
 {
-    char* temp = strdup(cwd);
-    dirname(temp); /*상위dir's path, CAAFS/src*/
-    dirname(temp); /*상위dir's path, CAAFS*/
+    char* temp = strdup(cwd); /*CAAFS's path*/
     strcat(temp,"/sock");
     
+    fprintf(stdout,"[SOCKENV] temp dir : %s\n",temp);
+
     /*make dir for sock & check existence of socket file and directory*/
     if((mkdir(temp,0755) != 0) && (errno != EEXIST))
     { fprintf(stderr,"[SOCKENV] mkdir failed.\n"); perror(errno); exit(1);}
@@ -96,7 +96,7 @@ int set_sock_env(const char* cwd)
         /*소켓 파일 이름들 넣기, 이미 존재하는 소켓 파일 삭제*/
         strcat(temp,"/");
         strcat(temp,EXAMPLE_SOCK_NAME); /*지우고 싶은 소켓 파일*/
-        if(unlink(temp))
+        if(unlink(temp)&& errno != ENOENT)
         {fprintf(stderr,"[SOCKENV] unlink failed.\n"); perror(errno); exit(1);}
         dirname(temp); /*다시 부모 경로로 만듦*/
     }
@@ -127,6 +127,13 @@ int main()
     if(set_sock_env(cwd) != 0)
     { fprintf(stderr,"[MAIN] set_sock_env failed.\n"); return 1;}
 
+    /* 경로 생성*/
+    char* sock_path = strdup(cwd);
+    strcat(sock_path,"/sock");
+    strcat(sock_path,"/");
+    strcat(sock_path,EXAMPLE_SOCK_NAME);
+
+    fprintf(stdout,"sock_path: %s\n",sock_path);
     /*소켓 만들기*/
     /*fd 생성*/
     int example_socket = socket(PF_FILE,SOCK_DGRAM,0); /*연결 유지해야하면 SOCK_STREAM*/
@@ -134,13 +141,9 @@ int main()
     /*binding*/
     struct sockaddr_un addr;
     addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
-    char* sock_path = strdup(cwd);
-    dirname(sock_path);
-    dirname(sock_path);
-    strcat(sock_path,"/sock");
-    strcat(sock_path,"/");
-    strcat(sock_path,EXAMPLE_SOCK_NAME);
+    
     strcpy(addr.sun_path,sock_path); /*set socket path*/
+    free(sock_path);
 
     bind(example_socket,(struct sockaddr*)&addr,sizeof(addr));
 
@@ -148,13 +151,14 @@ int main()
     char sock_buff[MAX_POLICY_LENGTH] = {'\0',};
     recvfrom(example_socket, sock_buff, sizeof(sock_buff), 0, NULL, NULL);
 
+    fprintf(stdout,"sock buff :%s\n",sock_buff);
 
     
     // int fd_epoll = epoll_create(EPOLL_SIZE);
     // if(fd_epoll== -1){ printf("[MAIN] epoll creation Failed.\n"); return 1;}
 
 
-
+    close(example_socket);
     free(cwd);
     monitor_destroy();
     return 0;

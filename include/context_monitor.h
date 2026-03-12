@@ -9,7 +9,7 @@
 /*opendir, readdir, closedir to read the list from the policy path*/
 #include <dirent.h>
 /*json parser (from github)*/
-#include <cJSON.h>
+#include "cJSON.h"
 
 /*감지기에서 오는 값 확인*/
 #include <sys/epoll.h>
