@@ -22,7 +22,7 @@ int main()
     struct sockaddr_un addr = { .sun_family = AF_UNIX};
     strcpy(addr.sun_path,sock_path);
     
-    fprinf(stdout,"sending message :: %s\n",sample_string);
+    fprintf(stdout,"sending message :: %s\n",sample_string);
     sendto(sock_fd,sample_string,strlen(sample_string)+1,NULL,(struct sockaddr*)&addr,sizeof(addr));
     
 

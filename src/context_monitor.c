@@ -149,13 +149,55 @@ int main()
 
     /*waiting, 실제로는 epoll로 대기. 지금은 그냥 대기*/
     char sock_buff[MAX_POLICY_LENGTH] = {'\0',};
-    recvfrom(example_socket, sock_buff, sizeof(sock_buff), 0, NULL, NULL);
-
-    fprintf(stdout,"sock buff :%s\n",sock_buff);
-
     
-    // int fd_epoll = epoll_create(EPOLL_SIZE);
-    // if(fd_epoll== -1){ printf("[MAIN] epoll creation Failed.\n"); return 1;}
+    
+    
+    /* =============== epoll ===================*/
+
+
+    int fd_epoll = epoll_create(1024);
+    if(fd_epoll== -1){ printf("[MAIN] epoll creation Failed.\n"); return 1;}
+
+
+    /*감시 할 이벤트 설정*/
+    struct epoll_event event; 
+    event.events = EPOLLIN;
+    event.data.fd = example_socket;
+    /*이벤트 등록*/
+    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,example_socket,&event); 
+
+
+
+    struct epoll_event events[10]; /*발생한 이벤트들을 담을 대기열*/
+    // while(){} /*계속 돌면서 대기*/
+    
+    /*이벤트 처리하는 동안 온 이벤트는 최대 10개 담을 수 있음, 즉각 반응*/
+    int event_cnt = 0; /* 그동안 온 이벤트 수*/
+    event_cnt = epoll_wait(fd_epoll, events, 10, -1); /*-1 == 무한대기*/
+    if(event_cnt == -1) { fprintf(stderr,"[EPOLL] epoll_wait failed.\n"); return 1;}
+    
+    for (size_t i = 0; i < event_cnt; i++)
+    {
+        /*이벤트 구분*/
+        
+        if(events[i].data.fd == example_socket)/*특정 소켓에서 온 이벤트라면*/
+        {
+            /*이벤트 처리*/
+            
+            /*epoll은 알려주기만 하고 실제 데이터는 받아와야함.*/
+            recvfrom(example_socket, sock_buff, sizeof(sock_buff), 0, NULL, NULL);
+            fprintf(stdout,"sock buff :%s\n",sock_buff);
+        }
+        else/*그 외에서 온 입력이라면*/
+        {
+            fprintf(stderr,"[EPOLL] unidentified err.\n");
+
+        }
+    }
+    
+    /*while끝*/
+
+
 
 
     close(example_socket);
