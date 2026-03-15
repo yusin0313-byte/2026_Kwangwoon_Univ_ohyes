@@ -36,38 +36,43 @@
  * - They list files recorded in the runtime log/history.
  */
 
+// 파일 사용 기록
 typedef struct UsageStat {
-    char relpath[PATH_MAX];
-    unsigned long access_count;
-    time_t last_access;
-    time_t last_write;
+    char relpath[PATH_MAX]; //
+    unsigned long access_count; // 접근 횟수
+    time_t last_access; // 마지막으로 읽거나 연 시간
+    time_t last_write; // 마지막으로 수정한 시간
     struct UsageStat *next;
 } UsageStat;
 
 typedef struct {
-    char root[PATH_MAX];
-    char log_path[PATH_MAX];
-    pthread_mutex_t lock;
-    UsageStat *stats;
+    char root[PATH_MAX]; // 실제 디렉토리 경로
+    char log_path[PATH_MAX]; // 로그 파일 경로
+    pthread_mutex_t lock; // ??
+    UsageStat *stats; // 파일 사용 통계 연결리스트 시작점 ??
 } ContextFS;
 
-static const char *VRECENT = "/__recent__";
-static const char *VFREQ   = "/__frequent__";
+static const char *VRECENT = "/__recent__"; // 최근한 접근 파일
+static const char *VFREQ   = "/__frequent__"; // 자주 접근한 파일
 
-static ContextFS g_ctx;
+static ContextFS g_ctx; // 전역 ?
 
+// 문자열이 특정 접두사로 시작하는지 검사
 static int starts_with(const char *s, const char *prefix) {
     return strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
+// 경로 검사?
 static int is_virtual_root(const char *path) {
     return strcmp(path, VRECENT) == 0 || strcmp(path, VFREQ) == 0;
 }
 
+// 가상 디렉토리 내부 파일인지 검사
 static int is_under_virtual(const char *path) {
     return starts_with(path, "/__recent__/") || starts_with(path, "/__frequent__/");
 }
 
+// 보이는 경로를 실제 backing 디렉토리 경로로 변경
 static const char *virtual_child_to_rel(const char *path) {
     if (starts_with(path, "/__recent__/")) return path + strlen("/__recent__/");
     if (starts_with(path, "/__frequent__/")) return path + strlen("/__frequent__/");
