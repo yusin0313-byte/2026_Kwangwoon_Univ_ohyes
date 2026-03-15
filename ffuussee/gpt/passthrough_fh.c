@@ -1,4 +1,8 @@
 // passthrough_fh.c 기반
+// 기록되는 로그 - open, read, write, rename, unlink, mkdir, getattr, readdir
+// 수집되는 패턴 - open, write, readdir, unlink, rename
+// 특정 파일 탐색기에서 숨김
+// 더미 파일 생성 및 읽기 구현
 
 #define FUSE_USE_VERSION 31
 
