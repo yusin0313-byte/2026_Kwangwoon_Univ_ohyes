@@ -46,9 +46,20 @@ int main()
     /*전송 메세지 작성 및 전송*/
     char msg[256] = {'\0',};
     strcpy(msg,"message from bt_detector");
-    sendto(example_socket,&msg,sizeof(msg),0,(struct sockaddr*)&addr,sizeof(addr));
+    // sendto(example_socket,&msg,sizeof(msg),0,(struct sockaddr*)&addr,sizeof(addr));
 
     free(cwd);
+
+    FILE* fp_bt = popen("bluetoothctl -- scan on","r");
+
+    if(fp_bt == NULL) {fprintf(stderr,"popen bluetoothctl failed.\n"); return 1;}
+
+    char buffer[256] = {'\0',};
+    while(fgets(buffer,sizeof(buffer),fp_bt))
+    {
+        fprintf(stdout,"fgets:: %s\n",buffer);
+
+    }
 
     return 0;
 
