@@ -26,6 +26,7 @@ int main()
 
     /* 경로 생성*/
     char* sock_path = strdup(cwd);
+    dirname(sock_path);
     strcat(sock_path,"/sock");
     strcat(sock_path,"/");
     strcat(sock_path,EXAMPLE_SOCK_NAME);
