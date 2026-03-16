@@ -2,6 +2,7 @@ CC:=gcc
 CFLAGS := -Wall -I../include
 
 SRCS := sock_test.c \
+		bt_detector.c \
 		../src/cJSON.c
 
 OBJS := sock_test.o

@@ -2,8 +2,7 @@ CC:=gcc
 CFLAGS := -Wall -Iinclude
 
 SRCS := src/context_monitor.c \
-		src/cJSON.c \
-		src/bluetooth_detector.c
+		src/cJSON.c 
 
 OBJS := $(SRCS:.c=.o)
 
