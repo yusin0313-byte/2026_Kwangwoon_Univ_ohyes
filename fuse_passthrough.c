@@ -1,6 +1,9 @@
 // 1차 추가
 // init, getattr, opendir, readdir, mkdir, rmdir, create, unlink, rename, open, read, write, chmod
 
+// 2차 추가
+// destroy, release 추가 및 로깅 추가
+
 #define FUSE_USE_VERSION 31
 #include <fuse.h>
 #include <stdio.h>
@@ -12,112 +15,331 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <limits.h>
+#include <stdarg.h>
+#include <time.h>
+
+// 원본 디렉토리
+// 지정할 수 있게 구현 후 추후 변수로 변경해야함
+static const char *rootdir = "/tmp";
+
+// 가상 경로를 실제 경로로 바꾸는 함수
+static void make_fullpath(char fullpath[PATH_MAX], const char *path)
+{
+    snprintf(fullpath, PATH_MAX, "%s%s", rootdir, path);
+}
+
+// 로그 함수
+// 출력 형태 : 시간, pid, 명령어, 경로, 결과값
+static void write_log(const char *fmt, ...)
+{
+    FILE *fp = fopen("fuse_log.txt", "a");
+    if (!fp) return;
+
+    time_t now = time(NULL);
+    struct tm "tm_info = localtime(&now);
+    pid_t pid = getpid();
+
+    if (tm_info)
+    {
+        fprintf(fp, "[%04d-%02d-%02d %02d:%02d:%02d] pid = %d ", tm_info->tm_year + 1900, tm_info->tm_mon + 1, tm_info->tm_mday, tm_info->tm_hour, tm_info->tm_min, tm_info->tm_sec, pid);
+    }
+    else
+    {
+        fprintf(fp, "[time_error] pid=%d ", pid);
+    }
+
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(fp, fmt, ap);
+    va_end(ap);
+
+    fprintf(fp, "\n");
+    fclose(fp);
+}
+
+// 성공 or 실패 로그용 보조 함수
+static void log_result(const char *op, const char *path, int result)
+{
+    if (result < 0)
+    {
+        write_log("op=%s path=%s result=%d errno=%d msg=%s", op, path, result, -result, strerror(-result));
+    }
+    else
+    {
+        write_log("op=%s path=%s result=%d", op, path, result);
+    }
+}
+
 static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
     (void) conn;
     (void) cfg;
+
+    write_log("op=init path=/ result=0"); // 로깅
     return NULL;
+}
+
+static void caf_destroy(void *private_data)
+{
+    (void)private_data;
+    write_log("op=destroy path=/ result=0");
 }
 
 static int caf_getattr(const char *path, struct stat *stbuf, struct fuse_file_info *fi)
 {
-    (void) path;
     (void) fi;
-    
-    memset(stbuf, 0, sizeof(struct stat));
-    return 0;
+
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = lstat(fullpath, stbuf);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    log_result("getattr", path, res);
+    return res;
 }
 
 static int caf_opendir(const char *path, struct fuse_file_info *fi)
 {
-    (void) path;
     (void) fi;
+
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    DIR *dp = opendir(fullpath);
+    if (!dp)
+    {
+        int res = -errno;
+        log result("opendir", path, res);
+        return res;
+    }
+
+    closedir(dp);
+    log_result("opendir", path, 0);
     return 0;
 }
 
 static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t offset, struct fuse_file_info *fi, enum fuse_readdir_flags flags)
 {
-    (void) path;
-    (void) buf;
-    (void) filler;
     (void) offset;
     (void) fi;
     (void) flags;
+
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    DIR *dp = opendir(fullpath);
+    if (!dp)
+    {
+        int res = -errno;
+        log_result("readdir", path, res);
+        return res;
+    }
+
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL)
+    {
+        struct stat st;
+        memset(&st, 0, sizeof(struct stat));
+        st.st_ino = de->d_ino;
+        st.st_mode = de->d_type << 12;
+
+        if (filler(buf, de->d_name, &st, 0, 0))
+            break;
+    }
+
+    closedir(dp);
+    log_result("readdir", path, 0);
     return 0;
 }
 
 static int caf_mkdir(const char *path, mode_t mode)
 {
-    (void) path;
-    (void) mode;
-    return 0;
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = mkdir(fullpath, mode);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    write_log("op=mkdir path=%s mode=%o result=%d", path, mode, res);
+    return res;
 }
 
 static int caf_rmdir(const char *path)
 {
-    (void) path;
-    return 0;
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = rmdir(fullpath);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    log_result("rmdir", path, res);
+    return res;
 }
 
 static int caf_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
-    (void) path;
-    (void) mode;
-    (void) fi;
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int fd = open(fullpath, fi->flags, mode);
+    if (fd == -1)
+    {
+        int res = -errno;
+        write_log("op=create path=%s flags=%d mode=%o result=%d errno=%d msg=%s", path, fi->flags, mode, res, -res, strerror(-res));
+        return res;
+    }
+
+    fi->fh = fd;
+    write_log("op=create path=%s flags=%d mode=%o result=0", path, fi->flags, mode);
     return 0;
 }
 
 static int caf_unlink(const char *path)
 {
-    (void) path;
-    return 0;
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = unlink(fullpath);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    log_result("unlink", path, res);
+    return res;
 }
 
 static int caf_rename(const char *from, const char *to, unsigned int flags)
 {
-    (void) from;
-    (void) to;
-    (void) flags;
-    return 0;
+    if (flags != 0)
+    {
+        int res = -EINVAL;
+        write_log("op=rename from=%s to=%s flags=%u result=%d errno=%d msg=%s", from, to, flags, res, -res, strerror(-res));
+        return res;
+    }
+
+    char full_from[PATH_MAX];
+    char full_to[PATH_MAX];
+    make_fullpath(full_from, from);
+    make_fullpath(full_to, to);
+
+    int res = rename(full_from, full_to);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+    if (res < 0)
+    {
+        write_log("op=rename from=%s to=%s flags=%u result=%d errno=%d msg=%s", from, to, flags, res, -res, strerror(-res));
+    }
+    else
+    {
+        write_log("op=rename from=%s to=%s flags=%u result=0", from, to, flags);
+    }    
+    
+    return res;
 }
 
 static int caf_open(const char *path, struct fuse_file_info *fi)
 {
-    (void) path;
-    (void) fi;
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int fd = open(fullpath, fi->flags);
+    if (fd == -1)
+    {
+        int res = -errno;
+        write_log("op=open path=%s flags=%d result=%d errno=%d msg=%s", path, fi->flags, res, -res, strerror(-res));
+        return res;
+    }
+
+    fi->fh = fd;
+    write_log("op=open path=%s flags=%d result=0", path, fi->flags);
     return 0;
 }
 
 static int caf_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
 {
-    (void) path;
-    (void) buf;
-    (void) size;
-    (void) offset;
-    (void) fi;
-    return 0;
+    int fd = (int)fi->fh;
+    int res = pread(fd, buf, size, offset);
+    if (res == -1)
+    {
+        res = -errno;
+        write_log("op=read path=%s size=%zu offset=%ld result=%d errno=%d msg=%s", path, size, (long)offset, res, -res, strerror(-res));
+        return res;
+    }
+    write_log("op=read path=%s size=%zu offset=%ld result=%d", path, size, (long)offset, res);
+    return res;
 }
 
 static int caf_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
 {
-    (void) path;
-    (void) buf;
-    (void) size;
-    (void) offset;
-    (void) fi;
-    return 0;
+    (void)buf;
+
+    int fd = (int)fi->fh;
+    int res = pwrite(fd, buf, size, offset);
+    if (res == -1)
+    {
+        res = -errno;
+        write_log("op=write path=%s size=%zu offset=%ld result=%d errno=%d msg=%s", path, size, (long)offset, res, -res, strerror(-res));
+        return res;
+    }
+
+    write_log("op=write path=%s size=%zu offset=%ld result=%d", path, size, (long)offset, res);
+    return res;
 }
 
 static int caf_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
-    (void) path;
-    (void) mode;
-    (void) fi;
-    return 0;
+
+    (void)fi;
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = chmod(fullpath, mode);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    if (res < 0)
+    {
+        write_log("op=chmod path=%s mode=%o result=%d errno=%d msg=%s", path, mode, res, -res, strerror(-res));
+    }
+    else
+    {
+        write_log("op=chmod path=%s mode=%o result=0", path, mode);
+    }
+
+    return res;
 }
 
-static const struct fuse_operations ops = {
+static int caf_release(const char *path, struct fuse_file_info *fi)
+{
+    int res = close((int)fi->fh);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    log_result("release", path, res);
+    return res;
+}
+
+static const struct fuse_operations caf_oper = {
     .init            = caf_init,
+    .destroy         = caf_destroy,
     .getattr         = caf_getattr,
     .opendir         = caf_opendir,
     .readdir         = caf_readdir,
@@ -129,10 +351,11 @@ static const struct fuse_operations ops = {
     .open            = caf_open,
     .read            = caf_read,
     .write           = caf_write,
-    .chmod           = caf_chmod
+    .chmod           = caf_chmod,
+    .release         = caf_release
 };
 
 int main(int argc, char *argv[])
 {
-  return fuse_main(argc, argv, &ops, NULL);
+  return fuse_main(argc, argv, &caf_oper, NULL);
 }
