@@ -15,15 +15,16 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include <limits.h>
+#include <limits.h> // PATH_MAX
 #include <stdarg.h>
 #include <time.h>
+#include <sys/types.h>
 
 // 원본 디렉토리
 // 지정할 수 있게 구현 후 추후 변수로 변경해야함
-static const char *rootdir = "/tmp";
+static const char *rootdir = "/tmp/fuse_root";
 
-// 가상 경로를 실제 경로로 바꾸는 함수
+// 가상 경로(마운트 지점)를 실제 경로로 바꾸는 함수
 static void make_fullpath(char fullpath[PATH_MAX], const char *path)
 {
     snprintf(fullpath, PATH_MAX, "%s%s", rootdir, path);
@@ -37,7 +38,7 @@ static void write_log(const char *fmt, ...)
     if (!fp) return;
 
     time_t now = time(NULL);
-    struct tm "tm_info = localtime(&now);
+    struct tm *tm_info = localtime(&now);
     pid_t pid = getpid();
 
     if (tm_info)
@@ -114,7 +115,7 @@ static int caf_opendir(const char *path, struct fuse_file_info *fi)
     if (!dp)
     {
         int res = -errno;
-        log result("opendir", path, res);
+        log_result("opendir", path, res);
         return res;
     }
 
@@ -271,33 +272,31 @@ static int caf_open(const char *path, struct fuse_file_info *fi)
 
 static int caf_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
 {
-    int fd = (int)fi->fh;
-    int res = pread(fd, buf, size, offset);
+    int fd = (int) fi->fh;
+    ssize_t res = pread(fd, buf, size, offset);
     if (res == -1)
     {
-        res = -errno;
-        write_log("op=read path=%s size=%zu offset=%ld result=%d errno=%d msg=%s", path, size, (long)offset, res, -res, strerror(-res));
-        return res;
+        int err = -errno;
+        write_log("op=read path=%s size=%zu offset=%ld result=%d errno=%d msg=%s", path, size, (long)offset, err, -err, strerror(-err));
+        return err;
     }
-    write_log("op=read path=%s size=%zu offset=%ld result=%d", path, size, (long)offset, res);
-    return res;
+    write_log("op=read path=%s size=%zu offset=%ld result=%zd", path, size, (long)offset, res);
+    return (int)res;
 }
 
 static int caf_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
 {
-    (void)buf;
-
-    int fd = (int)fi->fh;
-    int res = pwrite(fd, buf, size, offset);
+    int fd = (int) fi->fh;
+    ssize_t res = pwrite(fd, buf, size, offset);
     if (res == -1)
     {
-        res = -errno;
-        write_log("op=write path=%s size=%zu offset=%ld result=%d errno=%d msg=%s", path, size, (long)offset, res, -res, strerror(-res));
-        return res;
+        int err = -errno;
+        write_log("op=write path=%s size=%zu offset=%ld result=%d errno=%d msg=%s", path, size, (long)offset, err, -err, strerror(-err));
+        return err;
     }
 
-    write_log("op=write path=%s size=%zu offset=%ld result=%d", path, size, (long)offset, res);
-    return res;
+    write_log("op=write path=%s size=%zu offset=%ld result=%zd", path, size, (long)offset, res);
+    return (int)res;
 }
 
 static int caf_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
@@ -327,7 +326,7 @@ static int caf_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
 
 static int caf_release(const char *path, struct fuse_file_info *fi)
 {
-    int res = close((int)fi->fh);
+    int res = close((int) fi->fh);
     if (res == -1)
         res = -errno;
     else
@@ -357,5 +356,6 @@ static const struct fuse_operations caf_oper = {
 
 int main(int argc, char *argv[])
 {
-  return fuse_main(argc, argv, &caf_oper, NULL);
+    umask(0);
+    return fuse_main(argc, argv, &caf_oper, NULL);
 }
