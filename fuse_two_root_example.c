@@ -1,4 +1,4 @@
-// 마운트 포인트 지정 이후 두 개의 원본 디렉토리를 10초마다 교차로 활성화
+// 마운트 포인트 지정 이후 두 개의 원본 디렉토리를 10초마다 교차로 활성화하는 예제
 
 #define FUSE_USE_VERSION 31
 #include <fuse.h>
@@ -18,18 +18,17 @@
 #include <stdint.h>
 
 
-// 원본 디렉토리
+// 원본 디렉토리 2개
 static const char *rootdir_a = "/tmp/fuse_root_a";
 static const char *rootdir_b = "/tmp/fuse_root_b";
 
-// 마운트 시작 시각 저장하는 변수
+// 마운트 시작 시각
 static time_t mount_start_time;
 
+// 10초 단위로 활성 원본 디렉토리 선택
 static const char *get_active_rootdir(void)
 {
   time_t now = time(NULL);
-
-  // 10초 단위로 선택
   time_t elapsed = now - mount_start_time;
   long slot = elapsed / 10;
 
@@ -40,10 +39,16 @@ static const char *get_active_rootdir(void)
 }
 
 // 가상 경로(마운트 지점)를 실제 경로로 바꾸는 함수
-static void make_fullpath(char fullpath[PATH_MAX], const char *path)
+// static void make_fullpath(char fullpath[PATH_MAX], const char *path)
+// {
+//     const char *active_root = get_active_rootdir();
+//     snprintf(fullpath, PATH_MAX, "%s%s", active_root, path);
+// }
+
+// 특정 root 기준으로 실제 경로 생성
+static void make_fullpath_with_root(char fullpath[PATH_MAX], const char *root, const char *path)
 {
-    const char *active_root = get_active_rootdir();
-    snprintf(fullpath, PATH_MAX, "%s%s", active_root, path);
+    snprintf(fullpath, PATH_MAX, "%s%s", root, path);
 }
 
 // 로그 함수
@@ -76,15 +81,15 @@ static void write_log(const char *fmt, ...)
 }
 
 // 성공 or 실패 로그용 보조 함수
-static void log_result(const char *op, const char *path, int result)
+static void log_result(const char *root, const char *op, const char *path, int result)
 {
     if (result < 0)
     {
-        write_log("op=%s path=%s result=%d errno=%d msg=%s", op, path, result, -result, strerror(-result));
+        write_log("root=%s op=%s path=%s result=%d errno=%d msg=%s", root, op, path, result, -result, strerror(-result));
     }
     else
     {
-        write_log("op=%s path=%s result=%d", op, path, result);
+        write_log("root=%s op=%s path=%s result=%d", root, op, path, result);
     }
 }
 
@@ -94,20 +99,20 @@ static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     (void) cfg;
 
     mount_start_time = time(NULL);
-    write_log("op=init path=/ result=0"); // 로깅
+    write_log("root=%s op=init path=/ result=0", get_active_rootdir()); // 로깅
     return NULL;
 }
 
 static void caf_destroy(void *private_data)
 {
     (void)private_data;
-    write_log("op=destroy path=/ result=0");
+    write_log("root=%s op=destroy path=/ result=0", get_active_rootdir());
 }
 
 static int caf_getattr(const char *path, struct stat *stbuf, struct fuse_file_info *fi)
 {
     (void) fi;
-
+    const char *active_root = get_active_rootdir();
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
@@ -117,16 +122,18 @@ static int caf_getattr(const char *path, struct stat *stbuf, struct fuse_file_in
     else
         res = 0;
 
-    log_result("getattr", path, res);
+    log_result(active_root, "getattr", path, res);
     return res;
 }
 
 static int caf_opendir(const char *path, struct fuse_file_info *fi)
 {
     (void) fi;
-
+  
+    
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
+  
 
     DIR *dp = opendir(fullpath);
     if (!dp)
