@@ -8,6 +8,7 @@
 #include <semaphore.h>
 #include <sys/mman.h>
 #include <signal.h>
+#include <fcntl.h>
 
 /*문맥 구조체->contetx_monitor.h 에 있음*/
 

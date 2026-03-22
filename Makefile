@@ -8,7 +8,7 @@ LDFLAGS2 = -L/usr/lib/x86_64-linux-gnu -lfuse3 -lpthread -lrt
 MYFUSE= `pkg-config fuse3 --cflags --libs`
 
 SRCS := src/context_monitor.c \
-		src/cJSON.c 
+		src/cJSON.c \
 
 SRCS_FUSE := src/fuse_passthrough.c
 

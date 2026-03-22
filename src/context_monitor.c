@@ -133,6 +133,9 @@ void shm_update(Rule* new_context)
 {
     sem_wait(shm_sema);
     memcpy(shm_context,new_context,sizeof(*shm_context));
+    fprintf(stdout,"=========\n%s, %s, %s, %s,\n=========\n", \
+        shm_context->date,shm_context->time,shm_context->days,shm_context->prog);
+    
     sem_post(shm_sema);
 
 }
@@ -183,9 +186,12 @@ int main()
     /*================ shared mem ===============*/
     shm_init();
     
-    Rule current_context; /*현재 문맥 담을 구조체,공유 메모리 업데이트 겸용*/
+    Rule current_context; /*새 문맥 담을 구조체,공유 메모리 업데이트 겸용*/
     memset(&current_context,0,sizeof(Rule));
-
+    strcpy(current_context.date,"2026-03-22");
+    strcpy(current_context.time,"19:09");
+    strcpy(current_context.days[0],"SUN");
+    strcpy(current_context.prog,"testing shm_mem");
     
     /* =============== epoll ===================*/
 
@@ -224,8 +230,11 @@ int main()
                 /* 실제 데이터는 받아오기*/
                 recvfrom(example_socket, sock_buff, sizeof(sock_buff), 0, NULL, NULL);
                 fprintf(stdout,"sock buff :%s\n",sock_buff);
-
                 
+                /*copy to 전달용 문맥구조체*/
+                strcpy(current_context.prog,sock_buff);
+                /*update shared context*/
+                shm_update(&current_context);
 
             }
             else/*그 외에서 온 입력이라면*/

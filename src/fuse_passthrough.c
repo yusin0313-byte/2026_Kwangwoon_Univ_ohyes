@@ -112,6 +112,9 @@ static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     (void) conn;
     (void) cfg;
 
+    mkdir(rootdir,0666);
+
+    shm_attach(); // 공유메모리 시작
     write_log("op=init path=/ result=0"); // 로깅
     return NULL;
 }
@@ -190,6 +193,13 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
 
     closedir(dp);
     log_result("readdir", path, 0);
+
+    /*공유메모리 테스트*/
+    Rule temp;
+    temp=shm_read();
+    fprintf(stdout,"=========\n%s, %s, %s, %s,\n=========\n",temp.date,temp.time,temp.days,temp.prog);
+
+
     return 0;
 }
 
