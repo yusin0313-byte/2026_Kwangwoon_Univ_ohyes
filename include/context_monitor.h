@@ -22,6 +22,7 @@
 #include <libgen.h> /*path 조작이 쉬움, dirname*/
 #include <sys/stat.h> /*mkdir */
 
+
 /*================================= values settings ==================================*/
 #define POLICY_PATH "/home/user/CAAFS/json_folder" /*임시 value*/
 #define MAX_POLICIES 64 /*임시 value*/

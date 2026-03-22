@@ -20,6 +20,41 @@
 #include <time.h>
 #include <sys/types.h>
 
+#include "shm_context.h"
+#include "context_monitor.h"
+
+#define PATH_MAX 1024
+
+/*공유 메모리용 전역 변수*/
+static Rule* shm_context;
+static sem_t* shm_sema;
+
+/*공유 메모리 연결*/
+void shm_attach()
+{
+    int fd_shm = shm_open(SHM_NAME,O_RDONLY,0600);
+
+    /*읽기 전용으로 매핑*/
+    shm_context=mmap(NULL,sizeof(Rule),PROT_READ,MAP_SHARED,fd_shm,0);
+
+    /*이미 존재하는 세마포어 연결*/
+    shm_sema = sem_open(SEM_NAME,0);
+
+    close(fd_shm);
+
+}
+
+Rule shm_read()
+{
+    Rule temp_context;
+    sem_wait(shm_sema);
+    temp_context = *shm_context;
+    sem_post(shm_sema);
+    return temp_context;
+
+}
+
+
 // 원본 디렉토리
 // 지정할 수 있게 구현 후 추후 변수로 변경해야함
 static const char *rootdir = "/tmp/fuse_root";

@@ -1,5 +1,6 @@
 #define _DEFAULT_SOURCE /*DT_REG를 감싼 dirent.h의 __USE_MISC 매크로를 활성화:gemini*/
 #include "context_monitor.h"
+#include "shm_context.h"
 
 #define EXAMPLE_SOCK_NAME "example_sock.sock" /*.sock 는 없어도 됨*/
 
@@ -25,7 +26,7 @@ int monitor_init()
     {
         /*자기 자신, 부모 폴더 스킵*/
         if (strcmp(dent->d_name, ".") == 0 || strcmp(dent->d_name, "..") == 0) continue;   
-        if((dent->d_type) =! DT_REG) /*파일이 아니라면*/
+        if((dent->d_type) != DT_REG) /*파일이 아니라면*/
         {
             continue;
         }
@@ -106,6 +107,36 @@ int set_sock_env(const char* cwd)
 
 }
 
+
+static Rule* shm_context;
+static sem_t* shm_sema;
+
+void shm_init()
+{
+    /*================ shared mem ===============*/
+    fprintf(stdout,"shm settings.\n");
+    int fd_shm = shm_open(SHM_NAME,O_CREAT | O_RDWR, 0600);
+    /*memory 공간 확보*/
+    ftruncate(fd_shm,sizeof(Rule));
+
+    /*공유 메모리를 이 프로세스 주소공간에 매핑, 변경 사항이 다른 프로세스에도 즉시 반영*/
+    shm_context = mmap(NULL,sizeof(Rule),PROT_READ|PROT_WRITE, MAP_SHARED,fd_shm,0);
+    memset(shm_context,0,sizeof(Rule));
+
+    /*make semaphore, 1: "unlocked"*/
+    shm_sema = sem_open(SEM_NAME,O_CREAT,0600, 1);
+
+    close(fd_shm);
+}
+
+void shm_update(Rule* new_context)
+{
+    sem_wait(shm_sema);
+    memcpy(shm_context,new_context,sizeof(*shm_context));
+    sem_post(shm_sema);
+
+}
+
 /*end of the contxt_monitor*/
 void monitor_destroy()
 {
@@ -147,10 +178,14 @@ int main()
 
     bind(example_socket,(struct sockaddr*)&addr,sizeof(addr));
 
-    /*waiting, 실제로는 epoll로 대기. 지금은 그냥 대기*/
     char sock_buff[MAX_POLICY_LENGTH] = {'\0',};
+
+    /*================ shared mem ===============*/
+    shm_init();
     
-    
+    Rule current_context; /*현재 문맥 담을 구조체,공유 메모리 업데이트 겸용*/
+    memset(&current_context,0,sizeof(Rule));
+
     
     /* =============== epoll ===================*/
 
@@ -160,41 +195,46 @@ int main()
 
 
     /*감시 할 이벤트 설정*/
-    struct epoll_event event; 
-    event.events = EPOLLIN;
-    event.data.fd = example_socket;
+    struct epoll_event event[10]; 
+    event[0].events = EPOLLIN;
+    event[0].data.fd = example_socket;
     /*이벤트 등록*/
-    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,example_socket,&event); 
+    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,example_socket,&event[0]); 
 
 
 
     struct epoll_event events[10]; /*발생한 이벤트들을 담을 대기열*/
-    // while(){} /*계속 돌면서 대기*/
-    
-    /*이벤트 처리하는 동안 온 이벤트는 최대 10개 담을 수 있음, 즉각 반응*/
-    int event_cnt = 0; /* 그동안 온 이벤트 수*/
-    event_cnt = epoll_wait(fd_epoll, events, 10, -1); /*-1 == 무한대기*/
-    if(event_cnt == -1) { fprintf(stderr,"[EPOLL] epoll_wait failed.\n"); return 1;}
-    
-    for (size_t i = 0; i < event_cnt; i++)
+    /*계속 돌면서 감지기에서 이벤트 오기를 대기*/
+    while(1)
     {
-        /*이벤트 구분*/
-        
-        if(events[i].data.fd == example_socket)/*특정 소켓에서 온 이벤트라면*/
-        {
-            /*이벤트 처리*/
-            
-            /*epoll은 알려주기만 하고 실제 데이터는 받아와야함.*/
-            recvfrom(example_socket, sock_buff, sizeof(sock_buff), 0, NULL, NULL);
-            fprintf(stdout,"sock buff :%s\n",sock_buff);
-        }
-        else/*그 외에서 온 입력이라면*/
-        {
-            fprintf(stderr,"[EPOLL] unidentified err.\n");
-
-        }
-    }
+        /*이벤트 처리하는 동안 온 이벤트는 최대 10개 담을 수 있음, 즉각 반응*/
+        int event_cnt = 0; /* 그동안 온 이벤트 수*/
+        event_cnt = epoll_wait(fd_epoll, events, 10, -1); /*-1 == 무한대기*/
+        if(event_cnt == -1) { fprintf(stderr,"[EPOLL] epoll_wait failed.\n"); return 1;}
     
+        for (size_t i = 0; i < event_cnt; i++)
+        {
+            /*이벤트 구분*/
+            
+            if(events[i].data.fd == example_socket)/*특정 소켓에서 온 이벤트라면*/
+            {
+                /*이벤트 처리*/
+                
+                /*epoll은 알려주기만 함*/
+                /* 실제 데이터는 받아오기*/
+                recvfrom(example_socket, sock_buff, sizeof(sock_buff), 0, NULL, NULL);
+                fprintf(stdout,"sock buff :%s\n",sock_buff);
+
+                
+
+            }
+            else/*그 외에서 온 입력이라면*/
+            {
+                fprintf(stderr,"[EPOLL] unidentified err.\n");
+            }
+        }
+    
+    }   
     /*while끝*/
 
 
