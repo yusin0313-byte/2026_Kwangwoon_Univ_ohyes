@@ -50,7 +50,7 @@ static void make_fullpath(char fullpath[PATH_MAX], const char *path)
 // 로그 함수
 static void write_log(const char *fmt, ...)
 {
-    FILE *fp = fopen("fuse_log.txt", "a");
+    FILE *fp = fopen("/tmp/fuse_log.txt", "a"); // 위치 추후 변경 예정
     if (!fp) return;
 
     time_t now = time(NULL);
