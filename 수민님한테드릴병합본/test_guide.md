@@ -20,3 +20,5 @@ echo "hello B" > /tmp/fuse_root_b/b.txt
 4. 실행 ./myfs /tmp/mnt -f
 
 5. 파일 탐색기나 ls /tmp/mnt로 확인하면 10초마다 보이는 파일 바뀜
+
+6. 로깅은 /tmp/fuse_log.txt 에서 확인 가능
