@@ -1,0 +1,20 @@
+{
+  "policies": [
+    {
+      "rule_id": "5",
+      "priority": 46,
+      "description": "운동 모드",
+      "context_conditions": {
+        "time_after": 5,
+        "time_before": 7
+      },
+      "target_filters": {
+        "target_path": "/hjbhjbhj",
+        "extension_in": [
+          ".pdf"
+        ]
+      },
+      "action": "read_only"
+    }
+  ]
+}
