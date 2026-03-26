@@ -197,7 +197,7 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
     /*공유메모리 테스트*/
     Rule temp;
     temp=shm_read();
-    fprintf(stdout,"=========\n%s, %s, %s, %s,\n=========\n",temp.date,temp.time,temp.days,temp.prog);
+    fprintf(stdout,"=========\n%s, %s, %s, %s\n=========\n",temp.date,temp.time,temp.days,temp.prog);
 
 
     return 0;

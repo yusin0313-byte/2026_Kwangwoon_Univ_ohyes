@@ -46,7 +46,7 @@ int monitor_init()
         long size = ftell(tmp_fp);
         rewind(tmp_fp);
 
-        fprintf(stdout,"%ld\n",size);
+        fprintf(stdout,"size of buffer: %ld\n",size);
         
         /* read the whole content of json file*/
         char* buff_json = malloc(size+1);
