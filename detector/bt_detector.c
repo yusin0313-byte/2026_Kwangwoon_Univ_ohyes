@@ -15,7 +15,7 @@
 
 #define EXAMPLE_SOCK_NAME "example_sock.sock" /*.sock 는 없어도 됨*/
 
-
+#define TARGET_ID "AB:AB:CD:CD:E0:E0" /*찾으려는 장치의 id*/
 
 
 int main()
@@ -57,7 +57,18 @@ int main()
     char buffer[256] = {'\0',};
     while(fgets(buffer,sizeof(buffer),fp_bt))
     {
-        fprintf(stdout,"fgets:: %s\n",buffer);
+        /*ANSI 로 색 넣어서 출력함. 일반 문자열로는 안됨*/
+        if(strstr(buffer,"NEW")|| strstr(buffer,"DEL"))
+        {
+            fprintf(stdout,"fgets:: %s\n",buffer);
+            fflush(stdout);
+        }
+        /*블루투스 비콘 찾으면 전달*/
+        if(strstr(buffer,TARGET_ID))
+        {
+            strcpy(msg,buffer);
+            sendto(example_socket,&msg,sizeof(msg),0,(struct sockaddr*)&addr,sizeof(addr));
+        }
 
     }
 

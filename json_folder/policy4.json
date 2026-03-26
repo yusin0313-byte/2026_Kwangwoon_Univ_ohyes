@@ -1,0 +1,44 @@
+{
+  "policies": [
+    {
+      "rule_id": "hide_secret_txt_daytime",
+      "priority": 100,
+      "description": "주간 업무 시간 중 비밀 텍스트 파일 숨김",
+      "context_conditions": {
+        "time_after": 9,
+        "time_before": 18
+      },
+      "target_filters": {
+        "target_path": "/",
+        "extension_in": [".txt"],
+        "keyword_in": ["secret"]
+      },
+      "action": "hide"
+    },
+    {
+      "rule_id": "deny_work_dir_in_office",
+      "priority": 90,
+      "description": "사무실 와이파이 연결 시 work 폴더 접근 제한",
+      "context_conditions": {
+        "wifi_in": ["Office_5G"]
+      },
+      "target_filters": {
+        "target_path": "/work"
+      },
+      "action": "deny"
+    },
+    {
+      "rule_id": "readonly_mp4_low_battery",
+      "priority": 80,
+      "description": "배터리 부족 시 영상 파일 읽기 전용으로 변경",
+      "context_conditions": {
+        "battery_below": 20
+      },
+      "target_filters": {
+        "target_path": "/",
+        "extension_in": [".mp4"]
+      },
+      "action": "read_only"
+    }
+  ]
+}
