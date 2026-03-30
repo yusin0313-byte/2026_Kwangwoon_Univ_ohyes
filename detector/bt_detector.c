@@ -41,6 +41,8 @@ int main()
 
     free(cwd);
 
+    /*연결된 장치가 광고 패킷을 계속 내보내는 경우라면
+    연결된 장치도 감지가 가능함*/
     FILE* fp_bt = popen("bluetoothctl -- scan on","r");
 
     if(fp_bt == NULL) 
