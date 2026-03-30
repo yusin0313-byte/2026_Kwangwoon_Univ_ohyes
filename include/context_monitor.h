@@ -8,20 +8,9 @@
 
 /*opendir, readdir, closedir to read the list from the policy path*/
 #include <dirent.h>
-/*json parser (from github)*/
-#include "cJSON.h"
 
 /*감지기에서 오는 값 확인*/
 #include <sys/epoll.h>
-
-/*소켓용*/
-#include <sys/socket.h> /*소켓 통신*/
-#include <sys/un.h> /*Unix Domain socket(host 내부 프로세스 간 통신용) 주소 구조체 정의용*/
-#include <unistd.h> /*fd 해제, 소켓 파일 삭제 close,unlink*/
-
-#include <libgen.h> /*path 조작이 쉬움, dirname*/
-#include <sys/stat.h> /*mkdir */
-
 
 /*================================= values settings ==================================*/
 #define POLICY_PATH "/home/user/CAAFS/json_folder" /*임시 value*/
@@ -30,7 +19,6 @@
 #define MAX_PATH_LENGTH 256 /*임시 value*/
 
 #define EPOLL_SIZE 50 /*임시 value*/
-
 
 /*================================= structure settings ==================================*/
 

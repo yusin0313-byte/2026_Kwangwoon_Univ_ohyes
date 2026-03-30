@@ -5,17 +5,8 @@
 
 #include <ctype.h> /* isalpha (ANSI제거용)*/
 
-/*소켓용*/
-#include <sys/socket.h> /*소켓 통신*/
-#include <sys/un.h> /*Unix Domain socket(host 내부 프로세스 간 통신용) 주소 구조체 정의용*/
-#include <unistd.h> /*fd 해제, 소켓 파일 삭제 close,unlink*/
+#include "caafs_socket.h"
 
-#include <libgen.h> /*path 조작이 쉬움, dirname*/
-#include <sys/stat.h> /*mkdir */
-
-#define EXAMPLE_SOCK_NAME "example_sock.sock" /*.sock 는 없어도 됨*/
-
-#define TARGET_ID "AB:AB:CD:CD:E0:E0" /*찾으려는 장치의 id*/
 
 
 int main()
@@ -29,12 +20,12 @@ int main()
     dirname(sock_path);
     strcat(sock_path,"/sock");
     strcat(sock_path,"/");
-    strcat(sock_path,EXAMPLE_SOCK_NAME);
+    strcat(sock_path,MONITOR_SOCKET);
 
-    fprintf(stdout,"sock_path: %s\n",sock_path);
+    fprintf(stdout,"bt's sock_path: %s\n",sock_path);
     /*소켓 만들기*/
     /*fd 생성*/
-    int example_socket = socket(AF_UNIX,SOCK_DGRAM,0); 
+    int monitor_socket = socket(AF_UNIX,SOCK_DGRAM,0); 
     
     /*목적지 설정*/
     struct sockaddr_un addr;
@@ -46,13 +37,18 @@ int main()
     /*전송 메세지 작성 및 전송*/
     char msg[256] = {'\0',};
     strcpy(msg,"message from bt_detector");
-    // sendto(example_socket,&msg,sizeof(msg),0,(struct sockaddr*)&addr,sizeof(addr));
+    // sendto(monitor_socket,&msg,sizeof(msg),0,(struct sockaddr*)&addr,sizeof(addr));
 
     free(cwd);
 
     FILE* fp_bt = popen("bluetoothctl -- scan on","r");
 
-    if(fp_bt == NULL) {fprintf(stderr,"popen bluetoothctl failed.\n"); return 1;}
+    if(fp_bt == NULL) 
+    {
+        fprintf(stderr,"popen bluetoothctl failed.\n"); 
+        sendto(monitor_socket,&msg,sizeof(msg),0,(struct sockaddr*)&addr,sizeof(addr));
+        return 1;
+    }
 
     char buffer[256] = {'\0',};
     while(fgets(buffer,sizeof(buffer),fp_bt))
@@ -64,10 +60,11 @@ int main()
             fflush(stdout);
         }
         /*블루투스 비콘 찾으면 전달*/
-        if(strstr(buffer,TARGET_ID))
+        if(strstr(buffer,TARGET_ID) && (strstr(buffer,"NEW")|| strstr(buffer,"DEL")))
         {
             strcpy(msg,buffer);
-            sendto(example_socket,&msg,sizeof(msg),0,(struct sockaddr*)&addr,sizeof(addr));
+            sendto(monitor_socket,&msg,sizeof(msg),0,(struct sockaddr*)&addr,sizeof(addr));
+            // strcpy(msg,buffer);
         }
 
     }

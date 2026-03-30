@@ -21,7 +21,7 @@ TARGET_FUSE := fuse_caafs
 all: $(TARGET) $(TARGET_FUSE)
 
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS1)
+	$(CC) -fsanitize=address -g $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS1)
 
 $(TARGET_FUSE): $(OBJS_FUSE)
 	$(CC) $(CFLAGS) $(MYFUSE) -o $@ $(OBJS_FUSE) $(LDFLAGS2)
