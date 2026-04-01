@@ -8,6 +8,8 @@
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <time.h>
+#include <dirent.h>
+#include <unistd.h>
 
 /* 루트 디렉토리 */
 static const char *rootdir = "/tmp/real";
@@ -30,7 +32,7 @@ int check_battery()
     FILE *fp = fopen("/tmp/context/battery_state.txt", "r");
     if (fp == NULL) {
         perror("[BATTERY] fopen");
-        return 0;   // 못 읽으면 일단 false 처리
+        return 0;
     }
 
     int battery = -1;
@@ -105,15 +107,17 @@ static int my_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     return 0;
 }
 
-/* 🔥 핵심: open에서 정책 판단 */
+/* open에서 정책 판단 */
 static int my_open(const char *path, struct fuse_file_info *fi)
 {
+    (void)fi;
+
     char fullpath[512];
     char policy[100];
 
     make_fullpath(fullpath, path);
 
-    int ret = getxattr(fullpath, "user.policy", policy, sizeof(policy));
+    int ret = getxattr(fullpath, "user.policy", policy, sizeof(policy) - 1);
 
     if (ret == -1) {
         printf("[POLICY] 없음 → deny\n");
@@ -137,6 +141,8 @@ static int my_open(const char *path, struct fuse_file_info *fi)
 static int my_read(const char *path, char *buf, size_t size, off_t offset,
                    struct fuse_file_info *fi)
 {
+    (void)fi;
+
     char fullpath[512];
     int fd;
     int res;
