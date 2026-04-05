@@ -17,7 +17,11 @@ int aggregator_init()
     return 0;
 }
 
-/*mk dir for sock and clean sock files if already exist, 유닉스는 소켓 생성 시 기존 파일이 있다면 에러남.*/
+/*=========================== socket dgram =================================*/
+
+
+/*mk dir for sock and clean sock files if already exist, 
+유닉스는 소켓 생성 시 기존 파일이 있다면 에러남.*/
 int set_sock_env(const char* cwd)
 {
     char* temp = malloc(MAX_PATH_LENGTH);
@@ -29,7 +33,8 @@ int set_sock_env(const char* cwd)
     /*make dir for sock & check existence of socket file and directory*/
     if((mkdir(temp,0755) != 0) && (errno != EEXIST))
     { fprintf(stderr,"[SOCKENV] mkdir failed.\n"); perror(errno); exit(1);}
-    else if(errno == EEXIST) /*이미 socket file 있는 경우는 삭제*/
+    /*이미 socket file 있는 경우는 삭제*/
+    else if(errno == EEXIST) 
     {
         /*소켓 파일 이름들 넣기, 이미 존재하는 소켓 파일 삭제*/
         strcat(temp,"/");
@@ -42,8 +47,9 @@ int set_sock_env(const char* cwd)
     free(temp);
 }
 
-
-static Rule* shm_context;
+/*=========================== shared mem =================================*/
+// static Rule* shm_context;
+static BTDevice* shm_context_bt;
 static sem_t* shm_sema;
 
 void shm_init()
@@ -51,12 +57,14 @@ void shm_init()
     /*================ shared mem ===============*/
     fprintf(stdout,"shm settings.\n");
     int fd_shm = shm_open(SHM_NAME,O_CREAT | O_RDWR, 0600);
+
+    size_t shm_size = sizeof(BTDevice)*MAX_BT_DEVICE;
     /*memory 공간 확보*/
-    ftruncate(fd_shm,sizeof(Rule));
+    ftruncate(fd_shm,shm_size);
 
     /*공유 메모리를 이 프로세스 주소공간에 매핑, 변경 사항이 다른 프로세스에도 즉시 반영*/
-    shm_context = mmap(NULL,sizeof(Rule),PROT_READ|PROT_WRITE, MAP_SHARED,fd_shm,0);
-    memset(shm_context,0,sizeof(Rule));
+    shm_context_bt = mmap(NULL,shm_size,PROT_READ|PROT_WRITE, MAP_SHARED,fd_shm,0);
+    memset(shm_context_bt,0,shm_size);
 
     /*make semaphore, 1: "unlocked"*/
     shm_sema = sem_open(SEM_NAME,O_CREAT,0600, 1);
@@ -66,16 +74,25 @@ void shm_init()
 
 }
 
-void shm_update(Rule* new_context)
+void shm_update(BTDevice* new_context_bt)
 {
+    /*lock SEMA*/
     sem_wait(shm_sema);
-    memcpy(shm_context,new_context,sizeof(*shm_context));
-    fprintf(stdout,"updated shared memory::\n");
-    fprintf(stdout,"=========\n%s, %s, %s, %s,\n=========\n", \
-        shm_context->date,shm_context->time,shm_context->days,shm_context->prog);
+    memcpy(shm_context_bt,new_context_bt,sizeof(BTDevice)*MAX_BT_DEVICE);
     
-    sem_post(shm_sema);
-
+    fprintf(stdout,"shared mem updated.\n");
+    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    for (size_t i = 0; i < MAX_BT_DEVICE; i++)
+    {
+        if(new_context_bt[i].rssi == 0) break;
+        fprintf(stdout,"MAC: %s, RSSI: %d\n", \
+                        shm_context_bt[i].mac,shm_context_bt[i].rssi);
+        
+        
+    }
+    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    
+    sem_post(shm_sema); /*unlock SEMA*/
 }
 
 /*end of the contxt_aggregator*/
@@ -84,6 +101,9 @@ void aggregator_destroy()
     printf("[AGGREGATOR] Ended.\n");
     return;
 };
+
+
+/*=========================== main =================================*/
 
 int main()
 {
@@ -174,6 +194,8 @@ int main()
                     fprintf(stdout, "MAC: %s, RSSI: %d\n",buf[i].mac,buf[i].rssi);
                 }
 
+                shm_update(buf);
+
             }
             else/*그 외에서 온 입력이라면*/
             {
@@ -182,7 +204,6 @@ int main()
         }
     
     }   
-    /*while끝*/
 
 
 

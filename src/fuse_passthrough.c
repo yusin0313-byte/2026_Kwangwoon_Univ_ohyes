@@ -22,11 +22,14 @@
 
 #include "shm_context.h"
 #include "context_aggregator.h"
+#include "caafs_struct.h"
 
 #define PATH_MAX 1024
 
+/*=========================== shared mem =================================*/
+
 /*공유 메모리용 전역 변수*/
-static Rule* shm_context;
+static BTDevice* shm_context;
 static sem_t* shm_sema;
 
 /*공유 메모리 연결*/
@@ -35,7 +38,7 @@ void shm_attach()
     int fd_shm = shm_open(SHM_NAME,O_RDONLY,0600);
 
     /*읽기 전용으로 매핑*/
-    shm_context=mmap(NULL,sizeof(Rule),PROT_READ,MAP_SHARED,fd_shm,0);
+    shm_context=mmap(NULL,sizeof(BTDevice)*MAX_BT_DEVICE,PROT_READ,MAP_SHARED,fd_shm,0);
 
     /*이미 존재하는 세마포어 연결*/
     shm_sema = sem_open(SEM_NAME,0);
@@ -44,16 +47,17 @@ void shm_attach()
 
 }
 
-Rule shm_read()
+BTDevice* shm_read()
 {
-    Rule temp_context;
+    BTDevice* temp_context;
     sem_wait(shm_sema);
-    temp_context = *shm_context;
+    temp_context = shm_context;
     sem_post(shm_sema);
     return temp_context;
 
 }
 
+/*=========================== FUSE =================================*/
 
 // 원본 디렉토리
 // 지정할 수 있게 구현 후 추후 변수로 변경해야함
@@ -195,10 +199,18 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
     log_result("readdir", path, 0);
 
     /*공유메모리 테스트*/
-    Rule temp;
-    temp=shm_read();
-    fprintf(stdout,"=========\n%s, %s, %s, %s\n=========\n",temp.date,temp.time,temp.days,temp.prog);
-
+    BTDevice* context_bt;
+    context_bt = shm_read();
+    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    for (size_t i = 0; i < MAX_BT_DEVICE; i++)
+    {
+        if(context_bt[i].rssi == 0) break;
+        fprintf(stdout,"MAC: %s, RSSI: %d\n", \
+                        context_bt[i].mac,context_bt[i].rssi);
+        
+        
+    }
+    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
 
     return 0;
 }

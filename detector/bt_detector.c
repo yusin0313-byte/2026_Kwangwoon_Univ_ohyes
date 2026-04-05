@@ -9,11 +9,6 @@
 
 #include "caafs_struct.h" /*BTDevice*/
 
-/*탐색 및 저장용*/
-
-#define MAX_DEVICE 256
-#define EXPIRE_SEC 60
-#define RSSI_THRESHOLD -80
 
 /* socket for sending data*/
 int aggregator_sock_fd = -1;
@@ -110,7 +105,7 @@ void update_device(const gchar * mac, gint16 rssi)
     
     /*신규 장치라면 */
 
-    if(table_size<MAX_DEVICE)
+    if(table_size<MAX_BT_DEVICE)
     {
         snprintf(table[table_size].mac,sizeof(table[0].mac),"%s",mac);
         table[table_size].rssi = rssi;
