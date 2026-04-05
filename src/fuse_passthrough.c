@@ -21,7 +21,7 @@
 #include <sys/types.h>
 
 #include "shm_context.h"
-#include "context_monitor.h"
+#include "context_aggregator.h"
 
 #define PATH_MAX 1024
 

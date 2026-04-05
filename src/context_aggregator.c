@@ -1,7 +1,8 @@
 #define _DEFAULT_SOURCE /*DT_REG를 감싼 dirent.h의 __USE_MISC 매크로를 활성화:gemini*/
-#include "context_monitor.h"
+#include "context_aggregator.h"
 #include "shm_context.h"
 #include "caafs_socket.h"
+#include "caafs_struct.h"
 
 policy policies[MAX_POLICIES]={'\0',};
 
@@ -9,7 +10,7 @@ policy policies[MAX_POLICIES]={'\0',};
 DIR* POLICY_DIR=NULL;
 
 /*init the policy array & read all policies' json from POLICY_PATH*/
-int monitor_init()
+int aggregator_init()
 {
     memset(policies,0,sizeof(policies)); /*init the 정책배열*/
     
@@ -32,7 +33,7 @@ int set_sock_env(const char* cwd)
     {
         /*소켓 파일 이름들 넣기, 이미 존재하는 소켓 파일 삭제*/
         strcat(temp,"/");
-        strcat(temp,MONITOR_SOCKET); /*지우고 싶은 소켓 파일*/
+        strcat(temp,AGGREGATOR_SOCKET); /*지우고 싶은 소켓 파일*/
         if(unlink(temp)&& errno != ENOENT)
         {fprintf(stderr,"[SOCKENV] unlink failed.\n"); perror(errno); exit(1);}
         dirname(temp); /*다시 부모 경로로 만듦*/
@@ -77,17 +78,17 @@ void shm_update(Rule* new_context)
 
 }
 
-/*end of the contxt_monitor*/
-void monitor_destroy()
+/*end of the contxt_aggregator*/
+void aggregator_destroy()
 {
-    printf("[MONITOR] Ended.\n");
+    printf("[AGGREGATOR] Ended.\n");
     return;
 };
 
 int main()
 {
-    /*===================== init monitor ======================*/
-    if(monitor_init() == 1) return 1;
+    /*===================== init aggregator ======================*/
+    if(aggregator_init() == 1) return 1;
     
     char* cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
     fprintf(stdout,"CWD: %s\n",cwd);
@@ -103,12 +104,12 @@ int main()
     strcpy(sock_path,cwd);
     strcat(sock_path,"/sock");
     strcat(sock_path,"/");
-    strcat(sock_path,MONITOR_SOCKET);
+    strcat(sock_path,AGGREGATOR_SOCKET);
 
     fprintf(stdout,"sock_path: %s\n",sock_path);
     /*소켓 만들기*/
     /*fd 생성*/
-    int monitor_socket = socket(PF_FILE,SOCK_DGRAM,0); /*연결 유지해야하면 SOCK_STREAM*/
+    int aggregator_socket = socket(PF_FILE,SOCK_DGRAM,0); /*연결 유지해야하면 SOCK_STREAM*/
     
     /*binding*/
     struct sockaddr_un addr;
@@ -117,7 +118,7 @@ int main()
     strcpy(addr.sun_path,sock_path); /*set socket path*/
     free(sock_path);
 
-    bind(monitor_socket,(struct sockaddr*)&addr,sizeof(addr));
+    bind(aggregator_socket,(struct sockaddr*)&addr,sizeof(addr));
 
     char sock_buff[MAX_POLICY_LENGTH] = {'\0',};
 
@@ -141,9 +142,9 @@ int main()
     /*감시 할 이벤트 설정*/
     struct epoll_event event[10]; 
     event[0].events = EPOLLIN;
-    event[0].data.fd = monitor_socket;
+    event[0].data.fd = aggregator_socket;
     /*이벤트 등록*/
-    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,monitor_socket,&event[0]); 
+    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,aggregator_socket,&event[0]); 
 
 
 
@@ -160,19 +161,18 @@ int main()
         {
             /*이벤트 구분*/
             
-            if(events[i].data.fd == monitor_socket)/*특정 소켓에서 온 이벤트라면*/
+            if(events[i].data.fd == aggregator_socket)/*특정 소켓에서 온 이벤트라면*/
             {
                 /*이벤트 처리*/
                 
-                /*epoll은 알려주기만 함*/
-                /* 실제 데이터는 받아오기*/
-                recvfrom(monitor_socket, sock_buff, sizeof(sock_buff), 0, NULL, NULL);
-                fprintf(stdout,"recv from monitor_sock : %s\n",sock_buff);
-                
-                /*copy to 공유메모리 문맥구조체*/
-                strcpy(current_context.prog,sock_buff);
-                /*update shared context*/
-                shm_update(&current_context);
+                BTDevice buf[20]={0,};
+                /*epoll은 알려주기만 하고 실제 데이터는 받아와야함.*/
+                recvfrom(aggregator_socket, buf, sizeof(buf), 0, NULL, NULL);
+                fprintf(stdout,"sock buff :\n",sock_buff);
+                for (size_t i = 0; i < 20; i++)
+                {
+                    fprintf(stdout, "MAC: %s, RSSI: %d\n",buf[i].mac,buf[i].rssi);
+                }
 
             }
             else/*그 외에서 온 입력이라면*/
@@ -187,7 +187,7 @@ int main()
 
 
 
-    close(monitor_socket);
+    close(aggregator_socket);
     free(cwd);
     monitor_destroy();
     return 0;

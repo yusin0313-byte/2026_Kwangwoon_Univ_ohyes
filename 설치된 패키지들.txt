@@ -68,3 +68,6 @@ ii  ubuntu-wallpapers           22.04.4-0ubuntu1                        all     
 ii  vim                         2:8.2.3995-1ubuntu2.24                  amd64        Vi IMproved - enhanced vi editor
 ii  vim-gtk3                    2:8.2.3995-1ubuntu2.24                  amd64        Vi IMproved - enhanced vi editor - with GTK3 GUI
 ii  wget                        1.21.2-2ubuntu1.1                       amd64        retrieves files from the web
+
+glib-2.0
+gio-2.0
