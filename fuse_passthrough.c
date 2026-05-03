@@ -4,6 +4,10 @@
 // 2차 추가
 // destroy, release 추가 및 로깅 추가
 
+
+// 3차 추가
+// xattr 추가
+
 #define FUSE_USE_VERSION 31
 #include <fuse.h>
 #include <stdio.h>
@@ -19,6 +23,7 @@
 #include <stdarg.h>
 #include <time.h>
 #include <sys/types.h>
+#include <sys/xattr.h>
 
 // 원본 디렉토리
 // 지정할 수 있게 구현 후 추후 변수로 변경해야함
@@ -28,6 +33,49 @@ static const char *rootdir = "/tmp/fuse_root";
 static void make_fullpath(char fullpath[PATH_MAX], const char *path)
 {
     snprintf(fullpath, PATH_MAX, "%s%s", rootdir, path);
+}
+
+// 현재 시간 함수
+static int get_current_hour()
+{
+    time_t now = time(NULL);
+    struct tm *tm_info = localtime(&now);
+    return tm_info->tm_hour;
+}
+
+// 정책(xattr) 읽기
+static int get_policy(const char *path, char *buf, size_t size)
+{
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = getxattr(fullpath, "user.policy", buf, size);
+    if (res == -1)
+        return -errno;
+
+    buf[res] = '\0';
+    return res;
+}
+
+// 정책 체크
+static int check_time_policy(const char *path)
+{
+    char buf[256];
+
+    int res = get_policy(path, buf, sizeof(buf)-1);
+    if (res < 0)
+        return 1; // 정책 없으면 허용
+
+    int start, end;
+    if (sscanf(buf, "time:%d-%d", &start, &end) != 2)
+        return 1;
+
+    int now = get_current_hour();
+
+    if (now >= start && now < end)
+        return 1; // allow
+    else
+        return 0; // deny
 }
 
 // 로그 함수
@@ -144,6 +192,13 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
     struct dirent *de;
     while ((de = readdir(dp)) != NULL)
     {
+        char childpath[PATH_MAX];
+        snprintf(childpath, PATH_MAX, "%s/%s", path, de->d_name);
+
+        // 정책 체크
+        if (!check_time_policy(childpath))
+            continue; // 숨김
+
         struct stat st;
         memset(&st, 0, sizeof(struct stat));
         st.st_ino = de->d_ino;
@@ -254,6 +309,12 @@ static int caf_rename(const char *from, const char *to, unsigned int flags)
 
 static int caf_open(const char *path, struct fuse_file_info *fi)
 {
+    if (!check_time_policy(path))
+    {
+        write_log("op=open path=%s DENIED(time)", path);
+        return -EACCES;
+    }
+    
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
