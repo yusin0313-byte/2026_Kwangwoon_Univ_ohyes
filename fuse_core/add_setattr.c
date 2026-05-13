@@ -12,6 +12,7 @@
 // setattr 역할의 공통 함수 추가
 // truncate, utimens, chown 추가
 
+#define _GNU_SOURCE
 #define FUSE_USE_VERSION 31
 #include <fuse.h>
 #include <stdio.h>
