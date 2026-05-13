@@ -9,7 +9,7 @@
 // xattr 추가
 
 // 4차 추가
-// setattr 역할의 공통 함수 추가
+// setattr 역할의 공통 함수 추가 / setxattr 추가
 // truncate, utimens, chown 추가
 
 #define _GNU_SOURCE
@@ -493,6 +493,24 @@ static int caf_release(const char *path, struct fuse_file_info *fi)
     return res;
 }
 
+static int caf_setxattr(const char *path, const char *name, const char *value, size_t size, int flags)
+{
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = lsetxattr(fullpath, name, value, size, flags);
+
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    write_log("op=setxattr path=%s name=%s result=%d",
+              path, name, res);
+
+    return res;
+}
+
 static const struct fuse_operations caf_oper = {
     .init            = caf_init,
     .destroy         = caf_destroy,
@@ -511,7 +529,8 @@ static const struct fuse_operations caf_oper = {
     .chown           = caf_chown,
     .truncate        = caf_truncate,
     .utimens         = caf_utimens,
-    .release         = caf_release
+    .release         = caf_release,
+    .setxattr        = caf_setxattr
 };
 
 int main(int argc, char *argv[])
