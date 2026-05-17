@@ -20,8 +20,8 @@
 #include <stdint.h>
 
 
-#define SCAN_LINE_LEN 512
-#define SCAN_MAX 32 /*max scan wifi num*/
+#define WIFI_SCAN_LINE_LEN 512
+#define WIFI_SCAN_MAX 32 /*max scan wifi num*/
 
 /*=============================== BT ===============================*/
 
@@ -53,9 +53,18 @@ typedef struct
     union
     {
         BTDevice bt[MAX_BT_DEVICE];
-        Wifi Wifis[SCAN_MAX];
+        Wifi Wifis[WIFI_SCAN_MAX];
     } data;
 } DGRAM_Event;
 
+
+typedef struct
+{
+    BTDevice bt[MAX_BT_DEVICE];
+    Wifi Wifis[WIFI_SCAN_MAX];
+    Wifi connected_Wifi;
+
+
+} Context;
 
 #endif /*CAAFS_STRUCT*/

@@ -61,14 +61,14 @@ int scan_wifi(Wifi* Wifis)
     FILE* fp = popen("wpa_cli scan_results","r");
         if(!fp){printf("popen failure.\n"); return -1;}
         
-        char line[ SCAN_LINE_LEN ] = {0};
+        char line[ WIFI_SCAN_LINE_LEN ] = {0};
 
         /*첫 두 줄 skip*/
         fgets(line, sizeof(line),fp);
         fgets(line, sizeof(line),fp);
 
         int n = 0;
-        while (n < SCAN_MAX && fgets(line, sizeof(line), fp)) {
+        while (n < WIFI_SCAN_MAX && fgets(line, sizeof(line), fp)) {
             Wifi ap = {0};
             int freq;
             sscanf(line, "%17s %d %d %*s %32[^\n]", ap.bssid, &freq, &ap.signal, ap.ssid);
@@ -102,7 +102,7 @@ int main ()
     timerfd_settime(tfd, 0, &ts, NULL);
 
 
-    Wifi Wifis[SCAN_MAX] = {0};
+    Wifi Wifis[WIFI_SCAN_MAX] = {0};
 
 
     uint64_t exp;
@@ -118,7 +118,11 @@ int main ()
         }
 
         /*전송*/
-        sendto(aggregator_sock_fd,Wifis,sizeof(Wifi)*n,0,(struct sockaddr*)&addr, sizeof(addr));
+        DGRAM_Event sent_data;
+        sent_data.type = WIFI;
+        memcpy(sent_data.data.Wifis,Wifis,sizeof(Wifi)*n);
+
+        sendto(aggregator_sock_fd,&sent_data,sizeof(Wifi)*n,0,(struct sockaddr*)&addr, sizeof(addr));
 
         read(tfd,&exp,sizeof(exp)); /*30sec wait*/
         

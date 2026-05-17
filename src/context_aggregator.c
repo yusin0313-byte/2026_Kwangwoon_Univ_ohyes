@@ -4,16 +4,12 @@
 #include "caafs_socket.h"
 #include "caafs_struct.h"
 
-policy policies[MAX_POLICIES]={'\0',};
-
 /*it might be reused when the policies are newly updated.*/
 DIR* POLICY_DIR=NULL;
 
 /*init the policy array & read all policies' json from POLICY_PATH*/
 int aggregator_init()
 {
-    memset(policies,0,sizeof(policies)); /*init the 정책배열*/
-    
     return 0;
 }
 
@@ -49,8 +45,9 @@ int set_sock_env(const char* cwd)
 
 /*=========================== shared mem =================================*/
 // static Rule* shm_context;
-static BTDevice* shm_context_bt;
+// static BTDevice* shm_context_bt;
 static sem_t* shm_sema;
+static Context* curr_context;
 
 void shm_init()
 {
@@ -58,13 +55,13 @@ void shm_init()
     fprintf(stdout,"shm settings.\n");
     int fd_shm = shm_open(SHM_NAME,O_CREAT | O_RDWR, 0600);
 
-    size_t shm_size = sizeof(BTDevice)*MAX_BT_DEVICE;
+    size_t shm_size = sizeof(Context);
     /*memory 공간 확보*/
     ftruncate(fd_shm,shm_size);
 
     /*공유 메모리를 이 프로세스 주소공간에 매핑, 변경 사항이 다른 프로세스에도 즉시 반영*/
-    shm_context_bt = mmap(NULL,shm_size,PROT_READ|PROT_WRITE, MAP_SHARED,fd_shm,0);
-    memset(shm_context_bt,0,shm_size);
+    curr_context = mmap(NULL,shm_size,PROT_READ|PROT_WRITE, MAP_SHARED,fd_shm,0);
+    memset(curr_context,0,shm_size); /*초기화*/
 
     /*make semaphore, 1: "unlocked"*/
     shm_sema = sem_open(SEM_NAME,O_CREAT,0600, 1);
@@ -74,24 +71,44 @@ void shm_init()
 
 }
 
-void shm_update(BTDevice* new_context_bt)
+void shm_update_bt(BTDevice* new_context_bt)
 {
     /*lock SEMA*/
     sem_wait(shm_sema);
-    memcpy(shm_context_bt,new_context_bt,sizeof(BTDevice)*MAX_BT_DEVICE);
+    memcpy(curr_context->bt,new_context_bt,sizeof(BTDevice)*MAX_BT_DEVICE);
     
-    fprintf(stdout,"shared mem updated.\n");
+    /*잘 옮겨졌나 출력 부분*/
     fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
     for (size_t i = 0; i < MAX_BT_DEVICE; i++)
     {
         if(new_context_bt[i].rssi == 0) break;
         fprintf(stdout,"MAC: %s, RSSI: %d\n", \
-                        shm_context_bt[i].mac,shm_context_bt[i].rssi);
+                        curr_context->bt[i].mac,curr_context->bt[i].rssi);
         
         
     }
     fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
     
+    sem_post(shm_sema); /*unlock SEMA*/
+}
+
+void shm_update_wifi(Wifi* new_context_wifi)
+{
+    /*lock SEMA*/
+    sem_wait(shm_sema);
+    memcpy(curr_context->Wifis,new_context_wifi,sizeof(Wifi)*WIFI_SCAN_MAX);
+    
+   /*잘 옮겨졌나 출력 부분*/
+    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    for (size_t i = 0; i < MAX_BT_DEVICE; i++)
+    {
+        if(new_context_wifi[i].signal == 0) break;
+        fprintf(stdout,"MAC(BSSID): %s, Signal: %d, SSID: %s\n", \
+                        new_context_wifi[i].bssid,new_context_wifi[i].signal,new_context_wifi[i].ssid);
+        
+        
+    }
+    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
     sem_post(shm_sema); /*unlock SEMA*/
 }
 
@@ -115,11 +132,11 @@ int main()
     if(cwd == NULL) { fprintf(stderr,"[MAIN] getcwd failed.\n"); return 1;}
 
     /*================================ unix socket communication ==============================*/
-    /*소켓용 환경 만들기*/
+    /*========== 소켓용 환경 만들기 ==========*/
     if(set_sock_env(cwd) != 0)
     { fprintf(stderr,"[MAIN] set_sock_env failed.\n"); return 1;}
 
-    /* 경로 생성*/
+    /* ========== 경로 생성 ==========*/
     char* sock_path = malloc(MAX_PATH_LENGTH);
     strcpy(sock_path,cwd);
     strcat(sock_path,"/sock");
@@ -127,7 +144,7 @@ int main()
     strcat(sock_path,AGGREGATOR_SOCKET);
 
     fprintf(stdout,"sock_path: %s\n",sock_path);
-    /*소켓 만들기*/
+    /* ========== 소켓 만들기 ========== */
     /*fd 생성*/
     int aggregator_socket = socket(PF_FILE,SOCK_DGRAM,0); /*연결 유지해야하면 SOCK_STREAM*/
     
@@ -140,44 +157,36 @@ int main()
 
     bind(aggregator_socket,(struct sockaddr*)&addr,sizeof(addr));
 
-    char sock_buff[MAX_POLICY_LENGTH] = {'\0',};
-
     /*================================ shared mem ===============================*/
     shm_init();
     
-    Rule current_context; /*새 문맥 담을 구조체,공유 메모리 업데이트 겸용*/
-    memset(&current_context,0,sizeof(Rule));
-    strcpy(current_context.date,"2026-03-22");
-    strcpy(current_context.time,"19:09");
-    strcpy(current_context.days[0],"SUN");
-    strcpy(current_context.prog,"testing shm_mem");
-    
     /* =============================== epoll ===================================*/
-
-
     int fd_epoll = epoll_create(1024);
     if(fd_epoll== -1){ printf("[MAIN] epoll creation Failed.\n"); return 1;}
 
 
-    /*감시 할 이벤트 설정*/
+    /*========== 감시 할 이벤트 설정 ==========*/
     struct epoll_event event[10]; 
     event[0].events = EPOLLIN;
     event[0].data.fd = aggregator_socket;
-    /*이벤트 등록*/
+    /* ========== 이벤트 등록 ========== */
     epoll_ctl(fd_epoll,EPOLL_CTL_ADD,aggregator_socket,&event[0]); 
 
 
 
     struct epoll_event events[10]; /*발생한 이벤트들을 담을 대기열, 데이터는 없고 알리기만 함*/
-    /*계속 돌면서 감지기에서 이벤트 오기를 대기*/
+
+    /* ========== 계속 돌면서 감지기에서 이벤트 오기를 대기 ========== */
     while(1)
     {
         /*이벤트 처리하는 동안 온 이벤트는 최대 10개 담을 수 있음, 즉각 반응*/
         int event_cnt = 0; /* 그동안 온 이벤트 수*/
+
+        /*==================== 이벤트 대기 ====================*/
         event_cnt = epoll_wait(fd_epoll, events, 10, -1); /*-1 == 무한대기*/
         if(event_cnt == -1) { fprintf(stderr,"[EPOLL] epoll_wait failed.\n"); return 1;}
     
-        /*이벤트 처리*/
+        /*==================== 이벤트 처리 ====================*/
         for (size_t i = 0; i < event_cnt; i++)
         {
             /*이벤트 구분*/
@@ -186,21 +195,26 @@ int main()
             {
                 /*이벤트별 처리*/
                 
-                BTDevice buf[20]={0,};
+                /*데이터 받는 변수*/
+                DGRAM_Event recv_data;
                 /*epoll은 알려주기만 하고 실제 데이터는 받아와야함.*/
-                recvfrom(aggregator_socket, buf, sizeof(buf), 0, NULL, NULL);
-                fprintf(stdout,"sock buff :\n",sock_buff);
-                for (size_t i = 0; i < 20; i++)
+                recvfrom(aggregator_socket, &recv_data, sizeof(DGRAM_Event), 0, NULL, NULL);
+
+                /*데이터 종류 별 처리*/
+                if(recv_data.type == BT)
                 {
-                    fprintf(stdout, "MAC: %s, RSSI: %d\n",buf[i].mac,buf[i].rssi);
+                    shm_update_bt(&recv_data.data.bt);
+
                 }
+                else if(recv_data.type == WIFI)
+                {
+                    shm_update_wifi(&recv_data.data.Wifis);
 
-                shm_update(buf);
-
+                }
             }
             else/*그 외에서 온 입력이라면*/
             {
-                fprintf(stderr,"[EPOLL] unidentified err.\n");
+                fprintf(stderr,"[EPOLL] unidentified data.\n");
             }
         }
     
