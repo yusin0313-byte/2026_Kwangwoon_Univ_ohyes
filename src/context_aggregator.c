@@ -103,18 +103,18 @@ void aggregator_destroy()
 };
 
 
-/*=========================== main =================================*/
+/*=========================================== main =================================================*/
 
 int main()
 {
-    /*===================== init aggregator ======================*/
+    /*===================================== init aggregator ======================================*/
     if(aggregator_init() == 1) return 1;
     
     char* cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
     fprintf(stdout,"CWD: %s\n",cwd);
     if(cwd == NULL) { fprintf(stderr,"[MAIN] getcwd failed.\n"); return 1;}
 
-    /*================ unix socket communication ==============*/
+    /*================================ unix socket communication ==============================*/
     /*소켓용 환경 만들기*/
     if(set_sock_env(cwd) != 0)
     { fprintf(stderr,"[MAIN] set_sock_env failed.\n"); return 1;}
@@ -142,7 +142,7 @@ int main()
 
     char sock_buff[MAX_POLICY_LENGTH] = {'\0',};
 
-    /*================ shared mem ===============*/
+    /*================================ shared mem ===============================*/
     shm_init();
     
     Rule current_context; /*새 문맥 담을 구조체,공유 메모리 업데이트 겸용*/
@@ -152,7 +152,7 @@ int main()
     strcpy(current_context.days[0],"SUN");
     strcpy(current_context.prog,"testing shm_mem");
     
-    /* =============== epoll ===================*/
+    /* =============================== epoll ===================================*/
 
 
     int fd_epoll = epoll_create(1024);
@@ -168,7 +168,7 @@ int main()
 
 
 
-    struct epoll_event events[10]; /*발생한 이벤트들을 담을 대기열*/
+    struct epoll_event events[10]; /*발생한 이벤트들을 담을 대기열, 데이터는 없고 알리기만 함*/
     /*계속 돌면서 감지기에서 이벤트 오기를 대기*/
     while(1)
     {
@@ -177,13 +177,14 @@ int main()
         event_cnt = epoll_wait(fd_epoll, events, 10, -1); /*-1 == 무한대기*/
         if(event_cnt == -1) { fprintf(stderr,"[EPOLL] epoll_wait failed.\n"); return 1;}
     
+        /*이벤트 처리*/
         for (size_t i = 0; i < event_cnt; i++)
         {
             /*이벤트 구분*/
             
             if(events[i].data.fd == aggregator_socket)/*특정 소켓에서 온 이벤트라면*/
             {
-                /*이벤트 처리*/
+                /*이벤트별 처리*/
                 
                 BTDevice buf[20]={0,};
                 /*epoll은 알려주기만 하고 실제 데이터는 받아와야함.*/

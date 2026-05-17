@@ -1,6 +1,9 @@
 #ifndef CAAFS_STRUCT
 #define CAAFS_STRUCT
 
+
+
+/*=============================== BT ===============================*/
 /*블루투스 용 */
 #include <glib.h> /*확장 버전 libc*/
 #include <gio/gio.h> /*io 관련*/
@@ -9,7 +12,18 @@
 #define MAX_BT_DEVICE 20
 #define EXPIRE_SEC 60
 #define RSSI_THRESHOLD -80
+/*=============================== WIFI ===============================*/
 
+#include <sys/timerfd.h> // define _POSIX_C_SOURCE 199309L // POSIX.1b (타이머 관련 표준) 활성화 => CLOCK_MONOTONIC용
+#include <time.h>
+#include <unistd.h>
+#include <stdint.h>
+
+
+#define SCAN_LINE_LEN 512
+#define SCAN_MAX 32 /*max scan wifi num*/
+
+/*=============================== BT ===============================*/
 
 typedef struct
 {
@@ -19,6 +33,29 @@ typedef struct
 
 } BTDevice;
 
+
+/*=============================== WIFI ===============================*/
+
+typedef struct
+{
+    char bssid[18];
+    int signal;
+    char ssid[33];
+} Wifi;
+
+/*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
+
+typedef enum {BT, WIFI} DetectorType;
+
+typedef struct
+{
+    DetectorType type;
+    union
+    {
+        BTDevice bt[MAX_BT_DEVICE];
+        Wifi Wifis[SCAN_MAX];
+    } data;
+} DGRAM_Event;
 
 
 #endif /*CAAFS_STRUCT*/

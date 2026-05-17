@@ -1,0 +1,169 @@
+#define _POSIX_C_SOURCE 199309L // POSIX.1b (타이머 관련 표준) 활성화
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h> /*strrchr(자르기), snprintf(스트링 만들기)*/
+#include <errno.h>
+
+#include <ctype.h> /* isalpha (ANSI제거용)*/
+
+#include "caafs_socket.h" /*socket headers and name*/
+
+#include "caafs_struct.h" /*Wifi*/
+
+/* socket for sending data*/
+int aggregator_sock_fd = -1;
+struct sockaddr_un addr;
+
+BTDevice table[256] = {0,};
+int table_size = 0;
+
+/*============================ socket =============================*/
+int set_socket()
+{
+    char* temp_cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
+    char cwd[256] = {0};
+    strcpy(cwd,temp_cwd);
+
+    fprintf(stdout,"detector's CWD: %s\n",cwd);
+    if(temp_cwd == NULL) { fprintf(stderr,"[set_socket] getcwd failed.\n"); return -1;}
+
+    /* 경로 생성*/
+    char sock_path[256] = {0,} ;
+    strcpy(sock_path,dirname(temp_cwd));
+    strcat(sock_path,"/sock");
+    strcat(sock_path,"/");
+    strcat(sock_path,AGGREGATOR_SOCKET);
+    fprintf(stdout,"sock_path: %s\n",sock_path);
+
+    /*소켓 만들기*/
+    /*sock_fd setting*/
+    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0); 
+    
+    /*목적지 설정*/
+    addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
+    
+    strcpy(addr.sun_path,sock_path); /*set socket path*/
+    free(temp_cwd);
+
+    return 0;
+}
+
+
+/*============================================================ Wifi ===================================================*/
+/*신호 세기 기준 비교*/
+int cmp(const void *a, const void *b) {
+    return ((Wifi*)b)->signal - ((Wifi*)a)->signal;
+}
+
+int scan_wifi(Wifi* Wifis)
+{
+    FILE* fp = popen("wpa_cli scan_results","r");
+        if(!fp){printf("popen failure.\n"); return -1;}
+        
+        char line[ SCAN_LINE_LEN ] = {0};
+
+        /*첫 두 줄 skip*/
+        fgets(line, sizeof(line),fp);
+        fgets(line, sizeof(line),fp);
+
+        int n = 0;
+        while (n < SCAN_MAX && fgets(line, sizeof(line), fp)) {
+            Wifi ap = {0};
+            int freq;
+            sscanf(line, "%17s %d %d %*s %32[^\n]", ap.bssid, &freq, &ap.signal, ap.ssid);
+            Wifis[n] = ap;
+            n++;
+        }
+
+        pclose(fp);
+        qsort(Wifis,n,sizeof(Wifi),cmp);
+
+        int printcounter = n >= 5 ? 5 : n;
+        for (size_t i = 0; i < printcounter; i++)
+        {
+            printf("[WIFI] BSSID: %s, %d dBm, SSID: %s\n", Wifis[i].bssid,Wifis[i].signal,Wifis[i].ssid);
+        }
+        
+
+        return n; /* 스캔 한 수 만큼 리턴*/
+
+}
+
+int main ()
+{
+    int sock_create_ret = set_socket();
+    if(sock_create_ret == -1) { printf("[WIFI] socket setting failure.\n"); return 1;}
+
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC,0);
+    struct itimerspec ts = { .it_interval={30,0}, .it_value={30,0} };
+    timerfd_settime(tfd, 0, &ts, NULL);
+
+
+    Wifi Wifis[SCAN_MAX] = {0};
+
+
+    uint64_t exp;
+    /* 30초 마다 wifi 스캔 결과 얻기 ( wpa 설정으로 30초 마다 refresh 하게 사전 설정 필요)*/
+    while(1)
+    {
+        read(tfd,&exp,sizeof(exp)); /*30sec wait*/
+
+        /*읽은 wifi 수를 반환*/
+        int n = scan_wifi(Wifis);
+        if( n == -1) /* wifi scan failed.*/
+        {
+            return 1;
+        }
+
+        /*전송*/
+        sendto(aggregator_sock_fd,Wifis,sizeof(Wifi)*n,0,(struct sockaddr*)&addr, sizeof(addr));
+        
+    }
+}
+
+
+
+
+
+/*
+명령어로 스캔한 결과 예시
+
+user@user-virtual-machine:~/CAAFS$ sudo wpa_cli scan_results
+Selected interface 'wlxfc23cdf565fc'
+bssid / frequency / signal level / flags / ssid
+0c:96:cd:bc:60:e2       5240    -56     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS][FILS]   KT_GiGA_5G_60DF
+12:96:cd:bc:60:e2       5240    -56     [WPA2-PSK-CCMP][ESS][FILS]      KT_GiGA_Mesh_60DF
+1e:96:cd:bc:60:e2       5240    -56     [WPA-PSK-CCMP+TKIP][WPA2-PSK-CCMP+TKIP][WPS][ESS][FILS]
+38:f4:5e:1d:67:20       5765    -61     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_5G_671C
+3a:f4:5e:4d:67:1f       5765    -61     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS]
+1c:ec:72:24:60:d0       5240    -70     [WPA2-PSK-CCMP][WPS][ESS]       KT_GiGA_Mesh_60DF
+50:46:ae:c1:64:69       2432    -48     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_6465
+12:96:cd:bc:60:e3       2432    -60     [WPA2-PSK-CCMP][ESS][FILS]      KT_GiGA_Mesh_60DF
+0c:96:cd:bc:60:e3       2432    -60     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS][FILS]   KT_GiGA_60DF
+1c:ec:72:04:33:9f       2432    -62     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_339C
+12:09:a5:40:38:cf       2457    -68     [WPA2-PSK-CCMP][ESS]
+50:46:ae:c1:64:68       5240    -80     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_5G_6465
+38:f4:5e:1d:67:1f       2452    -78     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_671C
+04:09:a5:40:38:ce       5745    -79     [WPA2-PSK-CCMP][WPS][ESS]       SK_WiFiGIGA38CC_5G
+da:e3:5e:e8:cc:f4       2462    -74     [WPA2-PSK-CCMP][ESS]    [LG_CookTop]ccf4
+1c:ec:72:04:33:a0       5805    -84     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_5G_339C
+22:ec:72:04:33:a0       5805    -85     [WPA-PSK-CCMP][WPA2-PSK-CCMP][ESS]
+22:09:a5:40:38:ce       5745    -79     [WPA2-PSK-CCMP][ESS]
+04:09:a5:40:38:cf       2457    -72     [WPA2-PSK-CCMP][WPS][ESS]       SK_WiFiGIGA38CC_2.4G
+1c:39:29:0e:9f:d8       2462    -76     [WPA2-PSK-CCMP][WPS][ESS]       AT_401_RAC_056905_WW_9fd8
+0c:96:cd:03:38:65       2452    -84     [WPA2-PSK-CCMP][WPS][ESS]       SK_WiFiGIGA3862_2.4G
+62:46:ae:c1:64:68       5240    -80     [WPA-PSK-CCMP+TKIP][WPA2-PSK-CCMP+TKIP][WPS][ESS]
+b4:a9:4f:5c:4b:26       2447    -78     [WPA-PSK-CCMP+TKIP][WPA2-PSK-CCMP+TKIP][WPS][ESS]       KT_GiGA_2G_Wave2_4B22
+1c:39:29:16:1b:1b       2462    -82     [WPA2-PSK-CCMP][WPS][ESS]       AT_401_PAC_910604_WW_1b1b
+
+*/
+
+
+
+
+
+
+
+
