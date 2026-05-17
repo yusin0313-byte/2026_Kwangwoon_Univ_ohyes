@@ -22,6 +22,7 @@
 
 #define WIFI_SCAN_LINE_LEN 512
 #define WIFI_SCAN_MAX 32 /*max scan wifi num*/
+#define WIFI_CONTEXT_NEEDED 5 /*5개만 받기*/
 
 /*=============================== BT ===============================*/
 
@@ -61,7 +62,7 @@ typedef struct
 typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
-    Wifi Wifis[WIFI_SCAN_MAX];
+    Wifi Wifis[WIFI_CONTEXT_NEEDED];
     Wifi connected_Wifi;
 
 

@@ -26,10 +26,24 @@
 
 #define PATH_MAX 1024
 
-/*=========================== shared mem =================================*/
+/*=========================== 기타 함수 =================================*/
+/*현재 문맥 출력*/
+void print_context(Context* ctx) {
+    printf("=== Context ===\n");
+    for (int i = 0; i < MAX_BT_DEVICE; i++) {
+        if (ctx->bt[i].rssi == 0) break;
+        printf("[BT] MAC: %s, RSSI: %d\n", ctx->bt[i].mac, ctx->bt[i].rssi);
+    }
+    for (int i = 0; i < WIFI_SCAN_MAX; i++) {
+        if (ctx->Wifis[i].signal == 0) break;
+        printf("[WIFI] BSSID: %s, Signal: %d, SSID: %s\n",
+               ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
+    }
+}
 
+/*=========================== shared mem =================================*/
 /*공유 메모리용 전역 변수*/
-static BTDevice* shm_context;
+static Context* shm_context;
 static sem_t* shm_sema;
 
 /*공유 메모리 연결*/
@@ -38,7 +52,7 @@ void shm_attach()
     int fd_shm = shm_open(SHM_NAME,O_RDONLY,0600);
 
     /*읽기 전용으로 매핑*/
-    shm_context=mmap(NULL,sizeof(BTDevice)*MAX_BT_DEVICE,PROT_READ,MAP_SHARED,fd_shm,0);
+    shm_context=mmap(NULL,sizeof(Context),PROT_READ,MAP_SHARED,fd_shm,0);
 
     /*이미 존재하는 세마포어 연결*/
     shm_sema = sem_open(SEM_NAME,0);
@@ -47,9 +61,9 @@ void shm_attach()
 
 }
 
-BTDevice* shm_read()
+Context* shm_read()
 {
-    BTDevice* temp_context;
+    Context* temp_context;
     sem_wait(shm_sema);
     temp_context = shm_context;
     sem_post(shm_sema);
@@ -199,17 +213,10 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
     log_result("readdir", path, 0);
 
     /*공유메모리 테스트*/
-    BTDevice* context_bt;
-    context_bt = shm_read();
+    Context* curr_context;
+    curr_context = shm_read();
     fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
-    for (size_t i = 0; i < MAX_BT_DEVICE; i++)
-    {
-        if(context_bt[i].rssi == 0) break;
-        fprintf(stdout,"MAC: %s, RSSI: %d\n", \
-                        context_bt[i].mac,context_bt[i].rssi);
-        
-        
-    }
+    print_context(curr_context);
     fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
 
     return 0;
