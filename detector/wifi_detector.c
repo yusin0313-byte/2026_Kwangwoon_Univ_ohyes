@@ -90,6 +90,7 @@ int scan_wifi(Wifi* Wifis)
 
 }
 
+/* sudo ./wifi_detector로 실행*/
 int main ()
 {
     int sock_create_ret = set_socket();
@@ -108,7 +109,6 @@ int main ()
     /* 30초 마다 wifi 스캔 결과 얻기 ( wpa 설정으로 30초 마다 refresh 하게 사전 설정 필요)*/
     while(1)
     {
-        read(tfd,&exp,sizeof(exp)); /*30sec wait*/
 
         /*읽은 wifi 수를 반환*/
         int n = scan_wifi(Wifis);
@@ -119,6 +119,8 @@ int main ()
 
         /*전송*/
         sendto(aggregator_sock_fd,Wifis,sizeof(Wifi)*n,0,(struct sockaddr*)&addr, sizeof(addr));
+
+        read(tfd,&exp,sizeof(exp)); /*30sec wait*/
         
     }
 }
