@@ -25,10 +25,6 @@
 #define WIFI_CONTEXT_NEEDED 5 /*5개만 받기*/
 
 
-/*=============================== External socket ===============================*/
-
-#define EXT_SOCK_PATH "/tmp/caafs_ext_sock"
-
 /*=============================== BT ===============================*/
 
 typedef struct

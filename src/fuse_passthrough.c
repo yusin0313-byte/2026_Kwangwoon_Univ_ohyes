@@ -22,6 +22,7 @@
 
 #include "shm_context.h"
 #include "context_aggregator.h"
+#include "caafs_socket.h"
 #include "caafs_struct.h"
 
 #define PATH_MAX 1024

@@ -19,19 +19,4 @@
 
 #define EPOLL_SIZE 50 /*임시 value*/
 
-/*================================= structure settings ==================================*/
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 #endif // CONTEXT_MONITOR_H

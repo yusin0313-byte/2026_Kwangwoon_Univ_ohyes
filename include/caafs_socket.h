@@ -12,6 +12,9 @@
 
 /*======================== value settings ========================*/
 #define AGGREGATOR_SOCKET "aggregator_sock.sock" /*.sock 는 없어도 됨*/
+#define EXT_SOCK_PATH "/tmp/caafs_ext_sock"
+
+
 #define TARGET_ID "AB:AB:CD:CD:E0:E0" /*찾으려는 장치의 id*/
 
 #define BT_LIST_MAX 10 /*임시, 최대 10개의 MAC 주소 저장하게끔. */
