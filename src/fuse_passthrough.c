@@ -43,31 +43,26 @@ void print_context(Context* ctx) {
 }
 /*=========================== socket for externel connection =================================*/
 
-int set_sock_env(const char* cwd)
-{
-    char* temp = malloc(MAX_PATH_LENGTH);
-    strcpy(temp,cwd);
-    strcat(temp,"/sock");
-    
-    fprintf(stdout,"[SOCKENV] temp dir : %s\n",temp);
+int external_fd;
+struct sockaddr_un external_dst_addr;
 
-    /*make dir for sock & check existence of socket file and directory*/
-    if((mkdir(temp,0755) != 0) && (errno != EEXIST))
-    { fprintf(stderr,"[SOCKENV] mkdir failed.\n"); perror(errno); exit(1);}
-    /*이미 socket file 있는 경우는 삭제*/
-    else if(errno == EEXIST) 
+int notify_external(char* opcode, char* path)
+{
+    if(external_fd <0)
     {
-        /*소켓 파일 이름들 넣기, 이미 존재하는 소켓 파일 삭제*/
-        strcat(temp,"/");
-        strcat(temp,AGGREGATOR_SOCKET); /*지우고 싶은 소켓 파일*/
-        if(unlink(temp)&& errno != ENOENT)
-        {fprintf(stderr,"[SOCKENV] unlink failed.\n"); perror(errno); exit(1);}
-        dirname(temp); /*다시 부모 경로로 만듦*/
+        printf("[FUSE] external_fd ERR.\n");
+        return -1;
     }
 
-    free(temp);
-}
+    fcntl(external_fd, F_SETFL, O_NONBLOCK); /*non blocking send*/
+    DGRAM_External msg;
+    strcpy(msg.ops,opcode);
+    strcpy(msg.target_path,path);
+    ssize_t r = sendto(external_fd, &msg, sizeof(DGRAM_External), 0,(struct sockaddr*)&external_dst_addr, sizeof(dst));
 
+    printf("[FUSE] send msg to external helper:\n%s:%s\n\n",msg.ops,msg.target_path);
+    return (r == sizeof(DGRAM_External)) ? 0 : -1;
+}
 
 
 /*=========================== shared mem =================================*/
@@ -100,7 +95,7 @@ Context* shm_read()
 
 }
 
-/*=========================== FUSE =================================*/
+/*=========================== LOGGING =================================*/
 
 // 원본 디렉토리
 // 지정할 수 있게 구현 후 추후 변수로 변경해야함
@@ -153,6 +148,7 @@ static void log_result(const char *op, const char *path, int result)
         write_log("op=%s path=%s result=%d", op, path, result);
     }
 }
+/*=========================== FUSE =================================*/
 
 static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
@@ -161,14 +157,25 @@ static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 
     mkdir(rootdir,0666);
 
+    /* setting sockets*/
+    external_fd = socket(AF_UNIX,SOCK_DGRAM,0);
+    if(external_fd <0) return -1;
+
+    external_dst_addr.sun_family = AF_UNIX;
+    strcpy(external_dst_addr.sun_path,EXT_SOCK_PATH);
+    /* end of setting sockets*/
+
     shm_attach(); // 공유메모리 시작
+
     write_log("op=init path=/ result=0"); // 로깅
+    
     return NULL;
 }
 
 static void caf_destroy(void *private_data)
 {
     (void)private_data;
+    close(external_fd); /*close external socket*/
     write_log("op=destroy path=/ result=0");
 }
 
@@ -247,6 +254,9 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
     fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
     print_context(curr_context);
     fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+
+    /*소켓 테스트 */
+    notify_external("our readdir",path);
 
     return 0;
 }

@@ -64,7 +64,7 @@ int main()
                 DGRAM_External recv_data;
                 /*epoll은 알려주기만 하고 실제 데이터는 받아와야함.*/
                 recvfrom(sockfd, &recv_data, sizeof(DGRAM_External), 0, NULL, NULL);
-
+                printf("[EXT_HELPER] Opcode: %s, Target Path: %s \n",recv_data.ops,recv_data.target_path);
             }
             else/*그 외에서 온 입력이라면*/
             {
