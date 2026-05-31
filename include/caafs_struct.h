@@ -75,7 +75,7 @@ typedef struct
 /*for FUSE -> external helper*/
 typedef struct
 {
-    char ops[10];
+    char ops[20];
     char target_path[512];
     // char auth; /*권한?*/
 }DGRAM_External;

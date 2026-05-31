@@ -56,11 +56,13 @@ int notify_external(char* opcode, char* path)
 
     fcntl(external_fd, F_SETFL, O_NONBLOCK); /*non blocking send*/
     DGRAM_External msg;
+    memset(&msg, 0, sizeof(msg)); 
     strcpy(msg.ops,opcode);
     strcpy(msg.target_path,path);
-    ssize_t r = sendto(external_fd, &msg, sizeof(DGRAM_External), 0,(struct sockaddr*)&external_dst_addr, sizeof(dst));
+    ssize_t r = sendto(external_fd, &msg, sizeof(DGRAM_External), 0,(struct sockaddr*)&external_dst_addr, sizeof(external_dst_addr));
 
-    printf("[FUSE] send msg to external helper:\n%s:%s\n\n",msg.ops,msg.target_path);
+    
+    printf("[FUSE] send msg to external helper:\n%s:%s\nr value : %d\n",msg.ops,msg.target_path,r);
     return (r == sizeof(DGRAM_External)) ? 0 : -1;
 }
 
@@ -159,7 +161,7 @@ static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 
     /* setting sockets*/
     external_fd = socket(AF_UNIX,SOCK_DGRAM,0);
-    if(external_fd <0) return -1;
+    if(external_fd <0) return NULL;
 
     external_dst_addr.sun_family = AF_UNIX;
     strcpy(external_dst_addr.sun_path,EXT_SOCK_PATH);
@@ -193,6 +195,11 @@ static int caf_getattr(const char *path, struct stat *stbuf, struct fuse_file_in
         res = 0;
 
     log_result("getattr", path, res);
+    
+    /*소켓 테스트 */
+    notify_external("our caf_getattr",fullpath);
+
+
     return res;
 }
 
@@ -254,9 +261,6 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
     fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
     print_context(curr_context);
     fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
-
-    /*소켓 테스트 */
-    notify_external("our readdir",path);
 
     return 0;
 }
