@@ -13,7 +13,6 @@
 #include <sys/epoll.h>
 
 /*================================= values settings ==================================*/
-#define POLICY_PATH "/home/user/CAAFS/json_folder" /*임시 value*/
 #define MAX_POLICIES 64 /*임시 value*/
 #define MAX_POLICY_LENGTH 512 /*임시 value*/
 #define MAX_PATH_LENGTH 256 /*임시 value*/

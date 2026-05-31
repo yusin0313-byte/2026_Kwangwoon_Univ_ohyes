@@ -24,6 +24,11 @@
 #define WIFI_SCAN_MAX 32 /*max scan wifi num*/
 #define WIFI_CONTEXT_NEEDED 5 /*5개만 받기*/
 
+
+/*=============================== External socket ===============================*/
+
+#define EXT_SOCK_PATH "/tmp/caafs_ext_sock"
+
 /*=============================== BT ===============================*/
 
 typedef struct
@@ -45,6 +50,7 @@ typedef struct
 } Wifi;
 
 /*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
+
 
 typedef enum {BT, WIFI} DetectorType;
 
@@ -69,5 +75,14 @@ typedef struct
 
 
 } Context;
+
+/*for FUSE -> external helper*/
+typedef struct
+{
+    char ops[10];
+    char target_path[512];
+    // char auth; /*권한?*/
+}DGRAM_External;
+
 
 #endif /*CAAFS_STRUCT*/

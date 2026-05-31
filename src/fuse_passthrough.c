@@ -40,6 +40,34 @@ void print_context(Context* ctx) {
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
     }
 }
+/*=========================== socket for externel connection =================================*/
+
+int set_sock_env(const char* cwd)
+{
+    char* temp = malloc(MAX_PATH_LENGTH);
+    strcpy(temp,cwd);
+    strcat(temp,"/sock");
+    
+    fprintf(stdout,"[SOCKENV] temp dir : %s\n",temp);
+
+    /*make dir for sock & check existence of socket file and directory*/
+    if((mkdir(temp,0755) != 0) && (errno != EEXIST))
+    { fprintf(stderr,"[SOCKENV] mkdir failed.\n"); perror(errno); exit(1);}
+    /*이미 socket file 있는 경우는 삭제*/
+    else if(errno == EEXIST) 
+    {
+        /*소켓 파일 이름들 넣기, 이미 존재하는 소켓 파일 삭제*/
+        strcat(temp,"/");
+        strcat(temp,AGGREGATOR_SOCKET); /*지우고 싶은 소켓 파일*/
+        if(unlink(temp)&& errno != ENOENT)
+        {fprintf(stderr,"[SOCKENV] unlink failed.\n"); perror(errno); exit(1);}
+        dirname(temp); /*다시 부모 경로로 만듦*/
+    }
+
+    free(temp);
+}
+
+
 
 /*=========================== shared mem =================================*/
 /*공유 메모리용 전역 변수*/

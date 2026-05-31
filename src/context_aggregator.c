@@ -166,11 +166,11 @@ int main()
 
 
     /*========== 감시 할 이벤트 설정 ==========*/
-    struct epoll_event event[10]; 
-    event[0].events = EPOLLIN;
-    event[0].data.fd = aggregator_socket;
+    struct epoll_event register_events[10]; 
+    register_events[0].events = EPOLLIN;
+    register_events[0].data.fd = aggregator_socket;
     /* ========== 이벤트 등록 ========== */
-    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,aggregator_socket,&event[0]); 
+    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,aggregator_socket,&register_events[0]); 
 
 
 
