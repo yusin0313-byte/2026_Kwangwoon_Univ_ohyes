@@ -48,6 +48,7 @@ typedef struct
 
 typedef enum {BT, WIFI} DetectorType;
 
+/*send to aggregator*/
 typedef struct
 {
     DetectorType type;
@@ -59,6 +60,7 @@ typedef struct
 } DGRAM_Event;
 
 
+/*for shared mem between aggregator<->FUSE*/
 typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
