@@ -1,0 +1,38 @@
+sudo apt install python3-nautilus
+설치되면 결과 주세요. 그 다음 확장 폴더 만들고, "신호 받으면 reload" 골격 .py를 작성해서 동작 확인하겠습니다.
+
+좋습니다. 확장 폴더 만들고 최소 골격부터 넣어서 로드되는지 확인하겠습니다.
+
+mkdir -p ~/.local/share/nautilus-python/extensions
+확장 파일 생성:
+
+bash
+cat > ~/.local/share/nautilus-python/extensions/caafs_refresh.py << 'EOF'
+import gi
+gi.require_version('Nautilus', '3.0')
+from gi.repository import Nautilus, GObject
+
+class CaafsRefresh(GObject.GObject, Nautilus.LocationWidgetProvider):
+    def __init__(self):
+        print("[CAAFS] extension loaded")
+
+    def get_widget(self, uri, window):
+        return None
+EOF
+로드 확인 (터미널에서 Nautilus를 디버그 모드로 실행):
+
+bash
+nautilus -q
+NAUTILUS_PYTHON_DEBUG=misc nautilus
+터미널에 [CAAFS] extension loaded가 찍히면 성공입니다. 결과 주세요.
+
+현재 프로젝트에 존재하는 caafs_refresh.py를 ~/.local/.... 에 복붙
+
+
+재시작 후 테스트:
+bashnautilus -q && nautilus &
+# PID 확인
+pgrep nautilus
+# 신호 보내기
+kill -SIGUSR1 $(pgrep nautilus)
+Nautilus 창이 refresh되면 성공입니다. 결과 주세요.
