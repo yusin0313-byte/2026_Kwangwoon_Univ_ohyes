@@ -1,5 +1,9 @@
 ./test.sh
 
+해당 경로 만들어서
+caafs_refresh.py 넣고
+노틸러스 껏다 키기
+마운트 위치 들어가서 새로고침 되나 확인하기
 
 user@user-virtual-machine:~/.local/share/nautilus-python/extensions$ nautilus -q
 user@user-virtual-machine:~/.local/share/nautilus-python/extensions$ nautilus
@@ -17,7 +21,7 @@ Nautilus-Share-Message: 19:33:21.394: Called "net usershare info" but it failed:
 [caafs] get_widget: file:///tmp/fuse_mount
 
 
-
+값 줘서 새로고침되나 확인하기
 user@user-virtual-machine:~$ echo -n r | nc -uU /tmp/caafs.sock
 ^C
 user@user-virtual-machine:~$ nautilus -q
