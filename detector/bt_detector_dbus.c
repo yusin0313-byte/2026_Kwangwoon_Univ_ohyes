@@ -5,14 +5,38 @@
 
 #include <ctype.h> /* isalpha (ANSI제거용)*/
 
-#include "caafs_socket.h" /*socket headers and name*/
+/*소켓용*/
+#include <sys/socket.h> /*소켓 통신*/
+#include <sys/un.h> /*Unix Domain socket(host 내부 프로세스 간 통신용) 주소 구조체 정의용*/
+#include <unistd.h> /*fd 해제, 소켓 파일 삭제 close,unlink*/
 
-#include "caafs_struct.h" /*BTDevice*/
+#include <libgen.h> /*path 조작이 쉬움, dirname*/
+#include <sys/stat.h> /*mkdir */
 
+#define EXAMPLE_SOCK_NAME "example_sock.sock" /*.sock 는 없어도 됨*/
+
+/*블루투스 용 */
+#include <glib.h> /*확장 버전 libc*/
+#include <gio/gio.h> /*io 관련*/
+
+/*탐색 및 저장용*/
+
+#define MAX_DEVICE 256
+#define EXPIRE_SEC 60
+#define RSSI_THRESHOLD -80
+
+typedef struct
+{
+    gchar mac[18];
+    gint16 rssi;
+    time_t last_seen;
+
+} BTDevice;
 
 /* socket for sending data*/
-int aggregator_sock_fd = -1;
+int monitor_sock_fd = -1;
 struct sockaddr_un addr;
+
 
 BTDevice table[256] = {0,};
 int table_size = 0;
@@ -21,50 +45,44 @@ int table_size = 0;
 /*============================ socket =============================*/
 int set_socket()
 {
-    char* temp_cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
-    char cwd[256] = {0};
-    strcpy(cwd,temp_cwd);
-
+    char* cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
     fprintf(stdout,"detector's CWD: %s\n",cwd);
-    if(temp_cwd == NULL) { fprintf(stderr,"[set_socket] getcwd failed.\n"); return -1;}
+    if(cwd == NULL) { fprintf(stderr,"[MAIN] getcwd failed.\n"); return 1;}
 
     /* 경로 생성*/
-    char sock_path[256] = {0,} ;
-    strcpy(sock_path,dirname(temp_cwd));
+    char* sock_path = strdup(cwd);
+    dirname(sock_path);
     strcat(sock_path,"/sock");
     strcat(sock_path,"/");
-    strcat(sock_path,AGGREGATOR_SOCKET);
+    strcat(sock_path,EXAMPLE_SOCK_NAME);
     fprintf(stdout,"sock_path: %s\n",sock_path);
 
     /*소켓 만들기*/
     /*sock_fd setting*/
-    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0); 
+    monitor_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0); 
     
     /*목적지 설정*/
     addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
     
     strcpy(addr.sun_path,sock_path); /*set socket path*/
-    free(temp_cwd);
+    free(sock_path);
+    free(cwd);
 
     return 0;
 }
 
-int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
+int send_top20()
 {
     /*set sock 안되있으면 취소*/
-    if(aggregator_sock_fd == -1)
+    if(monitor_sock_fd == -1)
     {
         return -1;
     }
 
-    /*전달 할 구조체 생성,  값 세팅*/
-    DGRAM_Event dgram;
-    dgram.type = BT;
-    memcpy(&dgram.data,table,sizeof(BTDevice)*MAX_BT_DEVICE); /*목록에서 MAX_BT_DEVICE 개 복사해감*/
-
+    int count = table_size;
 
     /*전송 메세지 작성 및 전송*/
-    int sock_send_ret = sendto(aggregator_sock_fd, &dgram,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr,sizeof(addr));
+    int sock_send_ret = sendto(monitor_sock_fd, table,sizeof(BTDevice)*count,0,(struct sockaddr*)&addr,sizeof(addr));
 
     if (sock_send_ret < 0) 
     {
@@ -91,7 +109,6 @@ int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
 }
 /*============================================================================ */
 
-/* 찾은 블루투스 장치 배열에 추가*/
 void update_device(const gchar * mac, gint16 rssi)
 {
     /* RSSI 임계값 미만이면 무시 */
@@ -110,7 +127,7 @@ void update_device(const gchar * mac, gint16 rssi)
     
     /*신규 장치라면 */
 
-    if(table_size<MAX_BT_DEVICE)
+    if(table_size<MAX_DEVICE)
     {
         snprintf(table[table_size].mac,sizeof(table[0].mac),"%s",mac);
         table[table_size].rssi = rssi;
@@ -119,7 +136,6 @@ void update_device(const gchar * mac, gint16 rssi)
     }
 }
 
-/* 찾은 블루투스 장치 배열에서 제거*/
 void remove_device(const gchar *mac)
 {
     for (int i = 0; i < table_size; i++) {
@@ -132,7 +148,6 @@ void remove_device(const gchar *mac)
     }
 }
 
-/*sorting 에 사용하는 함수*/
 int compare_rssi(const void *a, const void *b)
 {
     BTDevice *da = (BTDevice *)a;
