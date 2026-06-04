@@ -1,6 +1,6 @@
 #!/bin/bash
 SESSION="caafs"
-MOUNT="/mnt/caafs"
+MOUNT="/tmp/fuse_root"
 
 # 기존 세션 제거 (재실행 시 충돌 방지)
 tmux kill-session -t $SESSION 2>/dev/null
