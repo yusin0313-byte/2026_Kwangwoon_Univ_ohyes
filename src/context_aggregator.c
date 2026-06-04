@@ -19,6 +19,9 @@ int aggregator_sock_fd = -1;
 struct sockaddr_un addr;
 int set_socket_env()
 {
+    /*소켓은 기존 파일 있으면 안됨, 있다면 지우고 시작*/
+    unlink(AGGREGATOR_SOCKET);
+
     fprintf(stdout,"Aggregator's set_socket()\n");
 
     /* 경로 생성*/

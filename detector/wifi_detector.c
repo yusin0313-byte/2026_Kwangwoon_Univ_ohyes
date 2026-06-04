@@ -42,7 +42,7 @@ int cmp(const void *a, const void *b) {
 int scan_wifi(Wifi* Wifis)
 {
     system("wpa_cli scan");  // 스캔 직접 트리거
-    sleep(2);                // 완료 대기
+    sleep(5);                // 완료 대기
     
     FILE* fp = popen("wpa_cli scan_results","r");/* 스캔 결과 얻기*/
     if(!fp){printf("popen failure.\n"); return -1;}
@@ -89,6 +89,7 @@ int main ()
     Wifi Wifis[WIFI_SCAN_MAX] = {0};
 
 
+    scan_wifi(Wifis);
     uint64_t exp;
     /* 30초 마다 wifi 스캔 결과 얻기 ( wpa 설정으로 30초 마다 refresh 하게 사전 설정 필요)*/
     while(1)
