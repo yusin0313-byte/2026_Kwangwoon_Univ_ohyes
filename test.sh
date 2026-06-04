@@ -25,5 +25,9 @@ tmux send-keys -t $SESSION:wifi "make -C detector wifi_detector && ./detector/wi
 tmux new-window -t $SESSION -n "bt"
 tmux send-keys -t $SESSION:bt "make -C detector bt_detector_dbus && ./detector/bt_detector_dbus" Enter
 
+# 6번 창: 테스트용 (마운트 포인트로 이동)
+tmux new-window -t $SESSION -n "test"
+tmux send-keys -t $SESSION:test "cd $MOUNT" Enter
+
 # 세션 attach (aggregator 창부터 보임)
 tmux attach -t $SESSION
