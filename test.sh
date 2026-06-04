@@ -1,33 +1,22 @@
 #!/bin/bash
-SESSION="caafs"
-MOUNT="/tmp/fuse_root"
+# 사전 조건: /etc/fuse.conf 에 "user_allow_other" 줄이 있어야 함
+# 없으면: sudo nano /etc/fuse.conf → "user_allow_other" 추가 후 저장
+MOUNT="/tmp/fuse_mount"
+sudo mkdir -p $MOUNT
 
-# 기존 세션 제거 (재실행 시 충돌 방지)
-tmux kill-session -t $SESSION 2>/dev/null
+sudo -v  # sudo 비밀번호 미리 입력 (캐시)
 
-# 1번 창: 수집기 (루트 Makefile → context_aggregator)
-tmux new-session -d -s $SESSION -n "aggregator"
-tmux send-keys -t $SESSION:aggregator "make context_aggregator && ./context_aggregator" Enter
+gnome-terminal --window --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; exec bash"
+gnome-terminal --window --title="helper"     -- bash -c "make -C external_module && ./external_module/ext_helper; exec bash"
+gnome-terminal --window --title="fuse"       -- bash -c "make fuse_caafs && sudo ./fuse_caafs $MOUNT -f -s -d -o allow_other; exec bash"
 
-# 2번 창: 헬퍼 (./external_module/ → ext_helper)
-tmux new-window -t $SESSION -n "helper"
-tmux send-keys -t $SESSION:helper "make -C external_module && ./external_module/ext_helper" Enter
+read -p "fuse 비밀번호 입력 완료 후 Enter..."
 
-# 3번 창: FUSE (루트 Makefile → fuse_caafs)
-tmux new-window -t $SESSION -n "fuse"
-tmux send-keys -t $SESSION:fuse "make fuse_caafs && sudo ./fuse_caafs $MOUNT -f -d -s" Enter
+WIFI_IF=$(iw dev | awk '/Interface/{print $2}' | head -1)  # WiFi 인터페이스명 자동 탐지
+sudo wpa_supplicant -B -i $WIFI_IF -c <(echo "ctrl_interface=/var/run/wpa_supplicant")  # wpa_supplicant 백그라운드 실행 (wpa_cli 동작에 필요)
+gnome-terminal --window --title="wifi"       -- bash -c "make -C detector wifi_detector && sudo ./detector/wifi_detector; exec bash"
+gnome-terminal --window --title="bt"         -- bash -c "make -C detector bt_detector_dbus && ./detector/bt_detector_dbus; exec bash"
 
-# 4번 창: WiFi 감지기 (./detector/ → wifi_detector)
-tmux new-window -t $SESSION -n "wifi"
-tmux send-keys -t $SESSION:wifi "make -C detector wifi_detector && ./detector/wifi_detector" Enter
+read -p "이어서 fuse 테스트 하려면 Enter..."
 
-# 5번 창: BT 감지기 (./detector/ → bt_detector_dbus)
-tmux new-window -t $SESSION -n "bt"
-tmux send-keys -t $SESSION:bt "make -C detector bt_detector_dbus && ./detector/bt_detector_dbus" Enter
-
-# 6번 창: 테스트용 (마운트 포인트로 이동)
-tmux new-window -t $SESSION -n "test"
-tmux send-keys -t $SESSION:test "cd $MOUNT" Enter
-
-# 세션 attach (aggregator 창부터 보임)
-tmux attach -t $SESSION
+gnome-terminal --window --title="test"       -- bash -c "cd $MOUNT"

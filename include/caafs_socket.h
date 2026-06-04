@@ -11,7 +11,7 @@
 
 
 /*======================== value settings ========================*/
-#define AGGREGATOR_SOCKET "aggregator_sock.sock" /*.sock 는 없어도 됨*/
+#define AGGREGATOR_SOCKET "/tmp/aggregator_sock.sock" /*.sock 는 없어도 됨*/
 #define EXT_SOCK_PATH "/tmp/caafs_ext_sock"
 
 

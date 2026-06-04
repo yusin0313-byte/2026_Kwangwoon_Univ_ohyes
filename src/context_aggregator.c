@@ -14,33 +14,24 @@ int aggregator_init()
 }
 
 /*=========================== socket dgram =================================*/
-
-
-/*mk dir for sock and clean sock files if already exist, 
-유닉스는 소켓 생성 시 기존 파일이 있다면 에러남.*/
-int set_sock_env(const char* cwd)
+/* socket for sending data*/
+int aggregator_sock_fd = -1;
+struct sockaddr_un addr;
+int set_socket_env()
 {
-    char* temp = malloc(MAX_PATH_LENGTH);
-    strcpy(temp,cwd);
-    strcat(temp,"/sock");
+    fprintf(stdout,"Aggregator's set_socket()\n");
+
+    /* 경로 생성*/
+    fprintf(stdout,"Aggregator sock_path: %s\n",AGGREGATOR_SOCKET);
+
+    /*소켓 만들기*/
+    /*sock_fd setting*/
+    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0); 
     
-    fprintf(stdout,"[SOCKENV] temp dir : %s\n",temp);
-
-    /*make dir for sock & check existence of socket file and directory*/
-    if((mkdir(temp,0755) != 0) && (errno != EEXIST))
-    { fprintf(stderr,"[SOCKENV] mkdir failed.\n"); perror(errno); exit(1);}
-    /*이미 socket file 있는 경우는 삭제*/
-    else if(errno == EEXIST) 
-    {
-        /*소켓 파일 이름들 넣기, 이미 존재하는 소켓 파일 삭제*/
-        strcat(temp,"/");
-        strcat(temp,AGGREGATOR_SOCKET); /*지우고 싶은 소켓 파일*/
-        if(unlink(temp)&& errno != ENOENT)
-        {fprintf(stderr,"[SOCKENV] unlink failed.\n"); perror(errno); exit(1);}
-        dirname(temp); /*다시 부모 경로로 만듦*/
-    }
-
-    free(temp);
+    /*목적지 설정*/
+    addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
+    strcpy(addr.sun_path,AGGREGATOR_SOCKET); /*set socket path*/
+    return 0;
 }
 
 /*=========================== shared mem =================================*/
@@ -133,29 +124,10 @@ int main()
 
     /*================================ unix socket communication ==============================*/
     /*========== 소켓용 환경 만들기 ==========*/
-    if(set_sock_env(cwd) != 0)
-    { fprintf(stderr,"[MAIN] set_sock_env failed.\n"); return 1;}
+    if(set_socket_env() != 0)
+    { fprintf(stderr,"[MAIN] set_socket_env failed.\n"); return 1;}
 
-    /* ========== 경로 생성 ==========*/
-    char* sock_path = malloc(MAX_PATH_LENGTH);
-    strcpy(sock_path,cwd);
-    strcat(sock_path,"/sock");
-    strcat(sock_path,"/");
-    strcat(sock_path,AGGREGATOR_SOCKET);
-
-    fprintf(stdout,"sock_path: %s\n",sock_path);
-    /* ========== 소켓 만들기 ========== */
-    /*fd 생성*/
-    int aggregator_socket = socket(PF_FILE,SOCK_DGRAM,0); /*연결 유지해야하면 SOCK_STREAM*/
-    
-    /*binding*/
-    struct sockaddr_un addr;
-    addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
-    
-    strcpy(addr.sun_path,sock_path); /*set socket path*/
-    free(sock_path);
-
-    bind(aggregator_socket,(struct sockaddr*)&addr,sizeof(addr));
+    bind(aggregator_sock_fd,(struct sockaddr*)&addr,sizeof(addr));
 
     /*================================ shared mem ===============================*/
     shm_init();
@@ -168,9 +140,9 @@ int main()
     /*========== 감시 할 이벤트 설정 ==========*/
     struct epoll_event register_events[10]; 
     register_events[0].events = EPOLLIN;
-    register_events[0].data.fd = aggregator_socket;
+    register_events[0].data.fd = aggregator_sock_fd;
     /* ========== 이벤트 등록 ========== */
-    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,aggregator_socket,&register_events[0]); 
+    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,aggregator_sock_fd,&register_events[0]); 
 
 
 
@@ -191,24 +163,24 @@ int main()
         {
             /*이벤트 구분*/
             
-            if(events[i].data.fd == aggregator_socket)/*특정 소켓에서 온 이벤트라면*/
+            if(events[i].data.fd == aggregator_sock_fd)/*특정 소켓에서 온 이벤트라면*/
             {
                 /*이벤트별 처리*/
                 
                 /*데이터 받는 변수*/
                 DGRAM_Event recv_data;
                 /*epoll은 알려주기만 하고 실제 데이터는 받아와야함.*/
-                recvfrom(aggregator_socket, &recv_data, sizeof(DGRAM_Event), 0, NULL, NULL);
+                recvfrom(aggregator_sock_fd, &recv_data, sizeof(DGRAM_Event), 0, NULL, NULL);
 
                 /*데이터 종류 별 처리*/
                 if(recv_data.type == BT)
                 {
-                    shm_update_bt(&recv_data.data.bt);
+                    shm_update_bt(recv_data.data.bt);
 
                 }
                 else if(recv_data.type == WIFI)
                 {
-                    shm_update_wifi(&recv_data.data.Wifis);
+                    shm_update_wifi(recv_data.data.Wifis);
 
                 }
             }
@@ -223,9 +195,9 @@ int main()
 
 
 
-    close(aggregator_socket);
+    close(aggregator_sock_fd);
     free(cwd);
-    monitor_destroy();
+    aggregator_destroy();
     return 0;
 
 }

@@ -11,30 +11,16 @@
 
 #include "caafs_struct.h" /*Wifi*/
 
+/*============================ socket =============================*/
 /* socket for sending data*/
 int aggregator_sock_fd = -1;
 struct sockaddr_un addr;
-
-BTDevice table[256] = {0,};
-int table_size = 0;
-
-/*============================ socket =============================*/
 int set_socket()
 {
-    char* temp_cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
-    char cwd[256] = {0};
-    strcpy(cwd,temp_cwd);
-
-    fprintf(stdout,"detector's CWD: %s\n",cwd);
-    if(temp_cwd == NULL) { fprintf(stderr,"[set_socket] getcwd failed.\n"); return -1;}
+    fprintf(stdout,"WIFI detector's set_socket()\n");
 
     /* 경로 생성*/
-    char sock_path[256] = {0,} ;
-    strcpy(sock_path,dirname(temp_cwd));
-    strcat(sock_path,"/sock");
-    strcat(sock_path,"/");
-    strcat(sock_path,AGGREGATOR_SOCKET);
-    fprintf(stdout,"sock_path: %s\n",sock_path);
+    fprintf(stdout,"WIFI sock_path: %s\n",AGGREGATOR_SOCKET);
 
     /*소켓 만들기*/
     /*sock_fd setting*/
@@ -42,10 +28,7 @@ int set_socket()
     
     /*목적지 설정*/
     addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
-    
-    strcpy(addr.sun_path,sock_path); /*set socket path*/
-    free(temp_cwd);
-
+    strcpy(addr.sun_path,AGGREGATOR_SOCKET); /*set socket path*/
     return 0;
 }
 
@@ -58,36 +41,37 @@ int cmp(const void *a, const void *b) {
 
 int scan_wifi(Wifi* Wifis)
 {
-    FILE* fp = popen("wpa_cli scan_results","r");
-        if(!fp){printf("popen failure.\n"); return -1;}
+    system("wpa_cli scan");  // 스캔 직접 트리거
+    sleep(2);                // 완료 대기
+    
+    FILE* fp = popen("wpa_cli scan_results","r");/* 스캔 결과 얻기*/
+    if(!fp){printf("popen failure.\n"); return -1;}
         
-        char line[ WIFI_SCAN_LINE_LEN ] = {0};
+    char line[ WIFI_SCAN_LINE_LEN ] = {0};
 
         /*첫 두 줄 skip*/
-        fgets(line, sizeof(line),fp);
-        fgets(line, sizeof(line),fp);
+    fgets(line, sizeof(line),fp);
+    fgets(line, sizeof(line),fp);
 
-        int n = 0;
-        while (n < WIFI_SCAN_MAX && fgets(line, sizeof(line), fp)) {
-            Wifi ap = {0};
-            int freq;
-            sscanf(line, "%17s %d %d %*s %32[^\n]", ap.bssid, &freq, &ap.signal, ap.ssid);
-            Wifis[n] = ap;
-            n++;
-        }
+    int n = 0;
+    while (n < WIFI_SCAN_MAX && fgets(line, sizeof(line), fp)) {
+        Wifi ap = {0};
+        int freq;
+        sscanf(line, "%17s %d %d %*s %32[^\n]", ap.bssid, &freq, &ap.signal, ap.ssid);
+        Wifis[n] = ap;
+        n++;
+    }
 
-        pclose(fp);
-        qsort(Wifis,n,sizeof(Wifi),cmp);
+    pclose(fp);
+    qsort(Wifis,n,sizeof(Wifi),cmp);
 
-        int printcounter = n >= 5 ? 5 : n;
-        for (size_t i = 0; i < printcounter; i++)
-        {
-            printf("[WIFI] BSSID: %s, %d dBm, SSID: %s\n", Wifis[i].bssid,Wifis[i].signal,Wifis[i].ssid);
-        }
-        
-
-        return n; /* 스캔 한 수 만큼 리턴*/
-
+    int printcounter = n >= 5 ? 5 : n;
+    for (size_t i = 0; i < printcounter; i++)
+    {
+        printf("[WIFI] BSSID: %s, %d dBm, SSID: %s\n", Wifis[i].bssid,Wifis[i].signal,Wifis[i].ssid);
+    }
+    
+    return n; /* 스캔 한 수 만큼 리턴*/
 }
 
 /* sudo ./wifi_detector로 실행*/
@@ -122,7 +106,7 @@ int main ()
         sent_data.type = WIFI;
         memcpy(sent_data.data.Wifis,Wifis,sizeof(Wifi)*n);
 
-        sendto(aggregator_sock_fd,&sent_data,sizeof(Wifi)*n,0,(struct sockaddr*)&addr, sizeof(addr));
+        sendto(aggregator_sock_fd,&sent_data,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr, sizeof(addr));
 
         read(tfd,&exp,sizeof(exp)); /*30sec wait*/
         

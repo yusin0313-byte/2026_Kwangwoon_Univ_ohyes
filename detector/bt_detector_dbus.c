@@ -13,7 +13,8 @@
 #include <libgen.h> /*path 조작이 쉬움, dirname*/
 #include <sys/stat.h> /*mkdir */
 
-#define EXAMPLE_SOCK_NAME "example_sock.sock" /*.sock 는 없어도 됨*/
+#include "caafs_socket.h" /*socket headers and name*/
+#include "caafs_struct.h" /*Wifi*/
 
 /*블루투스 용 */
 #include <glib.h> /*확장 버전 libc*/
@@ -25,64 +26,46 @@
 #define EXPIRE_SEC 60
 #define RSSI_THRESHOLD -80
 
-typedef struct
-{
-    gchar mac[18];
-    gint16 rssi;
-    time_t last_seen;
-
-} BTDevice;
-
-/* socket for sending data*/
-int monitor_sock_fd = -1;
-struct sockaddr_un addr;
-
-
 BTDevice table[256] = {0,};
 int table_size = 0;
 
-
 /*============================ socket =============================*/
+/* socket for sending data*/
+int aggregator_sock_fd = -1;
+struct sockaddr_un addr;
 int set_socket()
 {
-    char* cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
-    fprintf(stdout,"detector's CWD: %s\n",cwd);
-    if(cwd == NULL) { fprintf(stderr,"[MAIN] getcwd failed.\n"); return 1;}
+    fprintf(stdout,"BT detector's set_socket()\n");
 
     /* 경로 생성*/
-    char* sock_path = strdup(cwd);
-    dirname(sock_path);
-    strcat(sock_path,"/sock");
-    strcat(sock_path,"/");
-    strcat(sock_path,EXAMPLE_SOCK_NAME);
-    fprintf(stdout,"sock_path: %s\n",sock_path);
+    fprintf(stdout,"BT sock_path: %s\n",AGGREGATOR_SOCKET);
 
     /*소켓 만들기*/
     /*sock_fd setting*/
-    monitor_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0); 
+    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0); 
     
     /*목적지 설정*/
     addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
-    
-    strcpy(addr.sun_path,sock_path); /*set socket path*/
-    free(sock_path);
-    free(cwd);
-
+    strcpy(addr.sun_path,AGGREGATOR_SOCKET); /*set socket path*/
     return 0;
 }
 
-int send_top20()
+int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
 {
     /*set sock 안되있으면 취소*/
-    if(monitor_sock_fd == -1)
+    if(aggregator_sock_fd == -1)
     {
         return -1;
     }
 
-    int count = table_size;
+    /*전달 할 구조체 생성,  값 세팅*/
+    DGRAM_Event dgram;
+    dgram.type = BT;
+    memcpy(&dgram.data,table,sizeof(BTDevice)*MAX_BT_DEVICE); /*목록에서 MAX_BT_DEVICE 개 복사해감*/
+
 
     /*전송 메세지 작성 및 전송*/
-    int sock_send_ret = sendto(monitor_sock_fd, table,sizeof(BTDevice)*count,0,(struct sockaddr*)&addr,sizeof(addr));
+    int sock_send_ret = sendto(aggregator_sock_fd, &dgram,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr,sizeof(addr));
 
     if (sock_send_ret < 0) 
     {
