@@ -2,7 +2,7 @@
 #define CAAFS_STRUCT
 
 
-
+#include <time.h>
 /*=============================== BT ===============================*/
 /*블루투스 용 */
 #include <glib.h> /*확장 버전 libc*/

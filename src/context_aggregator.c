@@ -72,18 +72,19 @@ void shm_update_bt(BTDevice* new_context_bt)
     memcpy(curr_context->bt,new_context_bt,sizeof(BTDevice)*MAX_BT_DEVICE);
     
     /*잘 옮겨졌나 출력 부분*/
-    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    mvprintw(1,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     for (size_t i = 0; i < MAX_BT_DEVICE; i++)
     {
         if(new_context_bt[i].rssi == 0) break;
-        fprintf(stdout,"MAC: %s, RSSI: %d\n", \
+        mvprintw(2+i,0,"MAC: %s, RSSI: %d", \
                         curr_context->bt[i].mac,curr_context->bt[i].rssi);
         
         
     }
-    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    mvprintw(2+MAX_BT_DEVICE,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     
     sem_post(shm_sema); /*unlock SEMA*/
+    refresh();
 }
 
 void shm_update_wifi(Wifi* new_context_wifi)
@@ -93,17 +94,15 @@ void shm_update_wifi(Wifi* new_context_wifi)
     memcpy(curr_context->Wifis,new_context_wifi,sizeof(Wifi)*WIFI_SCAN_MAX);
     
    /*잘 옮겨졌나 출력 부분*/
-    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
     for (size_t i = 0; i < MAX_BT_DEVICE; i++)
     {
         if(new_context_wifi[i].signal == 0) break;
-        fprintf(stdout,"MAC(BSSID): %s, Signal: %d, SSID: %s\n", \
+        mvprintw(3+MAX_BT_DEVICE+i,0,"MAC(BSSID): %s, Signal: %d, SSID: %s", \
                         new_context_wifi[i].bssid,new_context_wifi[i].signal,new_context_wifi[i].ssid);
-        
-        
     }
-    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    mvprintw(3+MAX_BT_DEVICE*2,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     sem_post(shm_sema); /*unlock SEMA*/
+    refresh();
 }
 
 /*end of the contxt_aggregator*/
@@ -124,6 +123,7 @@ int main()
     char* cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
     fprintf(stdout,"CWD: %s\n",cwd);
     if(cwd == NULL) { fprintf(stderr,"[MAIN] getcwd failed.\n"); return 1;}
+    free(cwd);
 
     /*================================ unix socket communication ==============================*/
     /*========== 소켓용 환경 만들기 ==========*/
@@ -151,12 +151,23 @@ int main()
 
     struct epoll_event events[10]; /*발생한 이벤트들을 담을 대기열, 데이터는 없고 알리기만 함*/
 
+    initscr(); /*모니터링 화면 시작*/
+    int ticks = 0;
     /* ========== 계속 돌면서 감지기에서 이벤트 오기를 대기 ========== */
     while(1)
     {
         /*이벤트 처리하는 동안 온 이벤트는 최대 10개 담을 수 있음, 즉각 반응*/
         int event_cnt = 0; /* 그동안 온 이벤트 수*/
-
+        if(ticks %5 == 0)
+        {
+            time_t now = time(NULL);
+            struct tm *t = localtime(&now);
+            mvprintw(0, 0, "%04d-%02d-%02d %02d:%02d:%02d", \
+                    t->tm_year+1900, t->tm_mon+1, t->tm_mday, \
+                    t->tm_hour, t->tm_min, t->tm_sec);
+            if(ticks >2000000000) ticks=0;        
+        }
+        refresh();
         /*==================== 이벤트 대기 ====================*/
         event_cnt = epoll_wait(fd_epoll, events, 10, -1); /*-1 == 무한대기*/
         if(event_cnt == -1) { fprintf(stderr,"[EPOLL] epoll_wait failed.\n"); return 1;}
@@ -197,9 +208,8 @@ int main()
 
 
 
-
+    endwin(); /*모니터링 화면 종료*/
     close(aggregator_sock_fd);
-    free(cwd);
     aggregator_destroy();
     return 0;
 

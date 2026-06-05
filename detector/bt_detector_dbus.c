@@ -207,7 +207,9 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
     /*DBUS 연결 객체, signal 송신측("org.bluez"), 기기 경로("/org/bluez/hci1/dev_AA_BB..."), 
     인터페이스 명 , signal이름("interfacesAdded"), 실제 데이터(Mac,Rssi 등), 사용자 데이터*/
 {
-    mvprintw(0,0, "BT event%.*s",tick%20,"|||||||||||||||||||||||||||||||");
+    struct tm *t = localtime(&(time_t){time(NULL)});
+    mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec);
+    mvprintw(0,30,"  BT event%.*s", tick%20, "|||||||||||||||||||||||||||||||");
     tick++;
     refresh();
 
@@ -254,7 +256,9 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
 void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar *object_path, 
     const gchar *iface, const gchar *sig_name,GVariant *params,gpointer user_data)
 {
-    mvprintw(0,0, "BT event%.*s",tick%20,"|||||||||||||||||||||||||||||||");
+    struct tm *t = localtime(&(time_t){time(NULL)});
+    mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec);
+    mvprintw(0,30,"  BT event%.*s", tick%20, "|||||||||||||||||||||||||||||||");
     tick++;
     refresh();
 

@@ -12,6 +12,8 @@
 /*감지기에서 오는 값 확인*/
 #include <sys/epoll.h>
 
+/*모니터링 출력*/
+#include <ncurses.h>
 /*================================= values settings ==================================*/
 #define MAX_POLICIES 64 /*임시 value*/
 #define MAX_POLICY_LENGTH 512 /*임시 value*/

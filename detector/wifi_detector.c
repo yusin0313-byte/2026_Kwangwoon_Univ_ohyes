@@ -100,9 +100,15 @@ int main ()
 
     initscr(); /* ncurses(모니터링화면) 시작*/
 
+    int ticks = 0;
     /* 30초 마다 wifi 스캔 결과 얻기 ( wpa 설정으로 30초 마다 refresh 하게 사전 설정 필요)*/
     while(1)
     {
+        struct tm *t = localtime(&(time_t){time(NULL)});
+        mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d  WIFI event :%.*s", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec, ticks%20, "||||||||||||");
+        ticks++;
+        if(ticks > 2000000000) ticks = 0;
+        refresh();
 
         /*읽은 wifi 수를 반환*/
         int n = scan_wifi(Wifis);
