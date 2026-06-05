@@ -11,6 +11,8 @@
 
 #include "caafs_struct.h" /*Wifi*/
 
+#include <ncurses.h> /*모니터링용 출력*/
+
 /*============================ socket =============================*/
 /* socket for sending data*/
 int aggregator_sock_fd = -1;
@@ -41,7 +43,7 @@ int cmp(const void *a, const void *b) {
 
 int scan_wifi(Wifi* Wifis)
 {
-    system("wpa_cli scan");  // 스캔 직접 트리거
+    system("wpa_cli scan > /dev/null 2>&1");  // 스캔 직접 트리거, 출력 결과는 날리기
     sleep(5);                // 완료 대기
     
     FILE* fp = popen("wpa_cli scan_results","r");/* 스캔 결과 얻기*/
@@ -66,10 +68,14 @@ int scan_wifi(Wifi* Wifis)
     qsort(Wifis,n,sizeof(Wifi),cmp);
 
     int printcounter = n >= 5 ? 5 : n;
+    mvprintw(1,0,"============================== [WIFI] ==============================");
     for (size_t i = 0; i < printcounter; i++)
     {
-        printf("[WIFI] BSSID: %s, %d dBm, SSID: %s\n", Wifis[i].bssid,Wifis[i].signal,Wifis[i].ssid);
+        mvprintw(i+2,0,"[WIFI] BSSID: %s, %d dBm, SSID: %s\n", Wifis[i].bssid,Wifis[i].signal,Wifis[i].ssid);
     }
+    mvprintw(printcounter+2,0,"====================================================================");
+    
+    refresh();
     
     return n; /* 스캔 한 수 만큼 리턴*/
 }
@@ -91,6 +97,9 @@ int main ()
 
     scan_wifi(Wifis);
     uint64_t exp;
+
+    initscr(); /* ncurses(모니터링화면) 시작*/
+
     /* 30초 마다 wifi 스캔 결과 얻기 ( wpa 설정으로 30초 마다 refresh 하게 사전 설정 필요)*/
     while(1)
     {
@@ -112,6 +121,7 @@ int main ()
         read(tfd,&exp,sizeof(exp)); /*30sec wait*/
         
     }
+    endwin();
 }
 
 

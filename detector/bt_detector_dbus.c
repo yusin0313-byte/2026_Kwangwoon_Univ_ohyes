@@ -173,13 +173,13 @@ gboolean on_timer(gpointer user_data)
     refresh();/*모니터링 화면 새로고침*/
 
     /*sending data to aggregator*/
-    // int send_top20_ret = send_top20();
-    // if(send_top20_ret == -1)
-    // {
-    //     endwin();
-    //     fprintf(stderr,"[on_timer] send_top 20 ERR.\n");
-    //     exit(1);
-    // }
+    int send_top20_ret = send_top20();
+    if(send_top20_ret == -1)
+    {
+        endwin();
+        fprintf(stderr,"[on_timer] send_top 20 ERR.\n");
+        exit(1);
+    }
 
     return G_SOURCE_CONTINUE;
 }
