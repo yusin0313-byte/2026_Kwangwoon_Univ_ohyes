@@ -20,6 +20,9 @@
 #include <glib.h> /*확장 버전 libc*/
 #include <gio/gio.h> /*io 관련*/
 
+/* 화면 출력 */
+#include <ncurses.h>
+
 /*탐색 및 저장용*/
 
 #define MAX_DEVICE 256
@@ -28,6 +31,8 @@
 
 BTDevice table[256] = {0,};
 int table_size = 0;
+
+static int tick = 0;
 
 /*============================ socket =============================*/
 /* socket for sending data*/
@@ -157,20 +162,24 @@ gboolean on_timer(gpointer user_data)
     /* 2. RSSI 내림차순 정렬 */
     qsort(table, table_size, sizeof(BTDevice), compare_rssi);
 
-    /* 3. top 20 출력 (나중에 소켓 전송으로 교체) */
+    /* 3. top 20 출력 */
     int top = table_size < 20 ? table_size : 20;
-    fprintf(stdout, "--- top %d ---\n", top);
+    mvprintw(1,0,"==================== top %d ====================\n", top);
     for (int i = 0; i < top; i++) {
-        fprintf(stdout, "%d. MAC: %s  RSSI: %d dBm\n",
-                i + 1, table[i].mac, table[i].rssi);
+        mvprintw(i+2,0, "%d. MAC: %s, RSSI: %d dBm",i + 1, table[i].mac, table[i].rssi);
     }
+    mvprintw(top+2,0,"================================================\n", top);
+
+    refresh();/*모니터링 화면 새로고침*/
+
     /*sending data to aggregator*/
-    int send_top20_ret = send_top20();
-    if(send_top20_ret == -1)
-    {
-        fprintf(stderr,"[on_timer] send_top 20 ERR.\n");
-        exit(1);
-    }
+    // int send_top20_ret = send_top20();
+    // if(send_top20_ret == -1)
+    // {
+    //     endwin();
+    //     fprintf(stderr,"[on_timer] send_top 20 ERR.\n");
+    //     exit(1);
+    // }
 
     return G_SOURCE_CONTINUE;
 }
@@ -198,6 +207,11 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
     /*DBUS 연결 객체, signal 송신측("org.bluez"), 기기 경로("/org/bluez/hci1/dev_AA_BB..."), 
     인터페이스 명 , signal이름("interfacesAdded"), 실제 데이터(Mac,Rssi 등), 사용자 데이터*/
 {
+    mvprintw(0,0, "BT event%.*s",tick%20,"|||||||||||||||||||||||||||||||");
+    tick++;
+    refresh();
+
+
     const gchar *path;
     GVariant *iface_dict;
 
@@ -225,7 +239,7 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
         rssi =g_variant_get_int16(rssi_v);
     }
 
-    fprintf(stdout,"[NEW] MAC : %s RSSI: %d dBm\n",mac,rssi);
+    // fprintf(stdout,"[NEW] MAC : %s RSSI: %d dBm\n",mac,rssi);
     update_device(mac,rssi);
 
     /*Mem free*/
@@ -240,6 +254,10 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
 void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar *object_path, 
     const gchar *iface, const gchar *sig_name,GVariant *params,gpointer user_data)
 {
+    mvprintw(0,0, "BT event%.*s",tick%20,"|||||||||||||||||||||||||||||||");
+    tick++;
+    refresh();
+
     const gchar *iface_name;
     GVariant *changed;
 
@@ -263,7 +281,7 @@ void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar
         extract_mac(object_path, mac, sizeof(mac));
 
         gint16 rssi = g_variant_get_int16(rssi_v);
-        fprintf(stdout, "[CHG] MAC: %s  RSSI: %d dBm\n", mac, rssi);
+        // fprintf(stdout, "[CHG] MAC: %s  RSSI: %d dBm\n", mac, rssi);
         update_device(mac,rssi);
 
 
@@ -300,7 +318,7 @@ void on_interfaces_removed(GDBusConnection*conn,const gchar *sender, const gchar
             /*get MAC addr*/            
             gchar mac[18] = {0};
             extract_mac(path,mac,sizeof(mac));
-            fprintf(stdout,"[DEL] MAC : %s\n",mac);
+            // fprintf(stdout,"[DEL] MAC : %s\n",mac);
             remove_device(mac);
 
             g_variant_unref(item);
@@ -317,7 +335,7 @@ void on_interfaces_removed(GDBusConnection*conn,const gchar *sender, const gchar
 /*sudo ./실행명 으로 실행*/
 /*동글 자동으로 절전모드됨 -> echo 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control 설정*/
 int main()
-{
+{  
     set_socket();
 
     GError *err = NULL; /*save err when occured*/
@@ -384,12 +402,18 @@ int main()
         return 1;
     }                                        
 
+
+        /* 모니터링 설정 */
+    initscr(); noecho();
+
     /*timer settings*/
     g_timeout_add_seconds(10,on_timer,NULL);
 
    /*4. 대기*/
    g_main_loop_run(g_main_loop_new(NULL,FALSE));
+   endwin();
 
+   
    return 0;
 
 }

@@ -1,6 +1,6 @@
 CC:=gcc
 CFLAGS := -Wall -I../include $(shell pkg-config --cflags gio-2.0)
-LDFLAGS := $(shell pkg-config --libs gio-2.0)
+LDFLAGS := -lncurses $(shell pkg-config --libs gio-2.0)
 
 SRCS := bt_detector_dbus.c
 
