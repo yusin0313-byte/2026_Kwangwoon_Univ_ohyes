@@ -49,7 +49,7 @@ int set_socket()
     return 0;
 }
 
-int send_top20()
+int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
 {
     /*set sock 안되있으면 취소*/
     if(aggregator_sock_fd == -1)
@@ -57,10 +57,14 @@ int send_top20()
         return -1;
     }
 
-    int count = table_size;
+    /*전달 할 구조체 생성,  값 세팅*/
+    DGRAM_Event dgram;
+    dgram.type = BT;
+    memcpy(&dgram.data,table,sizeof(BTDevice)*MAX_BT_DEVICE); /*목록에서 MAX_BT_DEVICE 개 복사해감*/
+
 
     /*전송 메세지 작성 및 전송*/
-    int sock_send_ret = sendto(aggregator_sock_fd, table,sizeof(BTDevice)*count,0,(struct sockaddr*)&addr,sizeof(addr));
+    int sock_send_ret = sendto(aggregator_sock_fd, &dgram,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr,sizeof(addr));
 
     if (sock_send_ret < 0) 
     {
@@ -87,6 +91,7 @@ int send_top20()
 }
 /*============================================================================ */
 
+/* 찾은 블루투스 장치 배열에 추가*/
 void update_device(const gchar * mac, gint16 rssi)
 {
     /* RSSI 임계값 미만이면 무시 */
@@ -114,6 +119,7 @@ void update_device(const gchar * mac, gint16 rssi)
     }
 }
 
+/* 찾은 블루투스 장치 배열에서 제거*/
 void remove_device(const gchar *mac)
 {
     for (int i = 0; i < table_size; i++) {
@@ -126,6 +132,7 @@ void remove_device(const gchar *mac)
     }
 }
 
+/*sorting 에 사용하는 함수*/
 int compare_rssi(const void *a, const void *b)
 {
     BTDevice *da = (BTDevice *)a;
