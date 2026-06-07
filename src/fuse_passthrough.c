@@ -43,60 +43,6 @@ void print_context(Context* ctx) {
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
     }
 }
-/*=========================== socket for externel connection =================================*/
-
-int external_fd;
-struct sockaddr_un external_dst_addr;
-
-int notify_external(char* opcode, char* path)
-{
-    if(external_fd <0)
-    {
-        printf("[FUSE] external_fd ERR.\n");
-        return -1;
-    }
-
-    fcntl(external_fd, F_SETFL, O_NONBLOCK); /*non blocking send*/
-    DGRAM_External msg;
-    memset(&msg, 0, sizeof(msg)); 
-    strcpy(msg.ops,opcode);
-    strcpy(msg.target_path,path);
-    ssize_t r = sendto(external_fd, &msg, sizeof(DGRAM_External), 0,(struct sockaddr*)&external_dst_addr, sizeof(external_dst_addr));
-
-    
-    printf("[FUSE] send msg to external helper:\n%s:%s\nr value : %zd\n",msg.ops,msg.target_path,r);
-    return (r == sizeof(DGRAM_External)) ? 0 : -1;
-}
-
-/*=========================== shared mem =================================*/
-/*공유 메모리용 전역 변수*/
-static Context* shm_context;
-static sem_t* shm_sema;
-
-/*공유 메모리 연결*/
-void shm_attach()
-{
-    int fd_shm = shm_open(SHM_NAME,O_RDONLY,0600);
-
-    /*읽기 전용으로 매핑*/
-    shm_context=mmap(NULL,sizeof(Context),PROT_READ,MAP_SHARED,fd_shm,0);
-
-    /*이미 존재하는 세마포어 연결*/
-    shm_sema = sem_open(SEM_NAME,0);
-
-    close(fd_shm);
-
-}
-
-Context* shm_read()
-{
-    Context* temp_context;
-    sem_wait(shm_sema);
-    temp_context = shm_context;
-    sem_post(shm_sema);
-    return temp_context;
-
-}
 
 /*=========================== LOGGING =================================*/
 
@@ -196,6 +142,75 @@ static void *ctx_watch(void *arg) {
         usleep(200000);
     }
     return NULL;
+}
+
+// ============================================================================
+// 3. CAAFS 핵심 정책 평가 엔진 (xattr 파싱)
+// ============================================================================
+static int get_current_hour() {
+    time_t now = time(NULL);
+    struct tm *tm_info = localtime(&now);
+    return tm_info->tm_hour;
+}
+
+// 반환값: 0 (허용), 1 (hide 처리), 2 (deny 처리), 3 (read_only 처리)
+static int evaluate_policy(const char *path, char *out_action) {
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    char policy_buf[1024];
+    ssize_t res = lgetxattr(fullpath, "user.cafs.policy", policy_buf, sizeof(policy_buf) - 1);
+    if (res <= 0) return 0; // 정책이 없으면 통과
+
+    policy_buf[res] = '\0';
+    
+    // 1. 외부 수집 문맥 (Wi-Fi, BT 등)
+    Context* ctx = shm_read(); 
+    (void)ctx; // 현재 버전에서는 경고(Warning) 방지용으로 추가
+    
+    // 2. FUSE 내부 자체 수집 문맥 (Time) - 딜레이 0초
+    int current_hour = get_current_hour(); 
+
+    char *saveptr;
+    char *rule = strtok_r(policy_buf, ";", &saveptr);
+    
+    while (rule != NULL) {
+        int condition_matched = 0; 
+
+        char *time_ptr = strstr(rule, "[time:");
+        if (time_ptr) {
+            int start, end;
+            if (sscanf(time_ptr, "[time:%d-%d]", &start, &end) == 2) {
+                if (start <= end) {
+                    if (current_hour >= start && current_hour < end) condition_matched = 1;
+                } else {
+                    if (current_hour >= start || current_hour < end) condition_matched = 1;
+                }
+            }
+        } 
+        else {
+            condition_matched = 1; 
+        }
+
+        if (condition_matched) {
+            if (strstr(rule, "[hide]")) {
+                strcpy(out_action, "hide");
+                return 1; 
+            } 
+            else if (strstr(rule, "[deny]")) {
+                strcpy(out_action, "DENY_ACCESS");
+                return 2; 
+            }
+            else if (strstr(rule, "[read_only]")) {
+                strcpy(out_action, "READ_ONLY_MODE");
+                return 3;
+            }
+        }
+        
+        rule = strtok_r(NULL, ";", &saveptr);
+    }
+    
+    return 0;
 }
 
 // ============================================================================
