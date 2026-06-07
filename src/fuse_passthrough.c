@@ -36,6 +36,12 @@ static void make_fullpath(char fullpath[PATH_MAX], const char *path) {
     snprintf(fullpath, PATH_MAX, "%s%s", rootdir, path);
 }
 
+static int get_current_hour() {
+    time_t now = time(NULL);
+    struct tm *tm_info = localtime(&now);
+    return tm_info->tm_hour;
+}
+
 static void write_log(const char *fmt, ...) {
     FILE *fp = fopen("fuse_log.txt", "a");
     if (!fp) return;
@@ -120,43 +126,72 @@ static void *ctx_watch(void *arg) {
 // 3. CAAFS 핵심 정책 평가 엔진 (xattr 파싱)
 // ============================================================================
 // 반환값: 0 (허용), 1 (hide 처리), 2 (deny 처리)
+// 반환값: 0 (허용), 1 (hide 처리), 2 (deny 처리), 3 (read_only 처리)
 static int evaluate_policy(const char *path, char *out_action) {
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
     char policy_buf[1024];
-    // 파이썬 설정툴과 맞춘 xattr 키 사용 (user.cafs.policy)
     ssize_t res = lgetxattr(fullpath, "user.cafs.policy", policy_buf, sizeof(policy_buf) - 1);
-    if (res <= 0) return 0; // 정책이 없으면 무조건 허용
+    if (res <= 0) return 0; // 정책이 없으면 통과
 
     policy_buf[res] = '\0';
-    Context* ctx = shm_read(); // 최신 물리적 문맥 확보
+    
+    // 1. 외부 수집 문맥 (Wi-Fi, BT 등) - 현재는 가져오기만 함
+    Context* ctx = shm_read(); 
+    
+    // 2. FUSE 내부 자체 수집 문맥 (Time) - 딜레이 0초
+    int current_hour = get_current_hour(); 
 
-    // 다중 룰 파싱 (예: [id][time:22-06][hide];[id2][wifi:KNU][deny])
     char *saveptr;
     char *rule = strtok_r(policy_buf, ";", &saveptr);
     
     while (rule != NULL) {
-        // --- (MVP 임시 조건 평가) ---
-        // 실제로는 rule 내부의 [조건들]을 정규식이나 문자열 검색으로 파싱하여
-        // ctx->Wifis 등과 비교하는 로직이 들어갑니다.
-        // 현재는 "룰이 존재하기만 하면 해당 액션을 트리거"하도록 간소화합니다.
-        
-        if (strstr(rule, "[hide]")) {
-            strcpy(out_action, "hide");
-            return 1; 
+        int condition_matched = 0; // 이 룰이 현재 문맥과 일치하는가?
+
+        // ---------------------------------------------------------
+        // [문맥 판단 로직 1] 시간 조건 파싱 및 비교
+        // ---------------------------------------------------------
+        char *time_ptr = strstr(rule, "[time:");
+        if (time_ptr) {
+            int start, end;
+            // 예: "[time:22-06]" 형태에서 숫자 추출
+            if (sscanf(time_ptr, "[time:%d-%d]", &start, &end) == 2) {
+                if (start <= end) {
+                    // 주간 모드 (예: 09-18)
+                    if (current_hour >= start && current_hour < end) condition_matched = 1;
+                } else {
+                    // 야간/새벽 모드 (예: 22-06) -> 22시 이상이거나 6시 미만일 때
+                    if (current_hour >= start || current_hour < end) condition_matched = 1;
+                }
+            }
         } 
-        else if (strstr(rule, "[deny]")) {
-            strcpy(out_action, "DENY_ACCESS");
-            return 2; 
+        else {
+            // 조건 태그가 아예 없다면 무조건 발동하는 룰로 간주
+            condition_matched = 1; 
         }
-        else if (strstr(rule, "[read_only]")) {
-            strcpy(out_action, "READ_ONLY_MODE");
-            return 3;
+
+        // ---------------------------------------------------------
+        // [액션 라우팅] 조건이 일치했다면 어떤 조치를 취할 것인가?
+        // ---------------------------------------------------------
+        if (condition_matched) {
+            if (strstr(rule, "[hide]")) {
+                strcpy(out_action, "hide");
+                return 1; 
+            } 
+            else if (strstr(rule, "[deny]")) {
+                strcpy(out_action, "DENY_ACCESS");
+                return 2; 
+            }
+            else if (strstr(rule, "[read_only]")) {
+                strcpy(out_action, "READ_ONLY_MODE");
+                return 3;
+            }
         }
         
         rule = strtok_r(NULL, ";", &saveptr);
     }
+    
     return 0; // 걸리는 정책이 없으면 허용
 }
 
