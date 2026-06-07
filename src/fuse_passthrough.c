@@ -28,7 +28,6 @@
 #include <signal.h>
 #include <pthread.h>
 
-#define PATH_MAX 1024
 
 /*=========================== 기타 함수 =================================*/
 /*현재 문맥 출력*/
@@ -65,10 +64,9 @@ int notify_external(char* opcode, char* path)
     ssize_t r = sendto(external_fd, &msg, sizeof(DGRAM_External), 0,(struct sockaddr*)&external_dst_addr, sizeof(external_dst_addr));
 
     
-    printf("[FUSE] send msg to external helper:\n%s:%s\nr value : %d\n",msg.ops,msg.target_path,r);
+    printf("[FUSE] send msg to external helper:\n%s:%s\nr value : %zd\n",msg.ops,msg.target_path,r);
     return (r == sizeof(DGRAM_External)) ? 0 : -1;
 }
-
 
 /*=========================== shared mem =================================*/
 /*공유 메모리용 전역 변수*/
