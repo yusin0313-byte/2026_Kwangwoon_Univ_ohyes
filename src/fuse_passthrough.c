@@ -22,7 +22,11 @@
 
 #include "shm_context.h"
 #include "context_aggregator.h"
+#include "caafs_socket.h"
 #include "caafs_struct.h"
+
+#include <signal.h>
+#include <pthread.h>
 
 #define PATH_MAX 1024
 
@@ -40,6 +44,31 @@ void print_context(Context* ctx) {
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
     }
 }
+/*=========================== socket for externel connection =================================*/
+
+int external_fd;
+struct sockaddr_un external_dst_addr;
+
+int notify_external(char* opcode, char* path)
+{
+    if(external_fd <0)
+    {
+        printf("[FUSE] external_fd ERR.\n");
+        return -1;
+    }
+
+    fcntl(external_fd, F_SETFL, O_NONBLOCK); /*non blocking send*/
+    DGRAM_External msg;
+    memset(&msg, 0, sizeof(msg)); 
+    strcpy(msg.ops,opcode);
+    strcpy(msg.target_path,path);
+    ssize_t r = sendto(external_fd, &msg, sizeof(DGRAM_External), 0,(struct sockaddr*)&external_dst_addr, sizeof(external_dst_addr));
+
+    
+    printf("[FUSE] send msg to external helper:\n%s:%s\nr value : %d\n",msg.ops,msg.target_path,r);
+    return (r == sizeof(DGRAM_External)) ? 0 : -1;
+}
+
 
 /*=========================== shared mem =================================*/
 /*공유 메모리용 전역 변수*/
@@ -71,7 +100,7 @@ Context* shm_read()
 
 }
 
-/*=========================== FUSE =================================*/
+/*=========================== LOGGING =================================*/
 
 // 원본 디렉토리
 // 지정할 수 있게 구현 후 추후 변수로 변경해야함
@@ -124,28 +153,85 @@ static void log_result(const char *op, const char *path, int result)
         write_log("op=%s path=%s result=%d", op, path, result);
     }
 }
+/* =========================== FUSE REFRESH TEST ==========================*/
+static pthread_t ctx_watch_tid;
+static struct fuse *g_fuse;
+static int refresh_fd;
+static struct sockaddr_un refresh_addr;
+static void *ctx_watch(void *arg) {
+    Context prev = {0};
+    while (1) {
+        Context *cur = shm_read();
+        if (memcmp(cur, &prev, sizeof(Context)) != 0) {
+            prev = *cur;
+            printf("[FUSE] CONTEXT CHANGED\n");
+            sendto(refresh_fd, "r", 1, 0,(struct sockaddr*)&refresh_addr, sizeof(refresh_addr));
+        }
+
+        usleep(200000);
+    }
+
+    return NULL;
+}
+/*=========================== FUSE =================================*/
 
 static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
     (void) conn;
     (void) cfg;
 
+    cfg->entry_timeout = 0;
+    cfg->attr_timeout = 0;
+    cfg->negative_timeout = 0;
+
     mkdir(rootdir,0666);
 
+    /* setting sockets*/
+    external_fd = socket(AF_UNIX,SOCK_DGRAM,0);
+    if(external_fd <0) return NULL;
+
+    external_dst_addr.sun_family = AF_UNIX;
+    strcpy(external_dst_addr.sun_path,EXT_SOCK_PATH);
+    /* end of setting sockets*/
+
+    /* 새로고침용*/
+    refresh_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    refresh_addr.sun_family = AF_UNIX;
+    strcpy(refresh_addr.sun_path, "/tmp/caafs.sock");
+
     shm_attach(); // 공유메모리 시작
+
+    g_fuse = fuse_get_context()->fuse;
+    pthread_create(&ctx_watch_tid, NULL, ctx_watch, NULL);
+
     write_log("op=init path=/ result=0"); // 로깅
+    
     return NULL;
 }
 
 static void caf_destroy(void *private_data)
 {
     (void)private_data;
+    close(external_fd); /*close external socket*/
     write_log("op=destroy path=/ result=0");
+    
+    pthread_cancel(ctx_watch_tid);
+    pthread_join(ctx_watch_tid, NULL);
 }
 
 static int caf_getattr(const char *path, struct stat *stbuf, struct fuse_file_info *fi)
 {
     (void) fi;
+
+    if(strcmp("/refresh_testA.txt", path) == 0 ||strcmp("/refresh_testB.txt", path) == 0)
+    {
+        memset(stbuf, 0, sizeof(struct stat));
+        stbuf->st_mode = S_IFREG | 0444;
+        stbuf->st_nlink = 1;
+        stbuf->st_size = 0;
+        return 0;
+    }
+
 
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
@@ -157,6 +243,11 @@ static int caf_getattr(const char *path, struct stat *stbuf, struct fuse_file_in
         res = 0;
 
     log_result("getattr", path, res);
+    
+    /*소켓 테스트 */
+    notify_external("our caf_getattr",fullpath);
+
+
     return res;
 }
 
@@ -182,6 +273,7 @@ static int caf_opendir(const char *path, struct fuse_file_info *fi)
 
 static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t offset, struct fuse_file_info *fi, enum fuse_readdir_flags flags)
 {
+    printf("READDIR CALLED\n");
     (void) offset;
     (void) fi;
     (void) flags;
@@ -218,6 +310,16 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
     fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
     print_context(curr_context);
     fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+
+    /*testing refresh*/
+    if(time(NULL) %3 == 0)
+    {
+        filler(buf,"refresh_testA.txt",NULL,0,0);
+    }
+    else
+    {
+        filler(buf,"refresh_testB.txt",NULL,0,0);
+    }
 
     return 0;
 }

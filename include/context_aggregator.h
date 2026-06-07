@@ -12,27 +12,13 @@
 /*감지기에서 오는 값 확인*/
 #include <sys/epoll.h>
 
+/*모니터링 출력*/
+#include <ncurses.h>
 /*================================= values settings ==================================*/
-#define POLICY_PATH "/home/user/CAAFS/json_folder" /*임시 value*/
 #define MAX_POLICIES 64 /*임시 value*/
 #define MAX_POLICY_LENGTH 512 /*임시 value*/
 #define MAX_PATH_LENGTH 256 /*임시 value*/
 
 #define EPOLL_SIZE 50 /*임시 value*/
-
-/*================================= structure settings ==================================*/
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 #endif // CONTEXT_MONITOR_H

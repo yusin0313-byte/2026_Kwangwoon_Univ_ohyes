@@ -2,7 +2,7 @@
 #define CAAFS_STRUCT
 
 
-
+#include <time.h>
 /*=============================== BT ===============================*/
 /*블루투스 용 */
 #include <glib.h> /*확장 버전 libc*/
@@ -23,6 +23,7 @@
 #define WIFI_SCAN_LINE_LEN 512
 #define WIFI_SCAN_MAX 32 /*max scan wifi num*/
 #define WIFI_CONTEXT_NEEDED 5 /*5개만 받기*/
+
 
 /*=============================== BT ===============================*/
 
@@ -46,8 +47,10 @@ typedef struct
 
 /*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
 
+
 typedef enum {BT, WIFI} DetectorType;
 
+/*send to aggregator*/
 typedef struct
 {
     DetectorType type;
@@ -59,6 +62,7 @@ typedef struct
 } DGRAM_Event;
 
 
+/*for shared mem between aggregator<->FUSE*/
 typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
@@ -67,5 +71,14 @@ typedef struct
 
 
 } Context;
+
+/*for FUSE -> external helper*/
+typedef struct
+{
+    char ops[20];
+    char target_path[512];
+    // char auth; /*권한?*/
+}DGRAM_External;
+
 
 #endif /*CAAFS_STRUCT*/

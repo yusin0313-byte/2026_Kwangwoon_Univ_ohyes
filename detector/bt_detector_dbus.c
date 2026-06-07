@@ -5,36 +5,45 @@
 
 #include <ctype.h> /* isalpha (ANSI제거용)*/
 
+/*소켓용*/
+#include <sys/socket.h> /*소켓 통신*/
+#include <sys/un.h> /*Unix Domain socket(host 내부 프로세스 간 통신용) 주소 구조체 정의용*/
+#include <unistd.h> /*fd 해제, 소켓 파일 삭제 close,unlink*/
+
+#include <libgen.h> /*path 조작이 쉬움, dirname*/
+#include <sys/stat.h> /*mkdir */
+
 #include "caafs_socket.h" /*socket headers and name*/
+#include "caafs_struct.h" /*Wifi*/
 
-#include "caafs_struct.h" /*BTDevice*/
+/*블루투스 용 */
+#include <glib.h> /*확장 버전 libc*/
+#include <gio/gio.h> /*io 관련*/
 
+/* 화면 출력 */
+#include <ncurses.h>
 
-/* socket for sending data*/
-int aggregator_sock_fd = -1;
-struct sockaddr_un addr;
+/*탐색 및 저장용*/
+
+#define MAX_DEVICE 256
+#define EXPIRE_SEC 60
+#define RSSI_THRESHOLD -80
 
 BTDevice table[256] = {0,};
 int table_size = 0;
 
+static int tick = 0;
 
 /*============================ socket =============================*/
+/* socket for sending data*/
+int aggregator_sock_fd = -1;
+struct sockaddr_un addr;
 int set_socket()
 {
-    char* temp_cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
-    char cwd[256] = {0};
-    strcpy(cwd,temp_cwd);
-
-    fprintf(stdout,"detector's CWD: %s\n",cwd);
-    if(temp_cwd == NULL) { fprintf(stderr,"[set_socket] getcwd failed.\n"); return -1;}
+    fprintf(stdout,"BT detector's set_socket()\n");
 
     /* 경로 생성*/
-    char sock_path[256] = {0,} ;
-    strcpy(sock_path,dirname(temp_cwd));
-    strcat(sock_path,"/sock");
-    strcat(sock_path,"/");
-    strcat(sock_path,AGGREGATOR_SOCKET);
-    fprintf(stdout,"sock_path: %s\n",sock_path);
+    fprintf(stdout,"BT sock_path: %s\n",AGGREGATOR_SOCKET);
 
     /*소켓 만들기*/
     /*sock_fd setting*/
@@ -42,10 +51,7 @@ int set_socket()
     
     /*목적지 설정*/
     addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
-    
-    strcpy(addr.sun_path,sock_path); /*set socket path*/
-    free(temp_cwd);
-
+    strcpy(addr.sun_path,AGGREGATOR_SOCKET); /*set socket path*/
     return 0;
 }
 
@@ -91,7 +97,6 @@ int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
 }
 /*============================================================================ */
 
-/* 찾은 블루투스 장치 배열에 추가*/
 void update_device(const gchar * mac, gint16 rssi)
 {
     /* RSSI 임계값 미만이면 무시 */
@@ -110,7 +115,7 @@ void update_device(const gchar * mac, gint16 rssi)
     
     /*신규 장치라면 */
 
-    if(table_size<MAX_BT_DEVICE)
+    if(table_size<MAX_DEVICE)
     {
         snprintf(table[table_size].mac,sizeof(table[0].mac),"%s",mac);
         table[table_size].rssi = rssi;
@@ -119,7 +124,6 @@ void update_device(const gchar * mac, gint16 rssi)
     }
 }
 
-/* 찾은 블루투스 장치 배열에서 제거*/
 void remove_device(const gchar *mac)
 {
     for (int i = 0; i < table_size; i++) {
@@ -132,7 +136,6 @@ void remove_device(const gchar *mac)
     }
 }
 
-/*sorting 에 사용하는 함수*/
 int compare_rssi(const void *a, const void *b)
 {
     BTDevice *da = (BTDevice *)a;
@@ -159,17 +162,21 @@ gboolean on_timer(gpointer user_data)
     /* 2. RSSI 내림차순 정렬 */
     qsort(table, table_size, sizeof(BTDevice), compare_rssi);
 
-    /* 3. top 20 출력 (나중에 소켓 전송으로 교체) */
+    /* 3. top 20 출력 */
     int top = table_size < 20 ? table_size : 20;
-    fprintf(stdout, "--- top %d ---\n", top);
+    mvprintw(1,0,"==================== top %d ====================\n", top);
     for (int i = 0; i < top; i++) {
-        fprintf(stdout, "%d. MAC: %s  RSSI: %d dBm\n",
-                i + 1, table[i].mac, table[i].rssi);
+        mvprintw(i+2,0, "%d. MAC: %s, RSSI: %d dBm",i + 1, table[i].mac, table[i].rssi);
     }
+    mvprintw(top+2,0,"================================================\n", top);
+
+    refresh();/*모니터링 화면 새로고침*/
+
     /*sending data to aggregator*/
     int send_top20_ret = send_top20();
     if(send_top20_ret == -1)
     {
+        endwin();
         fprintf(stderr,"[on_timer] send_top 20 ERR.\n");
         exit(1);
     }
@@ -200,6 +207,13 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
     /*DBUS 연결 객체, signal 송신측("org.bluez"), 기기 경로("/org/bluez/hci1/dev_AA_BB..."), 
     인터페이스 명 , signal이름("interfacesAdded"), 실제 데이터(Mac,Rssi 등), 사용자 데이터*/
 {
+    struct tm *t = localtime(&(time_t){time(NULL)});
+    mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec);
+    mvprintw(0,30,"  BT event%.*s", tick%20, "|||||||||||||||||||||||||||||||");
+    tick++;
+    refresh();
+
+
     const gchar *path;
     GVariant *iface_dict;
 
@@ -227,7 +241,7 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
         rssi =g_variant_get_int16(rssi_v);
     }
 
-    fprintf(stdout,"[NEW] MAC : %s RSSI: %d dBm\n",mac,rssi);
+    // fprintf(stdout,"[NEW] MAC : %s RSSI: %d dBm\n",mac,rssi);
     update_device(mac,rssi);
 
     /*Mem free*/
@@ -242,6 +256,12 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
 void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar *object_path, 
     const gchar *iface, const gchar *sig_name,GVariant *params,gpointer user_data)
 {
+    struct tm *t = localtime(&(time_t){time(NULL)});
+    mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec);
+    mvprintw(0,30,"  BT event%.*s", tick%20, "|||||||||||||||||||||||||||||||");
+    tick++;
+    refresh();
+
     const gchar *iface_name;
     GVariant *changed;
 
@@ -265,7 +285,7 @@ void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar
         extract_mac(object_path, mac, sizeof(mac));
 
         gint16 rssi = g_variant_get_int16(rssi_v);
-        fprintf(stdout, "[CHG] MAC: %s  RSSI: %d dBm\n", mac, rssi);
+        // fprintf(stdout, "[CHG] MAC: %s  RSSI: %d dBm\n", mac, rssi);
         update_device(mac,rssi);
 
 
@@ -302,7 +322,7 @@ void on_interfaces_removed(GDBusConnection*conn,const gchar *sender, const gchar
             /*get MAC addr*/            
             gchar mac[18] = {0};
             extract_mac(path,mac,sizeof(mac));
-            fprintf(stdout,"[DEL] MAC : %s\n",mac);
+            // fprintf(stdout,"[DEL] MAC : %s\n",mac);
             remove_device(mac);
 
             g_variant_unref(item);
@@ -319,7 +339,7 @@ void on_interfaces_removed(GDBusConnection*conn,const gchar *sender, const gchar
 /*sudo ./실행명 으로 실행*/
 /*동글 자동으로 절전모드됨 -> echo 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control 설정*/
 int main()
-{
+{  
     set_socket();
 
     GError *err = NULL; /*save err when occured*/
@@ -386,12 +406,18 @@ int main()
         return 1;
     }                                        
 
+
+        /* 모니터링 설정 */
+    initscr(); noecho();
+
     /*timer settings*/
     g_timeout_add_seconds(10,on_timer,NULL);
 
    /*4. 대기*/
    g_main_loop_run(g_main_loop_new(NULL,FALSE));
+   endwin();
 
+   
    return 0;
 
 }

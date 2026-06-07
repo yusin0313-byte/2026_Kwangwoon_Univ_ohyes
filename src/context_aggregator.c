@@ -14,33 +14,27 @@ int aggregator_init()
 }
 
 /*=========================== socket dgram =================================*/
-
-
-/*mk dir for sock and clean sock files if already exist, 
-유닉스는 소켓 생성 시 기존 파일이 있다면 에러남.*/
-int set_sock_env(const char* cwd)
+/* socket for sending data*/
+int aggregator_sock_fd = -1;
+struct sockaddr_un addr;
+int set_socket_env()
 {
-    char* temp = malloc(MAX_PATH_LENGTH);
-    strcpy(temp,cwd);
-    strcat(temp,"/sock");
+    /*소켓은 기존 파일 있으면 안됨, 있다면 지우고 시작*/
+    unlink(AGGREGATOR_SOCKET);
+
+    fprintf(stdout,"Aggregator's set_socket()\n");
+
+    /* 경로 생성*/
+    fprintf(stdout,"Aggregator sock_path: %s\n",AGGREGATOR_SOCKET);
+
+    /*소켓 만들기*/
+    /*sock_fd setting*/
+    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0); 
     
-    fprintf(stdout,"[SOCKENV] temp dir : %s\n",temp);
-
-    /*make dir for sock & check existence of socket file and directory*/
-    if((mkdir(temp,0755) != 0) && (errno != EEXIST))
-    { fprintf(stderr,"[SOCKENV] mkdir failed.\n"); perror(errno); exit(1);}
-    /*이미 socket file 있는 경우는 삭제*/
-    else if(errno == EEXIST) 
-    {
-        /*소켓 파일 이름들 넣기, 이미 존재하는 소켓 파일 삭제*/
-        strcat(temp,"/");
-        strcat(temp,AGGREGATOR_SOCKET); /*지우고 싶은 소켓 파일*/
-        if(unlink(temp)&& errno != ENOENT)
-        {fprintf(stderr,"[SOCKENV] unlink failed.\n"); perror(errno); exit(1);}
-        dirname(temp); /*다시 부모 경로로 만듦*/
-    }
-
-    free(temp);
+    /*목적지 설정*/
+    addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
+    strcpy(addr.sun_path,AGGREGATOR_SOCKET); /*set socket path*/
+    return 0;
 }
 
 /*=========================== shared mem =================================*/
@@ -78,18 +72,19 @@ void shm_update_bt(BTDevice* new_context_bt)
     memcpy(curr_context->bt,new_context_bt,sizeof(BTDevice)*MAX_BT_DEVICE);
     
     /*잘 옮겨졌나 출력 부분*/
-    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    mvprintw(1,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     for (size_t i = 0; i < MAX_BT_DEVICE; i++)
     {
         if(new_context_bt[i].rssi == 0) break;
-        fprintf(stdout,"MAC: %s, RSSI: %d\n", \
+        mvprintw(2+i,0,"MAC: %s, RSSI: %d", \
                         curr_context->bt[i].mac,curr_context->bt[i].rssi);
         
         
     }
-    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    mvprintw(2+MAX_BT_DEVICE,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     
     sem_post(shm_sema); /*unlock SEMA*/
+    refresh();
 }
 
 void shm_update_wifi(Wifi* new_context_wifi)
@@ -99,17 +94,15 @@ void shm_update_wifi(Wifi* new_context_wifi)
     memcpy(curr_context->Wifis,new_context_wifi,sizeof(Wifi)*WIFI_SCAN_MAX);
     
    /*잘 옮겨졌나 출력 부분*/
-    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
     for (size_t i = 0; i < MAX_BT_DEVICE; i++)
     {
         if(new_context_wifi[i].signal == 0) break;
-        fprintf(stdout,"MAC(BSSID): %s, Signal: %d, SSID: %s\n", \
+        mvprintw(3+MAX_BT_DEVICE+i,0,"MAC(BSSID): %s, Signal: %d, SSID: %s", \
                         new_context_wifi[i].bssid,new_context_wifi[i].signal,new_context_wifi[i].ssid);
-        
-        
     }
-    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    mvprintw(3+MAX_BT_DEVICE*2,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     sem_post(shm_sema); /*unlock SEMA*/
+    refresh();
 }
 
 /*end of the contxt_aggregator*/
@@ -130,32 +123,14 @@ int main()
     char* cwd = getcwd(NULL,0); /*동적 할당: 현재 작업 경로 얻기*/
     fprintf(stdout,"CWD: %s\n",cwd);
     if(cwd == NULL) { fprintf(stderr,"[MAIN] getcwd failed.\n"); return 1;}
+    free(cwd);
 
     /*================================ unix socket communication ==============================*/
     /*========== 소켓용 환경 만들기 ==========*/
-    if(set_sock_env(cwd) != 0)
-    { fprintf(stderr,"[MAIN] set_sock_env failed.\n"); return 1;}
+    if(set_socket_env() != 0)
+    { fprintf(stderr,"[MAIN] set_socket_env failed.\n"); return 1;}
 
-    /* ========== 경로 생성 ==========*/
-    char* sock_path = malloc(MAX_PATH_LENGTH);
-    strcpy(sock_path,cwd);
-    strcat(sock_path,"/sock");
-    strcat(sock_path,"/");
-    strcat(sock_path,AGGREGATOR_SOCKET);
-
-    fprintf(stdout,"sock_path: %s\n",sock_path);
-    /* ========== 소켓 만들기 ========== */
-    /*fd 생성*/
-    int aggregator_socket = socket(PF_FILE,SOCK_DGRAM,0); /*연결 유지해야하면 SOCK_STREAM*/
-    
-    /*binding*/
-    struct sockaddr_un addr;
-    addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
-    
-    strcpy(addr.sun_path,sock_path); /*set socket path*/
-    free(sock_path);
-
-    bind(aggregator_socket,(struct sockaddr*)&addr,sizeof(addr));
+    bind(aggregator_sock_fd,(struct sockaddr*)&addr,sizeof(addr));
 
     /*================================ shared mem ===============================*/
     shm_init();
@@ -166,22 +141,33 @@ int main()
 
 
     /*========== 감시 할 이벤트 설정 ==========*/
-    struct epoll_event event[10]; 
-    event[0].events = EPOLLIN;
-    event[0].data.fd = aggregator_socket;
+    struct epoll_event register_events[10]; 
+    register_events[0].events = EPOLLIN;
+    register_events[0].data.fd = aggregator_sock_fd;
     /* ========== 이벤트 등록 ========== */
-    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,aggregator_socket,&event[0]); 
+    epoll_ctl(fd_epoll,EPOLL_CTL_ADD,aggregator_sock_fd,&register_events[0]); 
 
 
 
     struct epoll_event events[10]; /*발생한 이벤트들을 담을 대기열, 데이터는 없고 알리기만 함*/
 
+    initscr(); /*모니터링 화면 시작*/
+    int ticks = 0;
     /* ========== 계속 돌면서 감지기에서 이벤트 오기를 대기 ========== */
     while(1)
     {
         /*이벤트 처리하는 동안 온 이벤트는 최대 10개 담을 수 있음, 즉각 반응*/
         int event_cnt = 0; /* 그동안 온 이벤트 수*/
-
+        if(ticks %5 == 0)
+        {
+            time_t now = time(NULL);
+            struct tm *t = localtime(&now);
+            mvprintw(0, 0, "%04d-%02d-%02d %02d:%02d:%02d", \
+                    t->tm_year+1900, t->tm_mon+1, t->tm_mday, \
+                    t->tm_hour, t->tm_min, t->tm_sec);
+            if(ticks >2000000000) ticks=0;        
+        }
+        refresh();
         /*==================== 이벤트 대기 ====================*/
         event_cnt = epoll_wait(fd_epoll, events, 10, -1); /*-1 == 무한대기*/
         if(event_cnt == -1) { fprintf(stderr,"[EPOLL] epoll_wait failed.\n"); return 1;}
@@ -191,24 +177,24 @@ int main()
         {
             /*이벤트 구분*/
             
-            if(events[i].data.fd == aggregator_socket)/*특정 소켓에서 온 이벤트라면*/
+            if(events[i].data.fd == aggregator_sock_fd)/*특정 소켓에서 온 이벤트라면*/
             {
                 /*이벤트별 처리*/
                 
                 /*데이터 받는 변수*/
                 DGRAM_Event recv_data;
                 /*epoll은 알려주기만 하고 실제 데이터는 받아와야함.*/
-                recvfrom(aggregator_socket, &recv_data, sizeof(DGRAM_Event), 0, NULL, NULL);
+                recvfrom(aggregator_sock_fd, &recv_data, sizeof(DGRAM_Event), 0, NULL, NULL);
 
                 /*데이터 종류 별 처리*/
                 if(recv_data.type == BT)
                 {
-                    shm_update_bt(&recv_data.data.bt);
+                    shm_update_bt(recv_data.data.bt);
 
                 }
                 else if(recv_data.type == WIFI)
                 {
-                    shm_update_wifi(&recv_data.data.Wifis);
+                    shm_update_wifi(recv_data.data.Wifis);
 
                 }
             }
@@ -222,10 +208,9 @@ int main()
 
 
 
-
-    close(aggregator_socket);
-    free(cwd);
-    monitor_destroy();
+    endwin(); /*모니터링 화면 종료*/
+    close(aggregator_sock_fd);
+    aggregator_destroy();
     return 0;
 
 }
