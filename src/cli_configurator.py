@@ -35,7 +35,12 @@ class LightweightMVPConfigurator:
 
         action_val = inquirer.select(
             message="지정된 시간에 파일 상태:",
-            choices=["hide (숨김)", "show (보임)"]
+            choices=[
+                "hide (숨김 - 목록에서 제거)", 
+                "show (보임 - 기본 상태)", 
+                "deny (접근 차단 - 팝업 트리거)", 
+                "read_only (읽기 전용 - 쓰기 차단)"
+            ]
         ).execute().split(" ")[0]
 
         # 데이터 변환 (빈 값이면 'X')
