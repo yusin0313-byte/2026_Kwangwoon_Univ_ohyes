@@ -32,11 +32,9 @@ msg_queue = queue.Queue()
 
 def udp_server_thread():
     """백그라운드에서 FUSE 데몬의 UNIX 소켓 신호를 수신하는 스레드"""
-    # 기존에 남아있는 소켓 파일 찌꺼기 삭제
     if os.path.exists(EXT_SOCK_PATH):
         os.remove(EXT_SOCK_PATH)
 
-    # AF_UNIX (로컬 통신), SOCK_DGRAM (데이터그램) 소켓 생성
     server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     server.bind(EXT_SOCK_PATH)
 
@@ -44,29 +42,21 @@ def udp_server_thread():
 
     while True:
         try:
-            # C 구조체 크기를 고려해 넉넉한 버퍼 할당
             data, _ = server.recvfrom(2048)
             
-            # C 구조체의 문자열은 NULL(\x00)로 끝남. 이를 파싱하여 분리
-            decoded_data = data.decode('utf-8', errors='ignore')
+            # 1. 널 바이트 덩어리나 쓰레기 값을 안전하게 필터링
+            decoded_data = data.decode('utf-8', errors='ignore').strip('\x00')
             parts = [p for p in decoded_data.split('\x00') if p.strip()]
             
+            # 2. 정확히 2개(opcode, path)의 데이터가 들어왔을 때만 큐에 단 1번 삽입
             if len(parts) >= 2:
                 opcode = parts[0].strip()
                 target_path = parts[1].strip()
-
-                print(f"[수신] OP: {opcode} | PATH: {target_path}")
+                print(f"[수신 정상] OP: {opcode} | PATH: {target_path}")
                 msg_queue.put((opcode, target_path))
             else:
-                print(f"[경고] 규격에 맞지 않는 소켓 데이터 수신 : {parts}")
-                opcode = "UNKNOWN"
-                target_path = decoded_data.replace('\x00', ' ').strip()
-
-            print(f"[수신] OP: {opcode} | PATH: {target_path}")
-            
-            # 수신된 데이터를 GUI를 띄우기 위해 큐에 삽입
-            msg_queue.put((opcode, target_path))
-            
+                print(f"[수신 무시] 알 수 없는 데이터 형식 (길이: {len(parts)}): {parts}")
+                
         except Exception as e:
             print(f"[소켓 에러] {e}")
 
@@ -86,6 +76,9 @@ def check_queue(root):
 def show_popup(opcode, target_path):
     """실제 화면 중앙에 경고 팝업을 띄우는 함수"""
     
+    #렌더링 충돌 방지
+    os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
+    
     # 1. 방어적 로직: C 데몬에서 온 신호가 '차단(DENY, hide, crypto_lock 등)'과 관련이 없으면 무시
     valid_actions = ["DENY", "hide", "read_only"] 
     if not any(action in opcode for action in valid_actions):
@@ -100,7 +93,7 @@ def show_popup(opcode, target_path):
     popup.attributes('-topmost', True) 
     
     # 2. UI 문구 개선: 사용자가 직관적으로 '차단 당했음'을 알 수 있도록 붉은색 경고 강화
-    lbl_title = tk.Label(popup, text="🚫 파일 접근 거부됨 (Access Denied)", font=("Arial", 14, "bold"), fg="red")
+    lbl_title = tk.Label(popup, text="ACCESS DENIED", fg="red")
     lbl_title.pack(pady=10)
     
     lbl_info = tk.Label(popup, text=f"문맥 보안 정책에 의해 해당 파일의 I/O가 커널 수준에서 차단되었습니다.\n\n[발동된 정책] {opcode}\n[타겟 경로] {target_path}", font=("Arial", 10))
