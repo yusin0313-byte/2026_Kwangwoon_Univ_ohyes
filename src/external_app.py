@@ -7,6 +7,51 @@ import re
 
 HEADER_FILE_PATH = "../include/caafs_socket.h"
 
+class ContextRegistry:
+    def __init__(self, mount_point):
+        self.mount_point = mount_point
+        # 인메모리 레지스트리: 디스크 대신 파이썬 메모리에 정책을 올려둡니다.
+        # 구조: { "/mnt/cafs_test/sub/doc.txt": {"start": 9, "end": 18, "action": "auto_run"} }
+        self.registry = {} 
+        self.xattr_key = "user.cafs.policy"
+
+    def build_initial_registry(self):
+        """부팅 시 딱 1번 실행되어 하위 폴더까지 모든 파일의 정책을 긁어옵니다."""
+        print(f"[*] 시스템 부팅: '{self.mount_point}' 및 하위 폴더 전수 스캔을 시작합니다...")
+        
+        # 🔍 os.walk를 사용하여 끝단까지 파고드는 재귀(Recursive) 탐색
+        for root, dirs, files in os.walk(self.mount_point):
+            # [엔지니어링 팁] .git이나 휴지통 같은 불필요한 시스템 폴더는 스캔에서 제외
+            dirs[:] = [d for d in dirs if not d.startswith('.')]
+            
+            for file in files:
+                full_path = os.path.join(root, file)
+                self._scan_single_file(full_path)
+                
+        print(f"[*] 초기화 완료: 총 {len(self.registry)}개의 자동 실행 대상이 레지스트리에 등록되었습니다.")
+
+    def _scan_single_file(self, file_path):
+        """단일 파일의 xattr을 읽고 auto_run 정책이 있으면 메모리에 저장합니다."""
+        try:
+            xattr_bytes = os.getxattr(file_path, self.xattr_key)
+            policy_string = xattr_bytes.decode('utf-8')
+            
+            # 파이썬 규격(rule_id | start | end | action) 파싱
+            parts = policy_string.split('|')
+            if len(parts) == 4:
+                action = parts[3].strip()
+                
+                # '자동 실행(auto_run)' 정책을 가진 파일만 레지스트리에 올림 (메모리 절약)
+                if action == "auto_run":
+                    self.registry[file_path] = {
+                        "rule_id": parts[0].strip(),
+                        "start_t": int(parts[1]) if parts[1].strip().isdigit() else -1,
+                        "end_t": int(parts[2]) if parts[2].strip().isdigit() else -1,
+                        "action": action
+                    }
+        except OSError:
+            pass # 정책이 부여되지 않은 일반 파일은 조용히 무시합니다.
+
 def get_socket_path_from_header(header_path, define_macro):
     """C 헤더 파일에서 특정 매크로(#define)의 문자열 값을 추출합니다."""
     try:

@@ -39,7 +39,8 @@ class LightweightMVPConfigurator:
                 "hide (숨김 - 목록에서 제거)", 
                 "show (보임 - 기본 상태)", 
                 "deny (접근 차단 - 팝업 트리거)", 
-                "read_only (읽기 전용 - 쓰기 차단)"
+                "read_only (읽기 전용 - 쓰기 차단)",
+                "auto_run (능동형 - 문맥 진입 시 자동 실행)" # <--- 신규 추가
             ]
         ).execute().split(" ")[0]
 
