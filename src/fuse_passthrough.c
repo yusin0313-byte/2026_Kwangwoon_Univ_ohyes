@@ -417,23 +417,32 @@ static int caf_rename(const char *from, const char *to, unsigned int flags)
 static int caf_open(const char *path, struct fuse_file_info *fi) {
     char action[64] = {0};
     int policy_status = evaluate_policy(path, action);
-
-    // [파이프라인 변조] 평가 결과가 '2 (deny)' 또는 '1 (hide 된 것을 억지로 열려할 때)' 차단
-    if (policy_status == 1 || policy_status == 2) {
-        write_log("op=open path=%s DENIED by Policy Engine", path);
-        
-        // 커널에 에러를 던지기 직전, 외부 파이썬 팝업 데몬으로 알림 쏘기
-        notify_external(action, path);
-        
-        return -EACCES; // Permission Denied
+    
+    // 1. 완벽한 차단 (deny)
+    if (policy_status == 2) { 
+        write_log("[BLOCK] Access Denied to %s. Triggering popup.", path);
+        notify_external("DENY_ACCESS", path); 
+        return -EACCES; 
+    }
+    
+    // 2. 읽기 전용 (read_only) 처리 추가
+    if (policy_status == 3) {
+        // 파일을 열려는 목적(flags)이 '오직 읽기(O_RDONLY)'가 아니라면 차단!
+        if ((fi->flags & O_ACCMODE) != O_RDONLY) {
+            write_log("[BLOCK] Write attempt to Read-Only file: %s", path);
+            // 파이썬 UI가 인식할 수 있도록 "read_only" 키워드를 포함하여 신호 전송
+            notify_external("read_only_BLOCK", path); 
+            return -EACCES; // Permission denied 반환
+        }
     }
 
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
-    int fd = open(fullpath, fi->flags);
-    if (fd == -1) return -errno;
 
-    fi->fh = fd;
+    int res = open(fullpath, fi->flags);
+    if (res == -1) return -errno;
+
+    fi->fh = res;
     return 0;
 }
 
@@ -451,19 +460,20 @@ static int caf_read(const char *path, char *buf, size_t size, off_t offset, stru
     return (int)res;
 }
 
-static int caf_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
-{
-    int fd = (int) fi->fh;
-    ssize_t res = pwrite(fd, buf, size, offset);
-    if (res == -1)
-    {
-        int err = -errno;
-        write_log("op=write path=%s size=%zu offset=%ld result=%d errno=%d msg=%s", path, size, (long)offset, err, -err, strerror(-err));
-        return err;
+static int caf_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+    // ====================================================================
+    // 🛡️ [보안 패치] deny 및 read_only 상태일 때 물리적 쓰기 원천 차단
+    // ====================================================================
+    char action[64] = {0};
+    int policy_status = evaluate_policy(path, action);
+    if (policy_status == 2 || policy_status == 3) {
+        return -EACCES; // 쓰기 금지
     }
+    // ====================================================================
 
-    write_log("op=write path=%s size=%zu offset=%ld result=%zd", path, size, (long)offset, res);
-    return (int)res;
+    int res = pwrite(fi->fh, buf, size, offset);
+    if (res == -1) res = -errno;
+    return res;
 }
 
 static int caf_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
