@@ -10,7 +10,7 @@ CFLAGS := -Wall -g -Iinclude $(shell pkg-config --cflags $(PKG_MODULES))
 
 # [링커 플래그 분리]
 LDFLAGS_CTX  := -lpthread -lncurses -lrt $(shell pkg-config --libs gio-2.0)
-LDFLAGS_FUSE := -lpthread -lrt $(shell pkg-config --libs fuse)
+LDFLAGS_FUSE := -lpthread -lrt $(shell pkg-config --libs fuse3)
 
 # [소스 및 오브젝트]
 SRCS_CTX  := src/context_aggregator.c

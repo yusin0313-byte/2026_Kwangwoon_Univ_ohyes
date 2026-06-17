@@ -86,10 +86,10 @@ static void log_result(const char *op, const char *path, int result) {
 }
 
 // ============================================================================
-// 2. 공유 메모리 (Context) 및 소켓 (IPC) 시스템
+// 2. 공유 메모리 (Context) 및 소켓 (IPC) 시스템 (방탄 패치 적용)
 // ============================================================================
-static Context* shm_context;
-static sem_t* shm_sema;
+static Context* shm_context = NULL;
+static sem_t* shm_sema = NULL;
 int external_fd;
 struct sockaddr_un external_dst_addr;
 static pthread_t ctx_watch_tid;
@@ -98,12 +98,26 @@ struct sockaddr_un refresh_addr;
 
 void shm_attach() {
     int fd_shm = shm_open(SHM_NAME, O_RDONLY, 0600);
+    if (fd_shm < 0) {
+        write_log("[ERROR] shm_open failed! Context Aggregator is NOT running.");
+        shm_context = NULL;
+        shm_sema = NULL;
+        return; // 공유 메모리가 없으면 얌전히 돌아감 (Segfault 방지)
+    }
+
     shm_context = mmap(NULL, sizeof(Context), PROT_READ, MAP_SHARED, fd_shm, 0);
+    if (shm_context == MAP_FAILED) shm_context = NULL;
+
     shm_sema = sem_open(SEM_NAME, 0);
+    if (shm_sema == SEM_FAILED) shm_sema = NULL;
+
     close(fd_shm);
 }
 
 Context* shm_read() {
+    // 세마포어나 메모리가 맵핑되지 않았다면 안전하게 NULL 반환
+    if (shm_context == NULL || shm_sema == NULL) return NULL; 
+
     Context* temp_context;
     sem_wait(shm_sema);
     temp_context = shm_context;
@@ -113,12 +127,10 @@ Context* shm_read() {
 
 int notify_external(const char* opcode, const char* path) {
     if(external_fd < 0) return -1;
-    
     DGRAM_External msg;
     memset(&msg, 0, sizeof(msg)); 
     strncpy(msg.ops, opcode, sizeof(msg.ops)-1);
     strncpy(msg.target_path, path, sizeof(msg.target_path)-1);
-    
     ssize_t r = sendto(external_fd, &msg, sizeof(DGRAM_External), 0,
                        (struct sockaddr*)&external_dst_addr, sizeof(external_dst_addr));
     return (r == sizeof(DGRAM_External)) ? 0 : -1;
@@ -128,15 +140,19 @@ static void *ctx_watch(void *arg) {
     Context prev = {0};
     while (1) {
         Context *cur = shm_read();
-        if (memcmp(cur, &prev, sizeof(Context)) != 0) {
-            prev = *cur;
-            write_log("[FUSE] Context Changed. Sending refresh signal.");
-            sendto(refresh_fd, "r", 1, 0, (struct sockaddr*)&refresh_addr, sizeof(refresh_addr));
+        // 공유 메모리가 정상적으로 읽혔을 때만 memcmp 실행 (NULL 포인터 참조 방지)
+        if (cur != NULL) { 
+            if (memcmp(cur, &prev, sizeof(Context)) != 0) {
+                prev = *cur;
+                write_log("[FUSE] Context Changed. Sending refresh signal.");
+                sendto(refresh_fd, "r", 1, 0, (struct sockaddr*)&refresh_addr, sizeof(refresh_addr));
+            }
         }
-        usleep(200000);
+        usleep(200000); // 0.2초 대기
     }
     return NULL;
 }
+
 
 static int get_current_hour() {
     time_t now = time(NULL);
@@ -148,7 +164,6 @@ static int get_current_hour() {
 // ============================================================================
 // 3. CAAFS 핵심 정책 평가 엔진 (xattr 파싱)
 // ============================================================================
-// 반환값: 0 (허용), 1 (hide 처리), 2 (deny 처리)
 // 반환값: 0 (허용), 1 (hide 처리), 2 (deny 처리), 3 (read_only 처리)
 static int evaluate_policy(const char *path, char *out_action) {
     char fullpath[PATH_MAX];
@@ -159,63 +174,60 @@ static int evaluate_policy(const char *path, char *out_action) {
     if (res <= 0) return 0; // 정책이 없으면 통과
 
     policy_buf[res] = '\0';
-    
-    // 1. 외부 수집 문맥 (Wi-Fi, BT 등) - 현재는 가져오기만 함
-    Context* ctx = shm_read(); 
-    
-    // 2. FUSE 내부 자체 수집 문맥 (Time) - 딜레이 0초
     int current_hour = get_current_hour(); 
-
-    char *saveptr;
-    char *rule = strtok_r(policy_buf, ";", &saveptr);
     
-    while (rule != NULL) {
-        int condition_matched = 0; // 이 룰이 현재 문맥과 일치하는가?
+    // [엑스레이 디버그] 파이썬이 쓴 raw 문자열 확인
+    write_log("[POLICY] path: %s | hour: %d | raw_xattr: %s", path, current_hour, policy_buf);
 
-        // ---------------------------------------------------------
-        // [문맥 판단 로직 1] 시간 조건 파싱 및 비교
-        // ---------------------------------------------------------
-        char *time_ptr = strstr(rule, "[time:");
-        if (time_ptr) {
-            int start, end;
-            // 예: "[time:22-06]" 형태에서 숫자 추출
-            if (sscanf(time_ptr, "[time:%d-%d]", &start, &end) == 2) {
-                if (start <= end) {
-                    // 주간 모드 (예: 09-18)
-                    if (current_hour >= start && current_hour < end) condition_matched = 1;
-                } else {
-                    // 야간/새벽 모드 (예: 22-06) -> 22시 이상이거나 6시 미만일 때
-                    if (current_hour >= start || current_hour < end) condition_matched = 1;
-                }
+    // ====================================================================
+    // 🛡️ [파이썬 포맷 파싱] rule_id | start_t | end_t | action
+    // ====================================================================
+    char *saveptr;
+    char *rule_id = strtok_r(policy_buf, "|", &saveptr);
+    char *start_str = strtok_r(NULL, "|", &saveptr);
+    char *end_str = strtok_r(NULL, "|", &saveptr);
+    char *action_str = strtok_r(NULL, "|", &saveptr);
+
+    // 4개의 토큰이 모두 정상적으로 분리되었다면
+    if (rule_id && start_str && end_str && action_str) {
+        int condition_matched = 0;
+
+        // 1. 시간 파싱 (첫 글자가 숫자인지 확인)
+        if (start_str[0] >= '0' && start_str[0] <= '9') {
+            int start = atoi(start_str);
+            int end = atoi(end_str);
+            
+            if (start <= end) {
+                // 주간 모드 (예: 0 ~ 23)
+                if (current_hour >= start && current_hour <= end) condition_matched = 1;
+            } else {
+                // 야간 역전 모드 (예: 22 ~ 06)
+                if (current_hour >= start || current_hour <= end) condition_matched = 1;
             }
-        } 
-        else {
-            // 조건 태그가 아예 없다면 무조건 발동하는 룰로 간주
-            condition_matched = 1; 
+        } else {
+            // "X" 이거나 시간 조건이 없는 경우 무조건 발동
+            condition_matched = 1;
         }
 
-        // ---------------------------------------------------------
-        // [액션 라우팅] 조건이 일치했다면 어떤 조치를 취할 것인가?
-        // ---------------------------------------------------------
+        // 2. 조건이 맞았을 때 Action 판별
         if (condition_matched) {
-            if (strstr(rule, "[hide]")) {
+            if (strstr(action_str, "hide")) {
                 strcpy(out_action, "hide");
-                return 1; 
-            } 
-            else if (strstr(rule, "[deny]")) {
+                return 1;
+            } else if (strstr(action_str, "deny")) {
                 strcpy(out_action, "DENY_ACCESS");
-                return 2; 
-            }
-            else if (strstr(rule, "[read_only]")) {
+                return 2;
+            } else if (strstr(action_str, "read_only")) {
                 strcpy(out_action, "READ_ONLY_MODE");
                 return 3;
             }
         }
-        
-        rule = strtok_r(NULL, ";", &saveptr);
+    } else {
+        // 파이썬 규격(토큰 4개)과 맞지 않는 쓰레기 데이터인 경우 무시
+        write_log("[POLICY ERROR] 파이썬 포맷 불일치: %s", policy_buf);
     }
-    
-    return 0; // 걸리는 정책이 없으면 허용
+
+    return 0; // 걸리지 않으면 무사 통과
 }
 
 // ============================================================================
