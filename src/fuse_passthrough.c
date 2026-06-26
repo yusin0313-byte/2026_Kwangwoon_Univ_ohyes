@@ -160,6 +160,99 @@ static int get_current_hour() {
     return tm_info->tm_hour;
 }
 
+static int is_no_condition(const char *value) {
+    return value == NULL || value[0] == '\0' || strcmp(value, "X") == 0;
+}
+
+static char *trim_spaces(char *value) {
+    while (*value == ' ' || *value == '\t' || *value == '\n' || *value == '\r') value++;
+
+    char *end = value + strlen(value);
+    while (end > value && (*(end - 1) == ' ' || *(end - 1) == '\t' || *(end - 1) == '\n' || *(end - 1) == '\r')) {
+        end--;
+    }
+    *end = '\0';
+    return value;
+}
+
+static int value_in_csv(const char *csv, const char *value) {
+    if (is_no_condition(csv) || value == NULL || value[0] == '\0') return 0;
+
+    char list_buf[512];
+    snprintf(list_buf, sizeof(list_buf), "%s", csv);
+
+    char *saveptr = NULL;
+    char *token = strtok_r(list_buf, ",", &saveptr);
+    while (token != NULL) {
+        token = trim_spaces(token);
+        if (strcmp(token, value) == 0) return 1;
+        token = strtok_r(NULL, ",", &saveptr);
+    }
+    return 0;
+}
+
+static int hour_matches_ranges(const char *start_list, const char *end_list, int current_hour) {
+    if (is_no_condition(start_list)) return 1;
+    if (is_no_condition(end_list)) return 0;
+
+    char start_buf[256];
+    char end_buf[256];
+    snprintf(start_buf, sizeof(start_buf), "%s", start_list);
+    snprintf(end_buf, sizeof(end_buf), "%s", end_list);
+
+    char *start_saveptr = NULL;
+    char *end_saveptr = NULL;
+    char *start_token = strtok_r(start_buf, ",", &start_saveptr);
+    char *end_token = strtok_r(end_buf, ",", &end_saveptr);
+
+    while (start_token != NULL && end_token != NULL) {
+        start_token = trim_spaces(start_token);
+        end_token = trim_spaces(end_token);
+
+        if (start_token[0] >= '0' && start_token[0] <= '9' &&
+            end_token[0] >= '0' && end_token[0] <= '9') {
+            int start = atoi(start_token);
+            int end = atoi(end_token);
+
+            if (start <= end) {
+                if (current_hour >= start && current_hour <= end) return 1;
+            } else {
+                if (current_hour >= start || current_hour <= end) return 1;
+            }
+        }
+
+        start_token = strtok_r(NULL, ",", &start_saveptr);
+        end_token = strtok_r(NULL, ",", &end_saveptr);
+    }
+    return 0;
+}
+
+static int wifi_matches_context(const char *wifi_list) {
+    if (is_no_condition(wifi_list)) return 1;
+
+    Context *ctx = shm_read();
+    if (ctx == NULL) return 0;
+
+    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
+        if (ctx->Wifis[i].signal == 0) break;
+        if (value_in_csv(wifi_list, ctx->Wifis[i].bssid)) return 1;
+    }
+    return 0;
+}
+
+static int bt_matches_context(const char *bt_list) {
+    if (is_no_condition(bt_list)) return 1;
+
+    Context *ctx = shm_read();
+    if (ctx == NULL) return 0;
+
+    for (int i = 0; i < MAX_BT_DEVICE; i++) {
+        if (ctx->bt[i].rssi == 0) break;
+        if (value_in_csv(bt_list, ctx->bt[i].mac)) return 1;
+    }
+    return 0;
+}
+
 
 // ============================================================================
 // 3. CAAFS 핵심 정책 평가 엔진 (xattr 파싱)
@@ -174,42 +267,43 @@ static int evaluate_policy(const char *path, char *out_action) {
     if (res <= 0) return 0; // 정책이 없으면 통과
 
     policy_buf[res] = '\0';
+    char raw_policy[1024];
+    snprintf(raw_policy, sizeof(raw_policy), "%s", policy_buf);
     int current_hour = get_current_hour(); 
     
     // [엑스레이 디버그] 파이썬이 쓴 raw 문자열 확인
-    write_log("[POLICY] path: %s | hour: %d | raw_xattr: %s", path, current_hour, policy_buf);
+    write_log("[POLICY] path: %s | hour: %d | raw_xattr: %s", path, current_hour, raw_policy);
 
     // ====================================================================
-    // 🛡️ [파이썬 포맷 파싱] rule_id | start_t | end_t | action
+    // 🛡️ [파이썬 포맷 파싱]
+    // 최신: rule_id | start_t[,start_t...] | end_t[,end_t...] | wifi[,wifi...] | bt[,bt...] | action
+    // 구버전: rule_id | start_t | end_t | action
     // ====================================================================
     char *saveptr;
     char *rule_id = strtok_r(policy_buf, "|", &saveptr);
     char *start_str = strtok_r(NULL, "|", &saveptr);
     char *end_str = strtok_r(NULL, "|", &saveptr);
-    char *action_str = strtok_r(NULL, "|", &saveptr);
+    char *fourth_str = strtok_r(NULL, "|", &saveptr);
+    char *fifth_str = strtok_r(NULL, "|", &saveptr);
+    char *sixth_str = strtok_r(NULL, "|", &saveptr);
+    char *wifi_str = "X";
+    char *bt_str = "X";
+    char *action_str = NULL;
 
-    // 4개의 토큰이 모두 정상적으로 분리되었다면
-    if (rule_id && start_str && end_str && action_str) {
-        int condition_matched = 0;
+    if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str) {
+        wifi_str = fourth_str;
+        bt_str = fifth_str;
+        action_str = sixth_str;
+    } else if (rule_id && start_str && end_str && fourth_str) {
+        action_str = fourth_str;
+    }
 
-        // 1. 시간 파싱 (첫 글자가 숫자인지 확인)
-        if (start_str[0] >= '0' && start_str[0] <= '9') {
-            int start = atoi(start_str);
-            int end = atoi(end_str);
-            
-            if (start <= end) {
-                // 주간 모드 (예: 0 ~ 23)
-                if (current_hour >= start && current_hour <= end) condition_matched = 1;
-            } else {
-                // 야간 역전 모드 (예: 22 ~ 06)
-                if (current_hour >= start || current_hour <= end) condition_matched = 1;
-            }
-        } else {
-            // "X" 이거나 시간 조건이 없는 경우 무조건 발동
-            condition_matched = 1;
-        }
+    if (action_str) {
+        int condition_matched =
+            hour_matches_ranges(start_str, end_str, current_hour) &&
+            wifi_matches_context(wifi_str) &&
+            bt_matches_context(bt_str);
 
-        // 2. 조건이 맞았을 때 Action 판별
         if (condition_matched) {
             if (strstr(action_str, "hide")) {
                 strcpy(out_action, "hide");
@@ -223,8 +317,7 @@ static int evaluate_policy(const char *path, char *out_action) {
             }
         }
     } else {
-        // 파이썬 규격(토큰 4개)과 맞지 않는 쓰레기 데이터인 경우 무시
-        write_log("[POLICY ERROR] 파이썬 포맷 불일치: %s", policy_buf);
+        write_log("[POLICY ERROR] 파이썬 포맷 불일치: %s", raw_policy);
     }
 
     return 0; // 걸리지 않으면 무사 통과

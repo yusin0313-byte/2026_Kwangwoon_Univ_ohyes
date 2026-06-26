@@ -49,14 +49,31 @@ class ContextRegistry:
         try:
             xattr_bytes = os.getxattr(file_path, self.xattr_key)
             parts = xattr_bytes.decode('utf-8').split('|')
-            if len(parts) == 4 and parts[3].strip() == "auto_run":
+            action = None
+            if len(parts) == 6:
+                action = parts[5].strip()
+            elif len(parts) == 4:
+                action = parts[3].strip()
+
+            if action == "auto_run":
                 self.registry[file_path] = {
                     "rule_id": parts[0].strip(),
-                    "start_t": int(parts[1]) if parts[1].strip().isdigit() else -1,
-                    "end_t": int(parts[2]) if parts[2].strip().isdigit() else -1
+                    "time_ranges": self._parse_time_ranges(parts[1], parts[2])
                 }
         except OSError:
             pass
+
+    def _parse_time_ranges(self, start_raw, end_raw):
+        if start_raw.strip() == "X":
+            return [(-1, -1)]
+
+        starts = [item.strip() for item in start_raw.split(',') if item.strip()]
+        ends = [item.strip() for item in end_raw.split(',') if item.strip()]
+        ranges = []
+        for start, end in zip(starts, ends):
+            if start.isdigit() and end.isdigit():
+                ranges.append((int(start), int(end)))
+        return ranges or [(-1, -1)]
 
 # ====================================================================
 # ⏰ [모듈 2] 문맥 모니터링 및 자동 실행 스레드
@@ -67,16 +84,17 @@ def context_monitor_thread(registry_obj):
         current_hour = datetime.now().hour
         
         for file_path, policy in registry_obj.registry.items():
-            start_t = policy["start_t"]
-            end_t = policy["end_t"]
-            
             is_active_context = False
-            if start_t == -1: 
-                is_active_context = True
-            elif start_t <= end_t:
-                if start_t <= current_hour <= end_t: is_active_context = True
-            else: 
-                if current_hour >= start_t or current_hour <= end_t: is_active_context = True
+            for start_t, end_t in policy["time_ranges"]:
+                if start_t == -1:
+                    is_active_context = True
+                elif start_t <= end_t:
+                    if start_t <= current_hour <= end_t: is_active_context = True
+                else:
+                    if current_hour >= start_t or current_hour <= end_t: is_active_context = True
+
+                if is_active_context:
+                    break
 
             # 격발 (조건 부합 & 최초 실행)
             if is_active_context and file_path not in registry_obj.triggered:

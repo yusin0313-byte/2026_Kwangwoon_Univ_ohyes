@@ -93,78 +93,224 @@ class LightweightMVPConfigurator:
         self.console = Console()
         self.xattr_key = "user.cafs.policy"
 
-    def apply_policy_to_file(self):
-        """지정한 단일 파일에만 6단계 확장 정책 주입 (Wi-Fi, BT 포함)"""
-        self.console.print(Panel.fit("[bold blue]CAAFS 정책 주입 (Context-Aware Control)[/bold blue]"))
-        
+    def _split_multi_value(self, value):
+        if not value or value == "X":
+            return []
+        return [item.strip() for item in value.split(',') if item.strip()]
+
+    def _join_multi_value(self, values):
+        values = [value.strip() for value in values if value and value.strip() and value.strip() != "X"]
+        return ",".join(values) if values else "X"
+
+    def _format_time_ranges(self, start_t, end_t):
+        starts = self._split_multi_value(start_t)
+        ends = self._split_multi_value(end_t)
+        if not starts or not ends:
+            return "조건 없음"
+        ranges = []
+        for start, end in zip(starts, ends):
+            ranges.append(f"{start}시 ~ {end}시")
+        return ", ".join(ranges) if ranges else "조건 없음"
+
+    def _time_range_default(self, start_t, end_t):
+        starts = self._split_multi_value(start_t)
+        ends = self._split_multi_value(end_t)
+        if not starts or not ends:
+            return ""
+        return ",".join(f"{start}-{end}" for start, end in zip(starts, ends))
+
+    def _parse_time_ranges(self, raw_value):
+        raw_value = raw_value.strip()
+        if not raw_value:
+            return "X", "X"
+
+        starts = []
+        ends = []
+        for item in raw_value.split(','):
+            item = item.strip()
+            if not item:
+                continue
+
+            if '-' in item:
+                start, end = [part.strip() for part in item.split('-', 1)]
+            else:
+                start = item
+                end = item
+
+            if not start.isdigit() or not end.isdigit():
+                return None
+
+            start_hour = int(start)
+            end_hour = int(end)
+            if not 0 <= start_hour <= 23 or not 0 <= end_hour <= 23:
+                return None
+
+            starts.append(str(start_hour))
+            ends.append(str(end_hour))
+
+        if not starts:
+            return "X", "X"
+        return ",".join(starts), ",".join(ends)
+
+    def _ask_target_file(self, message):
         target_file = inquirer.text(
-            message="정책을 적용할 대상 파일 경로 (예: /mnt/cafs_test/secret.txt):",
+            message=message,
             validate=EmptyInputValidator("파일 경로는 필수입니다.")
         ).execute()
 
-        # 경로 및 파일 존재 여부 검증
         if not os.path.exists(target_file) or not os.path.isfile(target_file):
             self.console.print(f"[bold red]오류: '{target_file}' 경로를 찾을 수 없거나 파일이 아닙니다.[/bold red]")
-            return
+            return None
 
-        rule_id = inquirer.text(
-            message="정책 ID (식별용, 예: night_hide):",
-            validate=EmptyInputValidator("정책 ID는 필수입니다.")
-        ).execute()
+        return target_file
 
-        self.console.print("\n[bold yellow]--- 1. 시간 문맥(Time Context) 설정 ---[/bold yellow]")
-        start_time_in = inquirer.text(message="시작 시간 (0~23 / 조건 없으면 엔터):").execute()
-        end_time_in = inquirer.text(message="종료 시간 (0~23 / 조건 없으면 엔터):").execute()
+    def _parse_policy_string(self, policy_string):
+        parts = policy_string.split('|')
+        if len(parts) == 6:
+            rule_id, start_t, end_t, wifi, bt, action = parts
+            return {
+                "rule_id": rule_id,
+                "start_t": start_t,
+                "end_t": end_t,
+                "wifi": wifi,
+                "bt": bt,
+                "action": action,
+                "format": "6-field",
+            }
+        if len(parts) == 4:
+            rule_id, start_t, end_t, action = parts
+            return {
+                "rule_id": rule_id,
+                "start_t": start_t,
+                "end_t": end_t,
+                "wifi": "X",
+                "bt": "X",
+                "action": action,
+                "format": "4-field",
+            }
+        return None
 
-        # 데이터 변환 (빈 값이면 'X')
-        start_t = start_time_in.strip() if start_time_in.strip().isdigit() else "X"
-        end_t = end_time_in.strip() if end_time_in.strip().isdigit() else "X"
+    def _policy_to_string(self, policy):
+        return (
+            f"{policy['rule_id']}|{policy['start_t']}|{policy['end_t']}|"
+            f"{policy['wifi']}|{policy['bt']}|{policy['action']}"
+        )
 
-        # --- 공유 메모리에서 현재 문맥 로드 ---
+    def _action_choices(self):
+        return [
+            Choice(value="deny", name="deny (완전 봉쇄 - 목록 숨김 및 I/O 원천 차단)"),
+            Choice(value="read_only", name="read_only (안전 모드 - 읽기 전용, 쓰기/실행 차단)"),
+            Choice(value="auto_run", name="auto_run (능동 실행 - 문맥 진입 시 파일/앱 자동 팝업)"),
+            Choice(value="auto_close", name="auto_close (능동 종료 - 문맥 이탈 시 프로세스 회수)"),
+            Choice(value="show", name="show (강제 허용 - 상위 폴더 deny 정책 등 예외 처리용)")
+        ]
+
+    def _context_choices(self, current_wifi="X", current_bt="X"):
         self.console.print("\n[bold cyan]--- 2. 공간/기기 문맥(Wi-Fi & BT) 설정 ---[/bold cyan]")
         self.console.print("[dim]C 데몬의 공유 메모리에서 현재 주변 환경을 읽어옵니다...[/dim]")
-        
+
         context_data = get_current_context()
-        
-        # Wi-Fi 선택지 구성
+
         wifi_choices = [Choice(value="X", name="조건 없음 (적용 안 함)")]
+        known_wifi = {"X"}
         if "error" not in context_data:
             for w in context_data.get("wifi", []):
+                known_wifi.add(w['bssid'])
                 wifi_choices.append(Choice(value=w['bssid'], name=f"[Wi-Fi] {w['ssid']} ({w['bssid']}) - 신호: {w['signal']}"))
         else:
             self.console.print(f"[yellow]⚠ Wi-Fi 정보를 불러올 수 없습니다: {context_data['error']}[/yellow]")
 
-        wifi_val = inquirer.select(
-            message="연결할 Wi-Fi 문맥을 선택하세요:",
-            choices=wifi_choices
-        ).execute()
+        for wifi in reversed(self._split_multi_value(current_wifi)):
+            if wifi not in known_wifi:
+                wifi_choices.insert(1, Choice(value=wifi, name=f"기존 값 유지 ({wifi})"))
 
-        # Bluetooth 선택지 구성
         bt_choices = [Choice(value="X", name="조건 없음 (적용 안 함)")]
+        known_bt = {"X"}
         if "error" not in context_data:
             for b in context_data.get("bt", []):
+                known_bt.add(b['mac'])
                 bt_choices.append(Choice(value=b['mac'], name=f"[Bluetooth] MAC: {b['mac']} - RSSI: {b['rssi']}"))
-        
-        bt_val = inquirer.select(
-            message="연결할 Bluetooth 기기(스마트워치/폰)를 선택하세요:",
-            choices=bt_choices
+
+        for bt in reversed(self._split_multi_value(current_bt)):
+            if bt not in known_bt:
+                bt_choices.insert(1, Choice(value=bt, name=f"기존 값 유지 ({bt})"))
+
+        return wifi_choices, bt_choices
+
+    def _input_policy_fields(self, existing=None):
+        existing = existing or {}
+        current_rule_id = existing.get("rule_id", "")
+        current_start_t = existing.get("start_t", "")
+        current_end_t = existing.get("end_t", "")
+        current_wifi = existing.get("wifi", "X")
+        current_bt = existing.get("bt", "X")
+        current_action = existing.get("action", "deny")
+
+        rule_id = inquirer.text(
+            message="정책 ID (식별용, 예: night_hide):",
+            default=current_rule_id,
+            validate=EmptyInputValidator("정책 ID는 필수입니다.")
         ).execute()
+
+        self.console.print("\n[bold yellow]--- 1. 시간 문맥(Time Context) 설정 ---[/bold yellow]")
+        while True:
+            time_range_in = inquirer.text(
+                message="시간 조건 (예: 9-11,13-18 / 단일 시간은 22 / 조건 없으면 엔터):",
+                default=self._time_range_default(current_start_t, current_end_t)
+            ).execute()
+            parsed_time = self._parse_time_ranges(time_range_in)
+            if parsed_time:
+                start_t, end_t = parsed_time
+                break
+            self.console.print("[bold red]시간 조건 형식이 올바르지 않습니다. 0~23 범위의 '시작-종료' 목록으로 입력하세요.[/bold red]")
+
+        wifi_choices, bt_choices = self._context_choices(current_wifi, current_bt)
+        current_wifi_values = self._split_multi_value(current_wifi)
+        current_bt_values = self._split_multi_value(current_bt)
+
+        wifi_selected = inquirer.checkbox(
+            message="연결할 Wi-Fi 문맥을 선택하세요 (복수 선택 가능):",
+            choices=wifi_choices,
+            default=current_wifi_values
+        ).execute()
+
+        bt_selected = inquirer.checkbox(
+            message="연결할 Bluetooth 기기(스마트워치/폰)를 선택하세요 (복수 선택 가능):",
+            choices=bt_choices,
+            default=current_bt_values
+        ).execute()
+        wifi_val = "X" if "X" in wifi_selected else self._join_multi_value(wifi_selected)
+        bt_val = "X" if "X" in bt_selected else self._join_multi_value(bt_selected)
 
         # --- 액션 설정 ---
         self.console.print("\n[bold red]--- 3. 집행 액션(Action) 설정 ---[/bold red]")
         action_val = inquirer.select(
             message="조건 부합 시 집행할 상태/동작:",
-            choices=[
-                Choice(value="deny", name="deny (완전 봉쇄 - 목록 숨김 및 I/O 원천 차단)"), 
-                Choice(value="read_only", name="read_only (안전 모드 - 읽기 전용, 쓰기/실행 차단)"),
-                Choice(value="auto_run", name="auto_run (능동 실행 - 문맥 진입 시 파일/앱 자동 팝업)"),
-                Choice(value="auto_close", name="auto_close (능동 종료 - 문맥 이탈 시 프로세스 회수)"),
-                Choice(value="show", name="show (강제 허용 - 상위 폴더 deny 정책 등 예외 처리용)")
-            ]
+            choices=self._action_choices(),
+            default=current_action
         ).execute()
 
+        return {
+            "rule_id": rule_id.strip(),
+            "start_t": start_t,
+            "end_t": end_t,
+            "wifi": wifi_val,
+            "bt": bt_val,
+            "action": action_val,
+        }
+
+    def apply_policy_to_file(self):
+        """지정한 단일 파일에만 6단계 확장 정책 주입 (Wi-Fi, BT 포함)"""
+        self.console.print(Panel.fit("[bold blue]CAAFS 정책 주입 (Context-Aware Control)[/bold blue]"))
+
+        target_file = self._ask_target_file("정책을 적용할 대상 파일 경로 (예: /mnt/cafs_test/secret.txt):")
+        if not target_file:
+            return
+
+        policy = self._input_policy_fields()
+
         # 경량 문자열 조립: rule_id|start|end|wifi|bt|action (6단계)
-        policy_string = f"{rule_id}|{start_t}|{end_t}|{wifi_val}|{bt_val}|{action_val}"
+        policy_string = self._policy_to_string(policy)
         xattr_value = policy_string.encode('utf-8')
 
         # 커널 기록
@@ -175,6 +321,40 @@ class LightweightMVPConfigurator:
             self.console.print(f"[dim]주입된 데이터: {policy_string}[/dim]\n")
         except OSError as e:
             self.console.print(f"\n[bold red]xattr 주입 실패: {e}[/bold red]\n")
+
+    def edit_policy_for_file(self):
+        """기존 xattr 정책을 읽어서 현재 값을 기본값으로 수정"""
+        self.console.print(Panel.fit("[bold blue]CAAFS 정책 수정[/bold blue]"))
+
+        target_file = self._ask_target_file("정책을 수정할 대상 파일 경로 (예: /mnt/cafs_test/secret.txt):")
+        if not target_file:
+            return
+
+        try:
+            policy_string = os.getxattr(target_file, self.xattr_key).decode('utf-8')
+        except OSError:
+            self.console.print(f"[bold yellow]해당 파일에 수정할 정책(xattr)이 존재하지 않습니다.[/bold yellow]\n")
+            return
+
+        existing_policy = self._parse_policy_string(policy_string)
+        if not existing_policy:
+            self.console.print(f"[bold red]기존 정책 형식을 해석할 수 없습니다: {policy_string}[/bold red]\n")
+            return
+
+        if existing_policy["format"] == "4-field":
+            self.console.print("[yellow]기존 4필드 정책을 6필드 정책으로 변환하여 저장합니다.[/yellow]")
+
+        self.console.print(f"[dim]현재 정책: {policy_string}[/dim]")
+        updated_policy = self._input_policy_fields(existing_policy)
+        updated_policy_string = self._policy_to_string(updated_policy)
+
+        try:
+            os.setxattr(target_file, self.xattr_key, updated_policy_string.encode('utf-8'))
+            self.console.print(f"\n[bold green]✔ 정책 수정 성공[/bold green]")
+            self.console.print(f"[dim]대상 파일: {target_file}[/dim]")
+            self.console.print(f"[dim]수정된 데이터: {updated_policy_string}[/dim]\n")
+        except OSError as e:
+            self.console.print(f"\n[bold red]정책 수정 실패: {e}[/bold red]\n")
 
     def view_policies(self):
         """디렉토리를 스캔하여 6단계 파이프라인의 xattr 적용 현황 한눈에 조회"""
@@ -209,7 +389,7 @@ class LightweightMVPConfigurator:
                     # 6단계 규격 (최신)
                     if len(parts) == 6:
                         rule_id, start_t, end_t, wifi, bt, action = parts
-                        time_str = f"{start_t}시 ~ {end_t}시" if start_t != "X" else "조건 없음"
+                        time_str = self._format_time_ranges(start_t, end_t)
                         wifi_str = wifi if wifi != "X" else "-"
                         bt_str = bt if bt != "X" else "-"
                         table.add_row(item, rule_id, time_str, wifi_str, bt_str, action)
@@ -217,7 +397,7 @@ class LightweightMVPConfigurator:
                     # 4단계 규격 (이전 버전 호환성)
                     elif len(parts) == 4:
                         rule_id, start_t, end_t, action = parts
-                        time_str = f"{start_t}시 ~ {end_t}시" if start_t != "X" else "조건 없음"
+                        time_str = self._format_time_ranges(start_t, end_t)
                         table.add_row(item, rule_id, time_str, "[dim]old format[/dim]", "[dim]old format[/dim]", action)
                     
                     else:
@@ -255,13 +435,20 @@ class LightweightMVPConfigurator:
         while True:
             choice = inquirer.select(
                 message="CAAFS Policy Configurator",
-                choices=["1. 개별 파일 정책 주입 (Wi-Fi/BT 통합)", "2. 폴더 내 파일 현황 스캔", "3. 개별 파일 정책 삭제", "4. 종료"],
+                choices=[
+                    "1. 개별 파일 정책 주입 (Wi-Fi/BT 통합)",
+                    "2. 폴더 내 파일 현황 스캔",
+                    "3. 개별 파일 정책 수정",
+                    "4. 개별 파일 정책 삭제",
+                    "5. 종료",
+                ],
             ).execute()
 
             if choice.startswith("1"): self.apply_policy_to_file()
             elif choice.startswith("2"): self.view_policies()
-            elif choice.startswith("3"): self.remove_policy_from_file()
-            elif choice.startswith("4"): break
+            elif choice.startswith("3"): self.edit_policy_for_file()
+            elif choice.startswith("4"): self.remove_policy_from_file()
+            elif choice.startswith("5"): break
 
 if __name__ == "__main__":
     app = LightweightMVPConfigurator()
