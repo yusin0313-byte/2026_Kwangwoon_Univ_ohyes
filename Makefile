@@ -1,35 +1,46 @@
-CC:=gcc
-CFLAGS := -Wall -Iinclude $(shell pkg-config --cflags gio-2.0)
-LDFLAGS1 = -L/usr/lib/x86_64-linux-gnu -lpthread -lncurses -lrt $(shell pkg-config --libs gio-2.0)
+CC := gcc
 
+# [패키지 환경 설정] 
+# 만약 libfuse3-dev를 설치하셨다면 아래 'fuse'를 'fuse3'로 변경하십시오.
+PKG_MODULES := gio-2.0 fuse3
 
-#fuse 용 플래그들
-LDFLAGS2 = -L/usr/lib/x86_64-linux-gnu -lfuse3 -lpthread -lncurses -lrt
-MYFUSE= `pkg-config fuse3 --cflags --libs`
+# [컴파일러 플래그] 
+# pkg-config로 필요한 모든 헤더 경로(-I)와 매크로(-D)를 한 번에 가져옵니다.
+CFLAGS := -Wall -g -Iinclude $(shell pkg-config --cflags $(PKG_MODULES))
 
-SRCS := src/context_aggregator.c \
+# [링커 플래그 분리]
+LDFLAGS_CTX  := -lpthread -lncurses -lrt $(shell pkg-config --libs gio-2.0)
+LDFLAGS_FUSE := -lpthread -lrt $(shell pkg-config --libs fuse3)
 
+# [소스 및 오브젝트]
+SRCS_CTX  := src/context_aggregator.c
 SRCS_FUSE := src/fuse_passthrough.c
 
-OBJS := $(SRCS:.c=.o)
+OBJS_CTX  := $(SRCS_CTX:.c=.o)
 OBJS_FUSE := $(SRCS_FUSE:.c=.o)
 
-TARGET := context_aggregator
-TARGET_FUSE := fuse_caafs
+# [최종 빌드 타겟]
+TARGET_CTX  := context_aggregator
+TARGET_FUSE := caafs_daemon
 
-all: $(TARGET) $(TARGET_FUSE)
+# =====================================================================
 
-$(TARGET): $(OBJS)
-	$(CC) -fsanitize=address -g $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS1)
+.PHONY: all clean
 
+all: $(TARGET_CTX) $(TARGET_FUSE)
+
+# 1. 문맥 수집기 빌드
+$(TARGET_CTX): $(OBJS_CTX)
+	$(CC) $(CFLAGS) -o $@ $(OBJS_CTX) $(LDFLAGS_CTX)
+
+# 2. FUSE 마스터 데몬 빌드
 $(TARGET_FUSE): $(OBJS_FUSE)
-	$(CC) $(CFLAGS) $(MYFUSE) -o $@ $(OBJS_FUSE) $(LDFLAGS2)
+	$(CC) $(CFLAGS) -o $@ $(OBJS_FUSE) $(LDFLAGS_FUSE)
 
-src/fuse_passthrough.o: src/fuse_passthrough.c
-	$(CC) $(CFLAGS) $(MYFUSE) -c -o $@ $<
-
-%.o:%.c
+# 공통 오브젝트 생성 규칙
+%.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# 빌드 찌꺼기 청소
 clean:
-	rm -f $(OBJS) $(OBJS_FUSE) $(TARGET) $(TARGET_FUSE) fuse_caafs
+	rm -f $(OBJS_CTX) $(OBJS_FUSE) $(TARGET_CTX) $(TARGET_FUSE)
