@@ -335,6 +335,50 @@ void on_interfaces_removed(GDBusConnection*conn,const gchar *sender, const gchar
     return;
 }
 
+gchar *find_adapter_path(GDBusConnection *conn)
+{
+    GError *err = NULL;
+    GVariant *objects = g_dbus_connection_call_sync(
+        conn,
+        "org.bluez",
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+        "GetManagedObjects",
+        NULL,
+        G_VARIANT_TYPE("(a{oa{sa{sv}}})"),
+        G_DBUS_CALL_FLAGS_NONE,
+        -1,
+        NULL,
+        &err);
+
+    if (objects == NULL) {
+        fprintf(stderr, "GetManagedObjects failed: %s\n", err ? err->message : "unknown error");
+        if (err) g_error_free(err);
+        return NULL;
+    }
+
+    GVariantIter *object_iter;
+    const gchar *object_path;
+    GVariant *interfaces;
+    gchar *adapter_path = NULL;
+
+    g_variant_get(objects, "(a{oa{sa{sv}}})", &object_iter);
+    while (g_variant_iter_next(object_iter, "{&o@a{sa{sv}}}", &object_path, &interfaces)) {
+        GVariant *adapter = g_variant_lookup_value(interfaces, "org.bluez.Adapter1", NULL);
+        if (adapter != NULL) {
+            adapter_path = g_strdup(object_path);
+            g_variant_unref(adapter);
+            g_variant_unref(interfaces);
+            break;
+        }
+        g_variant_unref(interfaces);
+    }
+    g_variant_iter_free(object_iter);
+    g_variant_unref(objects);
+
+    return adapter_path;
+}
+
 
 /*sudo ./실행명 으로 실행*/
 /*동글 자동으로 절전모드됨 -> echo 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control 설정*/
@@ -346,6 +390,19 @@ int main()
 
     /*1. system bus connect*/
     GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SYSTEM,NULL,&err);
+    if (conn == NULL) {
+        fprintf(stderr, "System bus connection failed: %s\n", err ? err->message : "unknown error");
+        if (err) g_error_free(err);
+        return 1;
+    }
+
+    gchar *adapter_path = find_adapter_path(conn);
+    if (adapter_path == NULL) {
+        fprintf(stderr, "Bluetooth adapter not found. Check USB passthrough, bluetooth service, and rfkill.\n");
+        g_object_unref(conn);
+        return 1;
+    }
+    fprintf(stdout, "BT adapter path: %s\n", adapter_path);
 
     /*2. signal 수신 등록 (StartDiscovery 전에 등록해야 signal 놓치지 않음)*/
     g_dbus_connection_signal_subscribe(conn,"org.bluez",                         /*Bluez의 signal 만 받음*/
@@ -376,7 +433,7 @@ int main()
     "{'Transport': <'auto'>, 'DuplicateData': <true>}");
 
     g_dbus_connection_call_sync(conn,
-        "org.bluez", "/org/bluez/hci1",
+        "org.bluez", adapter_path,
         "org.bluez.Adapter1",
         "SetDiscoveryFilter",
         g_variant_new_tuple(&filter, 1),
@@ -384,12 +441,16 @@ int main()
         G_DBUS_CALL_FLAGS_NONE,
         -1, NULL, &err);
 
+    if(err) {
+        fprintf(stderr, "SetDiscoveryFilter failed: %s\n", err->message);
+        g_clear_error(&err);
+    }
 
     /*캐싱 목록은 RSSI 0 으로 떠서 의미 x*/
 
     /*3. StartDiscovery 호출*/
     g_dbus_connection_call_sync(conn,"org.bluez",               /*service name*/
-                                        "/org/bluez/hci1",      /*adapter path*/
+                                        adapter_path,           /*adapter path*/
                                         "org.bluez.Adapter1",   /*interface*/
                                         "StartDiscovery",       /*method*/
                                         NULL,                   /*입력 인자 없음*/
@@ -403,6 +464,9 @@ int main()
     if(err) /*when StartDiscovery failed*/
     {
         fprintf(stdout,"StartDiscovery failed : %s\n",err->message);
+        g_error_free(err);
+        g_free(adapter_path);
+        g_object_unref(conn);
         return 1;
     }                                        
 
@@ -417,7 +481,10 @@ int main()
    g_main_loop_run(g_main_loop_new(NULL,FALSE));
    endwin();
 
-   
+   g_free(adapter_path);
+   g_object_unref(conn);
+
+    
    return 0;
 
 }
