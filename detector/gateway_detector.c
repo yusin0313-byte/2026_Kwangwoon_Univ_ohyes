@@ -223,7 +223,7 @@ int main ()
             DGRAM_Event sent_data;
             memset(&sent_data, 0, sizeof sent_data);
             sent_data.type = GATEWAY;          // ← caafs_struct.h 확인 필요
-            sent_data.data.GW = &gw;       // ← caafs_struct.h 확인 필요
+            sent_data.data.GW = gw;       // ← caafs_struct.h 확인 필요
 
             sendto(aggregator_sock_fd, &sent_data, sizeof(DGRAM_Event), 0,
                    (struct sockaddr*)&addr, sizeof(addr));

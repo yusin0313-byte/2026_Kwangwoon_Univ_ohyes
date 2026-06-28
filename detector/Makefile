@@ -20,7 +20,7 @@ gateway_detector: gateway_detector.o
 	$(CC) $(CFLAGS) -o $@ gateway_detector.o $(LDFLAGS)
 
 %.o:%.c
-	$(CC) $(CFLAGS) -c -o $@ $
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 clean:
 	rm -f *.o $(TARGET)

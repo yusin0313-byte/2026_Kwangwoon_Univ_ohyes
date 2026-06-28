@@ -4,6 +4,8 @@
 #include "caafs_socket.h"
 #include "caafs_struct.h"
 
+#include <errno.h>
+
 /*it might be reused when the policies are newly updated.*/
 DIR* POLICY_DIR=NULL;
 
@@ -78,8 +80,6 @@ void shm_update_bt(BTDevice* new_context_bt)
         if(new_context_bt[i].rssi == 0) break;
         mvprintw(2+i,0,"MAC: %s, RSSI: %d, last seen: %lld", \
                         curr_context->bt[i].mac,curr_context->bt[i].rssi, curr_context->bt->last_seen);
-        
-        
     }
     mvprintw(2+MAX_BT_DEVICE,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     
@@ -91,7 +91,7 @@ void shm_update_wifi(Wifi* new_context_wifi)
 {
     /*lock SEMA*/
     sem_wait(shm_sema);
-    memcpy(curr_context->Wifis,new_context_wifi,sizeof(Wifi)*WIFI_SCAN_MAX);
+    memcpy(curr_context->Wifis,new_context_wifi,sizeof(Wifi)*WIFI_CONTEXT_NEEDED);
     
    /*잘 옮겨졌나 출력 부분*/
     for (size_t i = 0; i < MAX_BT_DEVICE; i++)
@@ -109,11 +109,11 @@ void shm_update_gateway(Gateway* GW)
 {
     /*lock SEMA*/
     sem_wait(shm_sema);
-    memcpy(curr_context->GW,GW,sizeof(GW));
+    memcpy(&curr_context->GW,GW,sizeof(Gateway));
     
    /*잘 옮겨졌나 출력 부분*/
     mvprintw(3+MAX_BT_DEVICE*2+1,0,"Gateway MAC: %s, subnet: %s, vpn: %d", \
-                                    curr_context->GW->gw_mac,curr_context->GW->subnet,curr_context->GW->tun0);
+                                    curr_context->GW.gw_mac,curr_context->GW.subnet,curr_context->GW.tun0);
 
     sem_post(shm_sema); /*unlock SEMA*/
     refresh();
@@ -184,7 +184,12 @@ int main()
         refresh();
         /*==================== 이벤트 대기 ====================*/
         event_cnt = epoll_wait(fd_epoll, events, 10, -1); /*-1 == 무한대기*/
-        if(event_cnt == -1) { fprintf(stderr,"[EPOLL] epoll_wait failed.\n"); return 1;}
+        if(event_cnt == -1) 
+        {
+            if(errno == EINTR) continue;   // 시그널 인터럽트는 정상 → 다시 대기
+            fprintf(stderr,"[EPOLL] epoll_wait failed: %s\n", strerror(errno));
+            return 1;
+        }
     
         /*==================== 이벤트 처리 ====================*/
         for (size_t i = 0; i < event_cnt; i++)
@@ -213,7 +218,7 @@ int main()
                 }
                 else if(recv_data.type == GATEWAY)
                 {
-                    shm_update_gateway(recv_data.data.GW);
+                    shm_update_gateway(&recv_data.data.GW);
                 }
                 else
                 {

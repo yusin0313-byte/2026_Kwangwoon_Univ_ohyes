@@ -66,7 +66,7 @@ typedef struct
     {
         BTDevice bt[MAX_BT_DEVICE];
         Wifi Wifis[WIFI_SCAN_MAX];
-        Gateway* GW;
+        Gateway GW;
     } data;
 } DGRAM_Event;
 
@@ -77,7 +77,7 @@ typedef struct
     BTDevice bt[MAX_BT_DEVICE];
     Wifi Wifis[WIFI_CONTEXT_NEEDED];
     Wifi connected_Wifi;
-    Gateway* GW;
+    Gateway GW;
 
 
 } Context;
