@@ -45,10 +45,18 @@ typedef struct
     char ssid[33];
 } Wifi;
 
+/*=============================== Gateway ===============================*/
+typedef struct {
+    char gw_mac[24];   // 게이트웨이 MAC "aa:bb:cc:dd:ee:ff"
+    char subnet[64];   // IP/프리픽스 "192.168.0.130/24"
+    int  tun0;         // VPN 인터페이스 존재 0/1
+} Gateway;
+
+
 /*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
 
 
-typedef enum {BT, WIFI} DetectorType;
+typedef enum {BT, WIFI, GATEWAY} DetectorType;
 
 /*send to aggregator*/
 typedef struct
@@ -58,6 +66,7 @@ typedef struct
     {
         BTDevice bt[MAX_BT_DEVICE];
         Wifi Wifis[WIFI_SCAN_MAX];
+        Gateway* GW;
     } data;
 } DGRAM_Event;
 
@@ -68,6 +77,7 @@ typedef struct
     BTDevice bt[MAX_BT_DEVICE];
     Wifi Wifis[WIFI_CONTEXT_NEEDED];
     Wifi connected_Wifi;
+    Gateway* GW;
 
 
 } Context;

@@ -76,8 +76,8 @@ void shm_update_bt(BTDevice* new_context_bt)
     for (size_t i = 0; i < MAX_BT_DEVICE; i++)
     {
         if(new_context_bt[i].rssi == 0) break;
-        mvprintw(2+i,0,"MAC: %s, RSSI: %d", \
-                        curr_context->bt[i].mac,curr_context->bt[i].rssi);
+        mvprintw(2+i,0,"MAC: %s, RSSI: %d, last seen: %lld", \
+                        curr_context->bt[i].mac,curr_context->bt[i].rssi, curr_context->bt->last_seen);
         
         
     }
@@ -101,6 +101,20 @@ void shm_update_wifi(Wifi* new_context_wifi)
                         new_context_wifi[i].bssid,new_context_wifi[i].signal,new_context_wifi[i].ssid);
     }
     mvprintw(3+MAX_BT_DEVICE*2,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
+    sem_post(shm_sema); /*unlock SEMA*/
+    refresh();
+}
+
+void shm_update_gateway(Gateway* GW)
+{
+    /*lock SEMA*/
+    sem_wait(shm_sema);
+    memcpy(curr_context->GW,GW,sizeof(GW));
+    
+   /*잘 옮겨졌나 출력 부분*/
+    mvprintw(3+MAX_BT_DEVICE*2+1,0,"Gateway MAC: %s, subnet: %s, vpn: %d", \
+                                    curr_context->GW->gw_mac,curr_context->GW->subnet,curr_context->GW->tun0);
+
     sem_post(shm_sema); /*unlock SEMA*/
     refresh();
 }
@@ -196,6 +210,14 @@ int main()
                 {
                     shm_update_wifi(recv_data.data.Wifis);
 
+                }
+                else if(recv_data.type == GATEWAY)
+                {
+                    shm_update_gateway(recv_data.data.GW);
+                }
+                else
+                {
+                    fprintf(stdout,"[EPOLL] unidentified type data.\n");
                 }
             }
             else/*그 외에서 온 입력이라면*/
