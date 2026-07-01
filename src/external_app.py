@@ -35,6 +35,7 @@ class ContextRegistry:
         self.mount_point = mount_point
         self.registry = {}       # 정책 데이터 메모리 저장소
         self.triggered = set()   # 중복 실행 방지용
+        self.processes = {}      # 자동 실행된 프로세스 추적용
         self.xattr_key = "user.cafs.policy"
 
     def build_initial_registry(self):
@@ -50,7 +51,11 @@ class ContextRegistry:
             xattr_bytes = os.getxattr(file_path, self.xattr_key)
             parts = xattr_bytes.decode('utf-8').split('|')
             action = None
-            if len(parts) == 6:
+            auto_close = False
+            if len(parts) == 7:
+                action = parts[5].strip()
+                auto_close = parts[6].strip() == "true"
+            elif len(parts) == 6:
                 action = parts[5].strip()
             elif len(parts) == 4:
                 action = parts[3].strip()
@@ -58,7 +63,8 @@ class ContextRegistry:
             if action == "auto_run":
                 self.registry[file_path] = {
                     "rule_id": parts[0].strip(),
-                    "time_ranges": self._parse_time_ranges(parts[1], parts[2])
+                    "time_ranges": self._parse_time_ranges(parts[1], parts[2]),
+                    "auto_close": auto_close,
                 }
         except OSError:
             pass
@@ -75,6 +81,20 @@ class ContextRegistry:
                 ranges.append((int(start), int(end)))
         return ranges or [(-1, -1)]
 
+
+def close_auto_run_process(registry_obj, file_path):
+    process = registry_obj.processes.pop(file_path, None)
+    if process and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+    # xdg-open often exits after delegating to the real desktop app. Best-effort cleanup
+    # for viewers/editors that keep the opened file path in their command line.
+    subprocess.run(["pkill", "-f", file_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    print(f"[자동 종료] 문맥 이탈로 자동 실행 대상을 종료 시도했습니다: {file_path}")
 # ====================================================================
 # ⏰ [모듈 2] 문맥 모니터링 및 자동 실행 스레드
 # ====================================================================
@@ -100,13 +120,17 @@ def context_monitor_thread(registry_obj):
             if is_active_context and file_path not in registry_obj.triggered:
                 print(f"[능동 실행] 문맥 진입 감지! 자동 오픈: {file_path}")
                 try:
-                    subprocess.Popen(["xdg-open", file_path])
+                    process = subprocess.Popen(["xdg-open", file_path])
+                    if policy.get("auto_close"):
+                        registry_obj.processes[file_path] = process
                     registry_obj.triggered.add(file_path)
                 except Exception as e:
                     print(f"[실행 실패] {file_path} : {e}")
                     
             # 조건 이탈 시 상태 초기화
             elif not is_active_context and file_path in registry_obj.triggered:
+                if policy.get("auto_close"):
+                    close_auto_run_process(registry_obj, file_path)
                 registry_obj.triggered.remove(file_path)
                 print(f"[문맥 이탈] {file_path} 실행 대기 상태로 초기화됨.")
 

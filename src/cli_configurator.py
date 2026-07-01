@@ -166,6 +166,18 @@ class LightweightMVPConfigurator:
 
     def _parse_policy_string(self, policy_string):
         parts = policy_string.split('|')
+        if len(parts) == 7:
+            rule_id, start_t, end_t, wifi, bt, action, auto_close = parts
+            return {
+                "rule_id": rule_id,
+                "start_t": start_t,
+                "end_t": end_t,
+                "wifi": wifi,
+                "bt": bt,
+                "action": action,
+                "auto_close": auto_close,
+                "format": "7-field",
+            }
         if len(parts) == 6:
             rule_id, start_t, end_t, wifi, bt, action = parts
             return {
@@ -175,6 +187,7 @@ class LightweightMVPConfigurator:
                 "wifi": wifi,
                 "bt": bt,
                 "action": action,
+                "auto_close": "false",
                 "format": "6-field",
             }
         if len(parts) == 4:
@@ -186,6 +199,7 @@ class LightweightMVPConfigurator:
                 "wifi": "X",
                 "bt": "X",
                 "action": action,
+                "auto_close": "false",
                 "format": "4-field",
             }
         return None
@@ -193,7 +207,7 @@ class LightweightMVPConfigurator:
     def _policy_to_string(self, policy):
         return (
             f"{policy['rule_id']}|{policy['start_t']}|{policy['end_t']}|"
-            f"{policy['wifi']}|{policy['bt']}|{policy['action']}"
+            f"{policy['wifi']}|{policy['bt']}|{policy['action']}|{policy.get('auto_close', 'false')}"
         )
 
     def _action_choices(self):
@@ -201,7 +215,6 @@ class LightweightMVPConfigurator:
             Choice(value="deny", name="deny (완전 봉쇄 - 목록 숨김 및 I/O 원천 차단)"),
             Choice(value="read_only", name="read_only (안전 모드 - 읽기 전용, 쓰기/실행 차단)"),
             Choice(value="auto_run", name="auto_run (능동 실행 - 문맥 진입 시 파일/앱 자동 팝업)"),
-            Choice(value="auto_close", name="auto_close (능동 종료 - 문맥 이탈 시 프로세스 회수)"),
             Choice(value="show", name="show (강제 허용 - 상위 폴더 deny 정책 등 예외 처리용)")
         ]
 
@@ -245,6 +258,7 @@ class LightweightMVPConfigurator:
         current_wifi = existing.get("wifi", "X")
         current_bt = existing.get("bt", "X")
         current_action = existing.get("action", "deny")
+        current_auto_close = existing.get("auto_close", "false") == "true"
 
         rule_id = inquirer.text(
             message="정책 ID (식별용, 예: night_hide):",
@@ -290,6 +304,13 @@ class LightweightMVPConfigurator:
             default=current_action
         ).execute()
 
+        auto_close_val = "false"
+        if action_val == "auto_run":
+            auto_close_val = "true" if inquirer.confirm(
+                message="문맥 조건이 비활성화될 때 자동 실행한 파일/앱을 닫을까요?",
+                default=current_auto_close
+            ).execute() else "false"
+
         return {
             "rule_id": rule_id.strip(),
             "start_t": start_t,
@@ -297,6 +318,7 @@ class LightweightMVPConfigurator:
             "wifi": wifi_val,
             "bt": bt_val,
             "action": action_val,
+            "auto_close": auto_close_val,
         }
 
     def apply_policy_to_file(self):
@@ -386,14 +408,22 @@ class LightweightMVPConfigurator:
                     
                     parts = policy_string.split('|')
                     
-                    # 6단계 규격 (최신)
-                    if len(parts) == 6:
+                    # 7단계 규격 (자동 실행 종료 옵션 포함)
+                    if len(parts) == 7:
+                        rule_id, start_t, end_t, wifi, bt, action, auto_close = parts
+                        time_str = self._format_time_ranges(start_t, end_t)
+                        wifi_str = wifi if wifi != "X" else "-"
+                        bt_str = bt if bt != "X" else "-"
+                        action_str = f"{action} + auto_close" if auto_close == "true" else action
+                        table.add_row(item, rule_id, time_str, wifi_str, bt_str, action_str)
+
+                    # 6단계 규격
+                    elif len(parts) == 6:
                         rule_id, start_t, end_t, wifi, bt, action = parts
                         time_str = self._format_time_ranges(start_t, end_t)
                         wifi_str = wifi if wifi != "X" else "-"
                         bt_str = bt if bt != "X" else "-"
                         table.add_row(item, rule_id, time_str, wifi_str, bt_str, action)
-                    
                     # 4단계 규격 (이전 버전 호환성)
                     elif len(parts) == 4:
                         rule_id, start_t, end_t, action = parts

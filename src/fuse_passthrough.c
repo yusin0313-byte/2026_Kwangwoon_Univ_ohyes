@@ -276,7 +276,7 @@ static int evaluate_policy(const char *path, char *out_action) {
 
     // ====================================================================
     // 🛡️ [파이썬 포맷 파싱]
-    // 최신: rule_id | start_t[,start_t...] | end_t[,end_t...] | wifi[,wifi...] | bt[,bt...] | action
+    // 최신: rule_id | start_t[,start_t...] | end_t[,end_t...] | wifi[,wifi...] | bt[,bt...] | action | auto_close
     // 구버전: rule_id | start_t | end_t | action
     // ====================================================================
     char *saveptr;
@@ -286,6 +286,7 @@ static int evaluate_policy(const char *path, char *out_action) {
     char *fourth_str = strtok_r(NULL, "|", &saveptr);
     char *fifth_str = strtok_r(NULL, "|", &saveptr);
     char *sixth_str = strtok_r(NULL, "|", &saveptr);
+    char *seventh_str = strtok_r(NULL, "|", &saveptr);
     char *wifi_str = "X";
     char *bt_str = "X";
     char *action_str = NULL;
@@ -294,6 +295,7 @@ static int evaluate_policy(const char *path, char *out_action) {
         wifi_str = fourth_str;
         bt_str = fifth_str;
         action_str = sixth_str;
+        (void) seventh_str;
     } else if (rule_id && start_str && end_str && fourth_str) {
         action_str = fourth_str;
     }
