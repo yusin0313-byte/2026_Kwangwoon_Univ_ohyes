@@ -91,14 +91,15 @@ void shm_update_wifi(Wifi* new_context_wifi)
 {
     /*lock SEMA*/
     sem_wait(shm_sema);
-    memcpy(curr_context->Wifis,new_context_wifi,sizeof(Wifi)*WIFI_SCAN_MAX);
+    memset(curr_context->Wifis, 0, sizeof(curr_context->Wifis));
+    memcpy(curr_context->Wifis, new_context_wifi, sizeof(Wifi) * WIFI_CONTEXT_NEEDED);
     
    /*잘 옮겨졌나 출력 부분*/
-    for (size_t i = 0; i < MAX_BT_DEVICE; i++)
+    for (size_t i = 0; i < WIFI_CONTEXT_NEEDED; i++)
     {
-        if(new_context_wifi[i].signal == 0) break;
+        if(curr_context->Wifis[i].signal == 0) break;
         mvprintw(3+MAX_BT_DEVICE+i,0,"MAC(BSSID): %s, Signal: %d, SSID: %s", \
-                        new_context_wifi[i].bssid,new_context_wifi[i].signal,new_context_wifi[i].ssid);
+                        curr_context->Wifis[i].bssid,curr_context->Wifis[i].signal,curr_context->Wifis[i].ssid);
     }
     mvprintw(3+MAX_BT_DEVICE*2,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     sem_post(shm_sema); /*unlock SEMA*/

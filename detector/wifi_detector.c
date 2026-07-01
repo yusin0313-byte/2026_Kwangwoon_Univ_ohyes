@@ -118,9 +118,10 @@ int main ()
         }
 
         /*전송*/
-        DGRAM_Event sent_data;
+        DGRAM_Event sent_data = {0};
         sent_data.type = WIFI;
-        memcpy(sent_data.data.Wifis,Wifis,sizeof(Wifi)*n);
+        int copy_count = n > WIFI_SCAN_MAX ? WIFI_SCAN_MAX : n;
+        memcpy(sent_data.data.Wifis, Wifis, sizeof(Wifi) * copy_count);
 
         sendto(aggregator_sock_fd,&sent_data,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr, sizeof(addr));
 
