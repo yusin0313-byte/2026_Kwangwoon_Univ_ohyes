@@ -1,0 +1,242 @@
+import ctypes
+import mmap
+import os
+
+import posix_ipc
+from flask import Flask, jsonify, request
+from flask_cors import CORS
+
+
+# --- C header-compatible constants ---
+MAX_BT_DEVICE = 20
+WIFI_SCAN_MAX = 32
+WIFI_CONTEXT_NEEDED = 5
+
+SHM_NAME = "/caafs_context"
+SEM_NAME = "/caafs_sema"
+XATTR_KEY = "user.cafs.policy"
+
+
+# --- 1:1 memory-mapped structures ---
+class BTDevice(ctypes.Structure):
+    _fields_ = [
+        ("mac", ctypes.c_char * 18),
+        ("rssi", ctypes.c_int16),
+        ("last_seen", ctypes.c_long)
+    ]
+
+
+class Wifi(ctypes.Structure):
+    _fields_ = [
+        ("bssid", ctypes.c_char * 18),   # char bssid[18]
+        ("signal", ctypes.c_int),        # int signal (4 bytes)
+        ("ssid", ctypes.c_char * 33)     # char ssid[33]
+    ]
+
+
+class Context(ctypes.Structure):
+    _fields_ = [
+        ("bt", BTDevice * MAX_BT_DEVICE),
+        ("Wifis", Wifi * WIFI_CONTEXT_NEEDED),
+        ("connected_Wifi", Wifi)
+    ]
+
+
+# --- Shared-memory reader ---
+def get_current_context():
+    sem = None
+    shm = None
+    map_file = None
+
+    try:
+        sem = posix_ipc.Semaphore(SEM_NAME)
+        shm = posix_ipc.SharedMemory(SHM_NAME)
+        map_file = mmap.mmap(shm.fd, shm.size, mmap.MAP_SHARED, mmap.PROT_READ)
+
+        sem.acquire()
+
+        try:
+            ctx = Context.from_buffer_copy(map_file)
+            result = {"wifi": [], "bt": [], "connected_wifi": None}
+
+            for w in ctx.Wifis:
+                if w.signal == 0:
+                    continue
+                result["wifi"].append({
+                    "bssid": w.bssid.decode("utf-8", errors="ignore").strip("\x00"),
+                    "ssid": w.ssid.decode("utf-8", errors="ignore").strip("\x00"),
+                    "signal": w.signal
+                })
+
+            for b in ctx.bt:
+                if b.rssi == 0:
+                    continue
+                result["bt"].append({
+                    "mac": b.mac.decode("utf-8", errors="ignore").strip("\x00"),
+                    "rssi": b.rssi,
+                    "last_seen": b.last_seen
+                })
+
+            return result
+
+        finally:
+            sem.release()
+
+    except posix_ipc.ExistentialError:
+        return {"error": "Shared memory or semaphore does not exist. Check whether the C daemon is running."}
+    except Exception as e:
+        return {"error": f"Failed to read shared memory: {str(e)}"}
+    finally:
+        if map_file:
+            map_file.close()
+        if shm:
+            shm.close_fd()
+
+
+def create_app():
+    app = Flask(__name__)
+    CORS(app)
+
+    @app.errorhandler(400)
+    def bad_request(error):
+        return jsonify({"error": "bad_request", "message": str(error)}), 400
+
+    @app.errorhandler(404)
+    def not_found(error):
+        return jsonify({"error": "not_found", "message": str(error)}), 404
+
+    @app.errorhandler(500)
+    def internal_error(error):
+        return jsonify({"error": "internal_server_error", "message": str(error)}), 500
+
+    @app.get("/api/context")
+    def api_context():
+        context = get_current_context()
+        if "error" in context:
+            return jsonify(context), 500
+        return jsonify(context), 200
+
+    @app.get("/api/policies")
+    def api_policies():
+        directory_path = request.args.get("path", "").strip()
+        if not directory_path:
+            return jsonify({"error": "missing_path", "message": "Query parameter 'path' is required."}), 400
+
+        if not os.path.isdir(directory_path):
+            return jsonify({"error": "invalid_path", "message": "The supplied path is not a valid directory."}), 400
+
+        policies = []
+        try:
+            directory_entries = os.listdir(directory_path)
+        except OSError as e:
+            return jsonify({"error": "list_directory_failed", "message": str(e)}), 500
+
+        for entry_name in directory_entries:
+            file_path = os.path.join(directory_path, entry_name)
+            if not os.path.isfile(file_path):
+                continue
+
+            try:
+                raw_policy = os.getxattr(file_path, XATTR_KEY).decode("utf-8")
+            except OSError:
+                continue
+
+            parsed_policy = parse_policy_string(raw_policy)
+            if not parsed_policy:
+                policies.append({
+                    "file_name": entry_name,
+                    "target_file": file_path,
+                    "raw_policy": raw_policy,
+                    "parse_error": "Expected 6 fields: rule_id|start|end|wifi|bt|action"
+                })
+                continue
+
+            policies.append({
+                "file_name": entry_name,
+                "target_file": file_path,
+                **parsed_policy
+            })
+
+        return jsonify({"policies": policies}), 200
+
+    @app.post("/api/policy")
+    def api_set_policy():
+        payload = request.get_json(silent=True) or {}
+        required_fields = ["target_file", "rule_id", "start", "end", "wifi", "bt", "action"]
+        missing_fields = [field for field in required_fields if field not in payload]
+        if missing_fields:
+            return jsonify({
+                "error": "missing_fields",
+                "message": "Required JSON fields are missing.",
+                "fields": missing_fields
+            }), 400
+
+        target_file = str(payload["target_file"]).strip()
+        if not os.path.isfile(target_file):
+            return jsonify({"error": "invalid_target_file", "message": "Target file does not exist."}), 400
+
+        policy_string = format_policy_string(payload)
+        try:
+            os.setxattr(target_file, XATTR_KEY, policy_string.encode("utf-8"))
+        except OSError as e:
+            return jsonify({"error": "setxattr_failed", "message": str(e)}), 500
+
+        return jsonify({
+            "message": "Policy applied successfully.",
+            "target_file": target_file,
+            "policy": parse_policy_string(policy_string),
+            "raw_policy": policy_string
+        }), 200
+
+    @app.delete("/api/policy")
+    def api_delete_policy():
+        payload = request.get_json(silent=True) or {}
+        target_file = (payload.get("target_file") or request.args.get("target_file") or "").strip()
+        if not target_file:
+            return jsonify({"error": "missing_target_file", "message": "target_file is required."}), 400
+
+        if not os.path.isfile(target_file):
+            return jsonify({"error": "invalid_target_file", "message": "Target file does not exist."}), 400
+
+        try:
+            os.removexattr(target_file, XATTR_KEY)
+        except OSError as e:
+            return jsonify({
+                "message": "No policy xattr existed on the target file.",
+                "target_file": target_file,
+                "detail": str(e)
+            }), 200
+
+        return jsonify({"message": "Policy removed successfully.", "target_file": target_file}), 200
+
+    return app
+
+
+def parse_policy_string(policy_string):
+    parts = policy_string.split("|")
+    if len(parts) != 6:
+        return None
+
+    rule_id, start, end, wifi, bt, action = parts
+    return {
+        "rule_id": rule_id,
+        "start": start,
+        "end": end,
+        "wifi": wifi,
+        "bt": bt,
+        "action": action
+    }
+
+
+def format_policy_string(payload):
+    return "|".join(
+        str(payload[field]).strip()
+        for field in ["rule_id", "start", "end", "wifi", "bt", "action"]
+    )
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
