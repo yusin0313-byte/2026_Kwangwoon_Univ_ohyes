@@ -18,6 +18,7 @@
 #include <sys/un.h>      // 유닉스 도메인 소켓
 #include <sys/timerfd.h>
 
+#include <dirent.h>
 
 /*============================ socket =============================*/
 /* socket for sending data*/
@@ -173,6 +174,56 @@ static int get_subnet(const char *iface, char *cidr, size_t n) {
     return -1;
 }
 
+/*
+ * check_vpn: VPN 인터페이스 존재 여부 감지.
+ *
+ * 원리: 리눅스 커널은 네트워크 인터페이스마다 /sys/class/net/<이름>/ 디렉토리를 만든다.
+ *   그 안의 두 항목으로 VPN 판별:
+ *   - type: 인터페이스 하드웨어 타입 번호. 65534(ARPHRD_NONE) = point-to-point 가상 터널.
+ *           일반 이더넷/WiFi = 1, 루프백 = 772. VPN(OpenVPN/WireGuard/WARP 등)은 전부 65534.
+ *   - device: 물리 장치 연결 정보. 실제 하드웨어(ens33, wlx...)는 이 디렉토리 있음.
+ *            가상 인터페이스(VPN)는 물리 장치 없으니 이 디렉토리 없음.
+ *
+ * 판정: type=65534 AND device 없음 → VPN.
+ *   이름(tun0, wg0, CloudflareWARP 등) 하드코딩 안 함 → 미래 VPN도 잡힘.
+ *
+ * 반환: VPN 있으면 1, 없으면 0.
+ */
+#include <dirent.h>
+static int check_vpn() {
+    DIR *d = opendir("/sys/class/net");      // 시스템 전체 네트워크 인터페이스 목록
+    if (!d) return 0;
+
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;   // ".", ".." 스킵
+
+        char path[512];
+
+        // ① type 읽기: /sys/class/net/<이름>/type
+        snprintf(path, sizeof path, "/sys/class/net/%s/type", e->d_name);
+        FILE *fp = fopen(path, "r");
+        if (!fp) continue;                   // 읽기 실패 → 다음 인터페이스
+        int type = 0;
+        fscanf(fp, "%d", &type);
+        fclose(fp);
+
+        if (type != 65534) continue;         // 65534(ARPHRD_NONE) 아니면 VPN 아님 → 스킵
+
+        // ② device 존재 확인: /sys/class/net/<이름>/device
+        //    물리 장치면 이 디렉토리 있음 → VPN 아님
+        //    가상(VPN)이면 없음 → VPN 확정
+        snprintf(path, sizeof path, "/sys/class/net/%s/device", e->d_name);
+        if (access(path, F_OK) != 0) {       // device 없음 = 가상 = VPN
+            closedir(d);
+            return 1;                         // VPN 발견
+        }
+    }
+
+    closedir(d);
+    return 0;                                 // 전부 순회했는데 VPN 없음
+}
+
 
 /*============================================================ MAIN ======================================================*/
 int main ()
@@ -207,7 +258,7 @@ int main ()
         strcpy(gw.gw_mac, "none");
         strcpy(gw.subnet, "none");
         //vpn 관련 네트워크 인터페이스 존재 여부 확인
-        gw.tun0 = (if_nametoindex("tun0") || if_nametoindex("wg0") || if_nametoindex("ppp0"));
+        gw.tun0 = check_vpn();
 
         char gw_ip[64] = "none", iface[32] = "none"; //ens33, wlx...,
 
