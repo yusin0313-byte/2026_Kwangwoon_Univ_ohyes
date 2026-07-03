@@ -1,0 +1,438 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  Bluetooth,
+  Database,
+  FileLock2,
+  FolderSearch,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  Wifi
+} from "lucide-react";
+
+const API_BASE_URL = "http://localhost:5000/api";
+const ACTIONS = ["hide", "deny", "read_only", "auto_run", "auto_close", "show"];
+const EMPTY_CONTEXT_VALUE = "X";
+
+function App() {
+  const [context, setContext] = useState({ wifi: [], bt: [] });
+  const [policies, setPolicies] = useState([]);
+  const [scanPath, setScanPath] = useState("/mnt/cafs_test");
+  const [loading, setLoading] = useState({ context: false, policies: false, submit: false, delete: "" });
+  const [notice, setNotice] = useState(null);
+  const [policyForm, setPolicyForm] = useState({
+    target_file: "",
+    rule_id: "",
+    start: "",
+    end: "",
+    wifi: EMPTY_CONTEXT_VALUE,
+    bt: EMPTY_CONTEXT_VALUE,
+    action: "deny"
+  });
+
+  const showNotice = useCallback((type, message) => {
+    setNotice({ type, message });
+    window.clearTimeout(showNotice.timeoutId);
+    showNotice.timeoutId = window.setTimeout(() => setNotice(null), 5200);
+  }, []);
+
+  const requestJson = useCallback(async (path, options = {}) => {
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.message || data.error || `API request failed: ${response.status}`);
+    }
+    return data;
+  }, []);
+
+  const fetchContext = useCallback(async () => {
+    setLoading((prev) => ({ ...prev, context: true }));
+    try {
+      const data = await requestJson("/context");
+      setContext({ wifi: data.wifi || [], bt: data.bt || [] });
+    } catch (error) {
+      showNotice("error", `문맥 정보를 불러오지 못했습니다. Flask 서버와 CAAFS 데몬을 확인하세요. (${error.message})`);
+    } finally {
+      setLoading((prev) => ({ ...prev, context: false }));
+    }
+  }, [requestJson, showNotice]);
+
+  const fetchPolicies = useCallback(async () => {
+    if (!scanPath.trim()) {
+      showNotice("error", "조회할 폴더 경로를 입력하세요.");
+      return;
+    }
+
+    setLoading((prev) => ({ ...prev, policies: true }));
+    try {
+      const data = await requestJson(`/policies?path=${encodeURIComponent(scanPath.trim())}`);
+      const result = Array.isArray(data) ? data : data.policies || [];
+      setPolicies(result);
+      showNotice("success", `${result.length}개의 정책을 불러왔습니다.`);
+    } catch (error) {
+      setPolicies([]);
+      showNotice("error", `정책 목록을 불러오지 못했습니다. (${error.message})`);
+    } finally {
+      setLoading((prev) => ({ ...prev, policies: false }));
+    }
+  }, [requestJson, scanPath, showNotice]);
+
+  const submitPolicy = async (event) => {
+    event.preventDefault();
+    if (!policyForm.target_file.trim() || !policyForm.rule_id.trim()) {
+      showNotice("error", "대상 파일 경로와 정책 ID는 필수입니다.");
+      return;
+    }
+
+    setLoading((prev) => ({ ...prev, submit: true }));
+    try {
+      await requestJson("/policy", {
+        method: "POST",
+        body: JSON.stringify(policyForm)
+      });
+      showNotice("success", "정책이 성공적으로 주입/수정되었습니다.");
+      if (scanPath.trim()) {
+        await fetchPolicies();
+      }
+    } catch (error) {
+      showNotice("error", `정책 저장 실패: ${error.message}`);
+    } finally {
+      setLoading((prev) => ({ ...prev, submit: false }));
+    }
+  };
+
+  const deletePolicy = async (targetFile) => {
+    if (!targetFile) {
+      showNotice("error", "삭제할 대상 파일 경로가 없습니다.");
+      return;
+    }
+
+    setLoading((prev) => ({ ...prev, delete: targetFile }));
+    try {
+      await requestJson("/policy", {
+        method: "DELETE",
+        body: JSON.stringify({ target_file: targetFile })
+      });
+      showNotice("success", "정책이 삭제되었습니다.");
+      await fetchPolicies();
+    } catch (error) {
+      showNotice("error", `정책 삭제 실패: ${error.message}`);
+    } finally {
+      setLoading((prev) => ({ ...prev, delete: "" }));
+    }
+  };
+
+  useEffect(() => {
+    fetchContext();
+    const intervalId = window.setInterval(fetchContext, 10000);
+    return () => window.clearInterval(intervalId);
+  }, [fetchContext]);
+
+  return (
+    <main className="min-h-screen bg-caafs-ink text-slate-100">
+      <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_top_right,rgba(56,189,248,0.16),transparent_32%),linear-gradient(180deg,rgba(15,23,42,0),rgba(7,17,31,0.92))]" />
+      <div className="relative mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8">
+        <Header onRefresh={fetchContext} refreshing={loading.context} />
+        {notice && <Notice type={notice.type} message={notice.message} />}
+
+        <section className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_420px]">
+          <ContextDashboard context={context} loading={loading.context} />
+          <PolicyForm
+            context={context}
+            form={policyForm}
+            loading={loading.submit}
+            onChange={setPolicyForm}
+            onSubmit={submitPolicy}
+          />
+        </section>
+
+        <PolicyTable
+          policies={policies}
+          scanPath={scanPath}
+          loading={loading}
+          onScanPathChange={setScanPath}
+          onScan={fetchPolicies}
+          onDelete={deletePolicy}
+        />
+      </div>
+    </main>
+  );
+}
+
+function Header({ onRefresh, refreshing }) {
+  return (
+    <header className="flex flex-col gap-4 border-b border-caafs-line/80 pb-5 lg:flex-row lg:items-center lg:justify-between">
+      <div>
+        <div className="flex items-center gap-3 text-caafs-cyan">
+          <ShieldCheck className="h-7 w-7" />
+          <span className="text-sm font-semibold uppercase tracking-[0.28em]">CAAFS Control Plane</span>
+        </div>
+        <h1 className="mt-3 text-3xl font-bold tracking-tight text-white sm:text-4xl">문맥 기반 파일시스템 대시보드</h1>
+      </div>
+      <button
+        onClick={onRefresh}
+        className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-400/50 bg-sky-400/10 px-4 py-2.5 text-sm font-semibold text-sky-100 shadow-lg shadow-sky-950/20 transition hover:bg-sky-400/20"
+      >
+        <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+        문맥 새로고침
+      </button>
+    </header>
+  );
+}
+
+function Notice({ type, message }) {
+  const styles = type === "success"
+    ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-100"
+    : "border-red-400/40 bg-red-500/10 text-red-100";
+
+  return (
+    <div className={`rounded-lg border px-4 py-3 text-sm shadow-lg ${styles}`}>
+      {message}
+    </div>
+  );
+}
+
+function ContextDashboard({ context, loading }) {
+  const wifiList = context.wifi || [];
+  const btList = context.bt || [];
+
+  return (
+    <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
+      <SectionTitle icon={Activity} title="실시간 문맥 대시보드" subtitle="10초 간격 자동 갱신" loading={loading} />
+      <div className="mt-5 grid gap-4 lg:grid-cols-2">
+        <ContextList
+          icon={Wifi}
+          title="Wi-Fi"
+          emptyText="감지된 Wi-Fi가 없습니다."
+          items={wifiList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.ssid || "Unknown SSID"}</p>
+              <p className="mt-1 text-xs text-slate-400">{item.bssid}</p>
+              <p className="mt-2 text-sm text-sky-200">Signal {item.signal}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={Bluetooth}
+          title="Bluetooth"
+          emptyText="감지된 Bluetooth 장치가 없습니다."
+          items={btList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.mac}</p>
+              <p className="mt-2 text-sm text-sky-200">RSSI {item.rssi}</p>
+              <p className="mt-1 text-xs text-slate-400">Last seen {item.last_seen}</p>
+            </>
+          )}
+        />
+      </div>
+    </section>
+  );
+}
+
+function ContextList({ icon: Icon, title, items, emptyText, renderItem }) {
+  return (
+    <div className="rounded-lg border border-slate-700/80 bg-caafs-panel2/80 p-4">
+      <div className="flex items-center gap-2 text-sky-200">
+        <Icon className="h-5 w-5" />
+        <h2 className="font-semibold">{title}</h2>
+        <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">{items.length}</span>
+      </div>
+      <div className="mt-4 space-y-3">
+        {items.length === 0 ? (
+          <p className="rounded-lg border border-dashed border-slate-700 px-3 py-5 text-center text-sm text-slate-400">{emptyText}</p>
+        ) : (
+          items.map((item, index) => (
+            <div key={`${title}-${index}`} className="rounded-lg border border-slate-700 bg-slate-950/30 p-3">
+              {renderItem(item)}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PolicyForm({ context, form, loading, onChange, onSubmit }) {
+  const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
+  const btOptions = useMemo(() => context.bt || [], [context.bt]);
+
+  const update = (field, value) => onChange((prev) => ({ ...prev, [field]: value }));
+
+  return (
+    <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
+      <SectionTitle icon={FileLock2} title="정책 주입/수정" subtitle="xattr user.cafs.policy 설정" />
+      <form onSubmit={onSubmit} className="mt-5 space-y-4">
+        <TextInput label="대상 파일 경로" value={form.target_file} onChange={(value) => update("target_file", value)} placeholder="/mnt/cafs_test/secret.txt" />
+        <TextInput label="정책 ID" value={form.rule_id} onChange={(value) => update("rule_id", value)} placeholder="night_hide" />
+        <div className="grid gap-4 sm:grid-cols-2">
+          <TextInput label="시작 시간" value={form.start} onChange={(value) => update("start", value)} placeholder="9 또는 X" />
+          <TextInput label="종료 시간" value={form.end} onChange={(value) => update("end", value)} placeholder="18 또는 X" />
+        </div>
+        <SelectInput label="Wi-Fi 문맥" value={form.wifi} onChange={(value) => update("wifi", value)}>
+          <option value={EMPTY_CONTEXT_VALUE}>선택 안 함</option>
+          {wifiOptions.map((item, index) => (
+            <option key={`${item.bssid}-${index}`} value={item.bssid}>
+              {item.ssid || "Unknown SSID"} / {item.bssid}
+            </option>
+          ))}
+        </SelectInput>
+        <SelectInput label="Bluetooth 문맥" value={form.bt} onChange={(value) => update("bt", value)}>
+          <option value={EMPTY_CONTEXT_VALUE}>선택 안 함</option>
+          {btOptions.map((item, index) => (
+            <option key={`${item.mac}-${index}`} value={item.mac}>
+              {item.mac} / RSSI {item.rssi}
+            </option>
+          ))}
+        </SelectInput>
+        <SelectInput label="Action" value={form.action} onChange={(value) => update("action", value)}>
+          {ACTIONS.map((action) => (
+            <option key={action} value={action}>{action}</option>
+          ))}
+        </SelectInput>
+        <button
+          type="submit"
+          disabled={loading}
+          className="flex w-full items-center justify-center gap-2 rounded-lg bg-sky-400 px-4 py-3 text-sm font-bold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+          정책 저장
+        </button>
+      </form>
+    </section>
+  );
+}
+
+function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, onDelete }) {
+  return (
+    <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+        <SectionTitle icon={Database} title="정책 스캔 및 관리" subtitle="폴더 내 파일별 xattr 정책 조회" />
+        <div className="flex w-full flex-col gap-2 sm:flex-row lg:max-w-2xl">
+          <input
+            value={scanPath}
+            onChange={(event) => onScanPathChange(event.target.value)}
+            className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+            placeholder="/mnt/cafs_test"
+          />
+          <button
+            onClick={onScan}
+            disabled={loading.policies}
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-sky-500 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {loading.policies ? <Loader2 className="h-4 w-4 animate-spin" /> : <FolderSearch className="h-4 w-4" />}
+            스캔
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-5 overflow-hidden rounded-lg border border-slate-700">
+        <div className="overflow-x-auto">
+          <table className="min-w-full divide-y divide-slate-700 text-left text-sm">
+            <thead className="bg-slate-950/70 text-xs uppercase tracking-wider text-slate-400">
+              <tr>
+                <th className="px-4 py-3">파일</th>
+                <th className="px-4 py-3">Rule ID</th>
+                <th className="px-4 py-3">Start</th>
+                <th className="px-4 py-3">End</th>
+                <th className="px-4 py-3">Wi-Fi</th>
+                <th className="px-4 py-3">BT</th>
+                <th className="px-4 py-3">Action</th>
+                <th className="px-4 py-3 text-right">관리</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800 bg-caafs-panel2/40">
+              {policies.length === 0 ? (
+                <tr>
+                  <td colSpan="8" className="px-4 py-10 text-center text-slate-400">
+                    표시할 정책이 없습니다. 폴더 경로를 입력하고 스캔하세요.
+                  </td>
+                </tr>
+              ) : (
+                policies.map((policy, index) => {
+                  const targetFile = policy.target_file || policy.path || policy.file_path;
+                  return (
+                    <tr key={`${targetFile}-${index}`} className="align-top text-slate-200">
+                      <td className="max-w-xs px-4 py-3 text-sky-100">{policy.file_name || targetFile}</td>
+                      <td className="px-4 py-3">{policy.rule_id || "-"}</td>
+                      <td className="px-4 py-3">{policy.start_t || policy.start || "-"}</td>
+                      <td className="px-4 py-3">{policy.end_t || policy.end || "-"}</td>
+                      <td className="px-4 py-3">{policy.wifi || "-"}</td>
+                      <td className="px-4 py-3">{policy.bt || "-"}</td>
+                      <td className="px-4 py-3">
+                        <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
+                          {policy.action || "-"}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          onClick={() => onDelete(targetFile)}
+                          disabled={loading.delete === targetFile}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-400/40 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-100 transition hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {loading.delete === targetFile ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                          삭제
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function SectionTitle({ icon: Icon, title, subtitle, loading }) {
+  return (
+    <div className="flex items-center gap-3">
+      <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-sky-400/30 bg-sky-400/10 text-sky-200">
+        {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <Icon className="h-5 w-5" />}
+      </div>
+      <div>
+        <h2 className="font-bold text-white">{title}</h2>
+        <p className="text-sm text-slate-400">{subtitle}</p>
+      </div>
+    </div>
+  );
+}
+
+function TextInput({ label, value, onChange, placeholder }) {
+  return (
+    <label className="block">
+      <span className="text-sm font-medium text-slate-300">{label}</span>
+      <input
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+        className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+      />
+    </label>
+  );
+}
+
+function SelectInput({ label, value, onChange, children }) {
+  return (
+    <label className="block">
+      <span className="text-sm font-medium text-slate-300">{label}</span>
+      <select
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+      >
+        {children}
+      </select>
+    </label>
+  );
+}
+
+export default App;
