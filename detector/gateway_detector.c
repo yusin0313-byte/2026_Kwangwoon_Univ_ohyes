@@ -206,7 +206,8 @@ int main ()
         memset(&gw, 0, sizeof gw); //초기화
         strcpy(gw.gw_mac, "none");
         strcpy(gw.subnet, "none");
-        gw.tun0 = (if_nametoindex("tun0") != 0);
+        //vpn 관련 네트워크 인터페이스 존재 여부 확인
+        gw.tun0 = (if_nametoindex("tun0") || if_nametoindex("wg0") || if_nametoindex("ppp0"));
 
         char gw_ip[64] = "none", iface[32] = "none"; //ens33, wlx...,
 
