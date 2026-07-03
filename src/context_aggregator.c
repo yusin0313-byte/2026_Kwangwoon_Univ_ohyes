@@ -6,6 +6,8 @@
 
 #include <errno.h>
 
+#define MOV_PRINTS 5 
+
 /*it might be reused when the policies are newly updated.*/
 DIR* POLICY_DIR=NULL;
 
@@ -45,6 +47,7 @@ int set_socket_env()
 static sem_t* shm_sema;
 static Context* curr_context;
 
+
 void shm_init()
 {
     /*================ shared mem ===============*/
@@ -74,14 +77,14 @@ void shm_update_bt(BTDevice* new_context_bt)
     memcpy(curr_context->bt,new_context_bt,sizeof(BTDevice)*MAX_BT_DEVICE);
     
     /*잘 옮겨졌나 출력 부분*/
-    mvprintw(1,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
+    mvprintw(1+MOV_PRINTS,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     for (size_t i = 0; i < MAX_BT_DEVICE; i++)
     {
         if(new_context_bt[i].rssi == 0) break;
-        mvprintw(2+i,0,"MAC: %s, RSSI: %d, last seen: %lld", \
+        mvprintw(2+i+MOV_PRINTS,0,"MAC: %s, RSSI: %d, last seen: %lld", \
                         curr_context->bt[i].mac,curr_context->bt[i].rssi, curr_context->bt->last_seen);
     }
-    mvprintw(2+MAX_BT_DEVICE,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
+    mvprintw(2+MAX_BT_DEVICE+MOV_PRINTS,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     
     sem_post(shm_sema); /*unlock SEMA*/
     refresh();
@@ -97,10 +100,10 @@ void shm_update_wifi(Wifi* new_context_wifi)
     for (size_t i = 0; i < MAX_BT_DEVICE; i++)
     {
         if(new_context_wifi[i].signal == 0) break;
-        mvprintw(3+MAX_BT_DEVICE+i,0,"MAC(BSSID): %s, Signal: %d, SSID: %s", \
+        mvprintw(3+i+MAX_BT_DEVICE+MOV_PRINTS,0,"MAC(BSSID): %s, Signal: %d, SSID: %s", \
                         new_context_wifi[i].bssid,new_context_wifi[i].signal,new_context_wifi[i].ssid);
     }
-    mvprintw(3+MAX_BT_DEVICE*2,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
+    mvprintw(3+MAX_BT_DEVICE*2+MOV_PRINTS,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     sem_post(shm_sema); /*unlock SEMA*/
     refresh();
 }
@@ -112,7 +115,7 @@ void shm_update_gateway(Gateway* GW)
     memcpy(&curr_context->GW,GW,sizeof(Gateway));
     
    /*잘 옮겨졌나 출력 부분*/
-    mvprintw(3+MAX_BT_DEVICE*2+1,0,"Gateway MAC: %s, subnet: %s, vpn: %d", \
+    mvprintw(3,0,"Gateway MAC: %s, subnet: %s, vpn: %d", \
                                     curr_context->GW.gw_mac,curr_context->GW.subnet,curr_context->GW.tun0);
 
     sem_post(shm_sema); /*unlock SEMA*/
