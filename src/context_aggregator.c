@@ -94,7 +94,7 @@ void shm_update_wifi(Wifi* new_context_wifi)
     memset(curr_context->Wifis, 0, sizeof(curr_context->Wifis));
     memcpy(curr_context->Wifis, new_context_wifi, sizeof(Wifi) * WIFI_CONTEXT_NEEDED);
     
-   /*잘 옮겨졌나 출력 부분*/
+    /*잘 옮겨졌나 출력 부분*/
     for (size_t i = 0; i < WIFI_CONTEXT_NEEDED; i++)
     {
         if(curr_context->Wifis[i].signal == 0) break;
