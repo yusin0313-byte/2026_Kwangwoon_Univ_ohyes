@@ -52,9 +52,17 @@ int main()
     struct udev_monitor *m = udev_monitor_new_from_netlink(u, "udev");  // netlink 기반 모니터 생성 (커널 이벤트 수신용), udevd(데몬)이 주는 모든 값 수신
     //netlink = 커널과 유저공간 통신 소켓.
     
+    /*모니터 filter 설정, 필요없는 이벤트는 안받음*/
+    udev_monitor_filter_add_match_subsystem_devtype(m,"usb","usb_device");  //usb로 연결하는 장치 전반, 그 중 usb_device만 받음(인터페이스,하위 계층 안받음)
+    udev_monitor_filter_add_match_subsystem_devtype(m,"block",NULL);        //저장 장치 및 파티션, NULL 쓰면 저장 장치 서브 시스템 전체를 받음
+    udev_monitor_filter_add_match_subsystem_devtype(m,"drm",NULL);          //display
+    udev_monitor_filter_add_match_subsystem_devtype(m,"input",NULL);        // 키보드 마우스 등 입력장치
+    udev_monitor_filter_add_match_subsystem_devtype(m,"sound",NULL);        //오디오 장치
+
+
     udev_monitor_enable_receiving(m); // 수신 활성화 (이 호출 후부터 이벤트 큐잉 시작)
     
-    int fd = udev_monitor_get_fd(m);  // 모니터 fd 획득 epoll 용, 이벤트 왔나 확인용, 쓸데없이 while도는거 방지.
+    int fd = udev_monitor_get_fd(m);  // 모니터 fd 획득, 이벤트 큐 내부 보기, 이벤트 왔나 확인용, 쓸데없이 while도는거 방지.
 
     while (1) {
         struct udev_device *d = udev_monitor_receive_device(m);  // 이벤트 1건 수신. 논블로킹 → 없으면 NULL 즉시 반환 → busy-wait(CPU 100%)
