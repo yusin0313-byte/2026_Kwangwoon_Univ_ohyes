@@ -53,7 +53,7 @@ int main()
     //netlink = 커널과 유저공간 통신 소켓.
     
     /*모니터 filter 설정, 필요없는 이벤트는 안받음*/
-    udev_monitor_filter_add_match_subsystem_devtype(m,"usb","usb_device");  //usb로 연결하는 장치 전반, 그 중 usb_device만 받음(인터페이스,하위 계층 안받음)
+    udev_monitor_filter_add_match_subsystem_devtype(m,"usb","usb_device");  //usb로 연결하는 장치 전반, 그 중 usb_device만 받음(장치당 1개)
     udev_monitor_filter_add_match_subsystem_devtype(m,"block",NULL);        //저장 장치 및 파티션, NULL 쓰면 저장 장치 서브 시스템 전체를 받음
     udev_monitor_filter_add_match_subsystem_devtype(m,"drm",NULL);          //display
     udev_monitor_filter_add_match_subsystem_devtype(m,"input",NULL);        // 키보드 마우스 등 입력장치
@@ -64,15 +64,27 @@ int main()
     
     int fd = udev_monitor_get_fd(m);  // 모니터 fd 획득, 이벤트 큐 내부 보기, 이벤트 왔나 확인용, 쓸데없이 while도는거 방지.
 
-    while (1) {
+    while (1) 
+    {
+        /*이벤트 수신*/
         struct udev_device *d = udev_monitor_receive_device(m);  // 이벤트 1건 수신. 논블로킹 → 없으면 NULL 즉시 반환 → busy-wait(CPU 100%)
-        
-        if (!d) continue;                                        // 이벤트 없음 → 재시도
+        if (!d) continue; // 이벤트 없음 → 재시도
 
-        printf("action=%s subsys=%s\n", \
-               udev_device_get_action(d),         // 동작: add / remove / change 등
-               udev_device_get_subsystem(d));    // 장치 종류: usb / block / drm 등
-        
+        /*이벤트 필터링, add/remove만 받도록 처리*/
+        const char* act = udev_device_get_action(d);
+        if (!act) {udev_device_unref(0); continue;} //act 가 NULL 일 가능성 
+        if (strcmp(act,"add") && strcmp(act,"remove")) { udev_device_unref(d); continue; }
+
+
+        /*속성 얻기*/
+        const char *sub = udev_device_get_subsystem(d);
+        const char *ven = udev_device_get_sysattr_value(d, "idVendor");  //제조사 //  usb: "046d", 없으면 NULL
+        const char *pro = udev_device_get_sysattr_value(d, "idProduct"); //모델명
+        const char *ser = udev_device_get_sysattr_value(d, "serial");    // 없으면 NULL
+
+        printf("act=%s sub=%s ven=%s pro=%s ser=%s\n", act, sub, ven?ven:"NULL", pro?pro:"NULL", ser?ser:"NULL");// NULL 가드, 3항 연산자
+
+
         udev_device_unref(d);   // 장치 객체 해제 (필수, 이벤트마다 안 하면 누수)
     }
 
