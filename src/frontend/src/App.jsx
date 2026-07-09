@@ -16,10 +16,15 @@ const API_BASE_URL = "http://localhost:5000/api";
 const ACTIONS = ["hide", "deny", "read_only", "auto_run", "auto_close", "show"];
 const EMPTY_CONTEXT_VALUE = "X";
 
+const splitContextValue = (value) => {
+  if (!value || value === EMPTY_CONTEXT_VALUE) return [];
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
+};
+
 function App() {
   const [context, setContext] = useState({ wifi: [], bt: [] });
   const [policies, setPolicies] = useState([]);
-  const [scanPath, setScanPath] = useState("/mnt/cafs_test");
+  const [scanPath, setScanPath] = useState("/tmp/fuse_mount");
   const [loading, setLoading] = useState({ context: false, policies: false, submit: false, delete: "" });
   const [notice, setNotice] = useState(null);
   const [policyForm, setPolicyForm] = useState({
@@ -269,28 +274,34 @@ function PolicyForm({ context, form, loading, onChange, onSubmit }) {
     <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
       <SectionTitle icon={FileLock2} title="정책 주입/수정" subtitle="xattr user.cafs.policy 설정" />
       <form onSubmit={onSubmit} className="mt-5 space-y-4">
-        <TextInput label="대상 파일 경로" value={form.target_file} onChange={(value) => update("target_file", value)} placeholder="/mnt/cafs_test/secret.txt" />
+        <TextInput label="대상 파일 경로" value={form.target_file} onChange={(value) => update("target_file", value)} placeholder="/tmp/fuse_mount/secret.txt" />
         <TextInput label="정책 ID" value={form.rule_id} onChange={(value) => update("rule_id", value)} placeholder="night_hide" />
         <div className="grid gap-4 sm:grid-cols-2">
           <TextInput label="시작 시간" value={form.start} onChange={(value) => update("start", value)} placeholder="9 또는 X" />
           <TextInput label="종료 시간" value={form.end} onChange={(value) => update("end", value)} placeholder="18 또는 X" />
         </div>
-        <SelectInput label="Wi-Fi 문맥" value={form.wifi} onChange={(value) => update("wifi", value)}>
-          <option value={EMPTY_CONTEXT_VALUE}>선택 안 함</option>
-          {wifiOptions.map((item, index) => (
-            <option key={`${item.bssid}-${index}`} value={item.bssid}>
-              {item.ssid || "Unknown SSID"} / {item.bssid}
-            </option>
-          ))}
-        </SelectInput>
-        <SelectInput label="Bluetooth 문맥" value={form.bt} onChange={(value) => update("bt", value)}>
-          <option value={EMPTY_CONTEXT_VALUE}>선택 안 함</option>
-          {btOptions.map((item, index) => (
-            <option key={`${item.mac}-${index}`} value={item.mac}>
-              {item.mac} / RSSI {item.rssi}
-            </option>
-          ))}
-        </SelectInput>
+        <MultiContextSelector
+          label="Wi-Fi 문맥"
+          value={form.wifi}
+          onChange={(value) => update("wifi", value)}
+          emptyText="감지된 Wi-Fi가 없습니다."
+          options={wifiOptions.map((item, index) => ({
+            key: `${item.bssid}-${index}`,
+            value: item.bssid,
+            label: `${item.ssid || "Unknown SSID"} / ${item.bssid}`
+          }))}
+        />
+        <MultiContextSelector
+          label="Bluetooth 문맥"
+          value={form.bt}
+          onChange={(value) => update("bt", value)}
+          emptyText="감지된 Bluetooth 장치가 없습니다."
+          options={btOptions.map((item, index) => ({
+            key: `${item.mac}-${index}`,
+            value: item.mac,
+            label: `${item.mac} / RSSI ${item.rssi}`
+          }))}
+        />
         <SelectInput label="Action" value={form.action} onChange={(value) => update("action", value)}>
           {ACTIONS.map((action) => (
             <option key={action} value={action}>{action}</option>
@@ -319,7 +330,7 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
             value={scanPath}
             onChange={(event) => onScanPathChange(event.target.value)}
             className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-            placeholder="/mnt/cafs_test"
+            placeholder="/tmp/fuse_mount"
           />
           <button
             onClick={onScan}
@@ -417,6 +428,63 @@ function TextInput({ label, value, onChange, placeholder }) {
         className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
       />
     </label>
+  );
+}
+
+function MultiContextSelector({ label, value, onChange, options, emptyText }) {
+  const selectedValues = splitContextValue(value);
+  const selectedSet = new Set(selectedValues);
+
+  const updateSelectedValues = (nextValues) => {
+    onChange(nextValues.length > 0 ? nextValues.join(",") : EMPTY_CONTEXT_VALUE);
+  };
+
+  const toggleValue = (optionValue) => {
+    if (selectedSet.has(optionValue)) {
+      updateSelectedValues(selectedValues.filter((item) => item !== optionValue));
+      return;
+    }
+
+    updateSelectedValues([...selectedValues, optionValue]);
+  };
+
+  return (
+    <fieldset className="block">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium text-slate-300">{label}</span>
+        <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">
+          {selectedValues.length}
+        </span>
+      </div>
+      <div className="mt-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
+          <input
+            type="checkbox"
+            checked={selectedValues.length === 0}
+            onChange={() => updateSelectedValues([])}
+            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30"
+          />
+          선택 안 함
+        </label>
+        {options.length === 0 ? (
+          <p className="px-2 py-3 text-sm text-slate-500">{emptyText}</p>
+        ) : (
+          <div className="max-h-40 overflow-y-auto pt-1">
+            {options.map((option) => (
+              <label key={option.key} className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
+                <input
+                  type="checkbox"
+                  checked={selectedSet.has(option.value)}
+                  onChange={() => toggleValue(option.value)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30"
+                />
+                <span className="min-w-0 break-all">{option.label}</span>
+              </label>
+            ))}
+          </div>
+        )}
+      </div>
+    </fieldset>
   );
 }
 
