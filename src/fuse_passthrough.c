@@ -620,6 +620,62 @@ static int caf_release(const char *path, struct fuse_file_info *fi)
     return res;
 }
 
+static int caf_setxattr(const char *path, const char *name, const char *value, size_t size, int flags)
+{
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = lsetxattr(fullpath, name, value, size, flags);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    write_log("op=setxattr path=%s name=%s size=%zu result=%d", path, name, size, res);
+    return res;
+}
+
+static int caf_getxattr(const char *path, const char *name, char *value, size_t size)
+{
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = lgetxattr(fullpath, name, value, size);
+    if (res == -1)
+        res = -errno;
+
+    write_log("op=getxattr path=%s name=%s size=%zu result=%d", path, name, size, res);
+    return res;
+}
+
+static int caf_listxattr(const char *path, char *list, size_t size)
+{
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = llistxattr(fullpath, list, size);
+    if (res == -1)
+        res = -errno;
+
+    write_log("op=listxattr path=%s size=%zu result=%d", path, size, res);
+    return res;
+}
+
+static int caf_removexattr(const char *path, const char *name)
+{
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = lremovexattr(fullpath, name);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    write_log("op=removexattr path=%s name=%s result=%d", path, name, res);
+    return res;
+}
+
 static const struct fuse_operations caf_oper = {
     .init            = caf_init,
     .destroy         = caf_destroy,
@@ -635,7 +691,11 @@ static const struct fuse_operations caf_oper = {
     .read            = caf_read,
     .write           = caf_write,
     .chmod           = caf_chmod,
-    .release         = caf_release
+    .release         = caf_release,
+    .setxattr        = caf_setxattr,
+    .getxattr        = caf_getxattr,
+    .listxattr       = caf_listxattr,
+    .removexattr     = caf_removexattr
 };
 
 int main(int argc, char *argv[])
