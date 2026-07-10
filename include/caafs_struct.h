@@ -34,6 +34,15 @@ typedef struct
     char ssid[33];
 } Wifi;
 
+/*=============================== GATEWAY ===============================*/
+
+typedef struct
+{
+    char gw_mac[24];
+    char subnet[64];
+    int tun0;
+} Gateway;
+
 /*=============================== PROCESS ===============================*/
 
 #define MAX_PROCESS_CONTEXT 256
@@ -65,7 +74,7 @@ typedef struct
 
 /*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
 
-typedef enum { BT, WIFI, PROCESS } DetectorType;
+typedef enum { BT, WIFI, PROCESS, GATEWAY } DetectorType;
 
 typedef struct
 {
@@ -75,6 +84,7 @@ typedef struct
         BTDevice bt[MAX_BT_DEVICE];
         Wifi Wifis[WIFI_SCAN_MAX];
         ProcessContext process;
+	Gateway GW;
     } data;
 } DGRAM_Event;
 
@@ -86,6 +96,7 @@ typedef struct
     Wifi connected_Wifi;
 
     ProcessSharedContext process;
+    Gateway GW;
 } Context;
 
 /*for FUSE -> external helper*/

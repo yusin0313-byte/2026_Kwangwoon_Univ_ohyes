@@ -168,6 +168,27 @@ void shm_update_process(ProcessContext* new_context_process)
     refresh();
 }
 
+void shm_update_gateway(Gateway* new_gateway)
+{
+    sem_wait(shm_sema);
+
+    memcpy(&curr_context->GW,
+           new_gateway,
+           sizeof(Gateway));
+
+    mvprintw(
+        3 + MAX_BT_DEVICE * 2 + 15,
+        0,
+        "GW MAC: %s, SUBNET: %s, TUN: %d",
+        curr_context->GW.gw_mac,
+        curr_context->GW.subnet,
+        curr_context->GW.tun0
+    );
+
+    sem_post(shm_sema);
+    refresh();
+}
+
 /*end of the context_aggregator*/
 void aggregator_destroy()
 {
@@ -279,6 +300,10 @@ int main()
                 {
                     shm_update_process(&recv_data.data.process);
                 }
+		else if(recv_data.type == GATEWAY)
+		{
+		    shm_update_gateway(&recv_data.data.GW);
+		}
             }
             else
             {
