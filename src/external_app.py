@@ -49,29 +49,36 @@ class ContextRegistry:
     def _scan_single_file(self, file_path):
         try:
             xattr_bytes = os.getxattr(file_path, self.xattr_key)
-            parts = xattr_bytes.decode('utf-8').split('|')
-            action = None
-            auto_close = False
-            if len(parts) >= 8:
-                action = parts[6].strip()
-                auto_close = parts[7].strip() == "true"
-            elif len(parts) == 7:
-                if parts[6].strip() in ("true", "false"):
-                    action = parts[5].strip()
-                    auto_close = parts[6].strip() == "true"
-                else:
-                    action = parts[6].strip()
-            elif len(parts) == 6:
-                action = parts[5].strip()
-            elif len(parts) == 4:
-                action = parts[3].strip()
+            for raw_policy in xattr_bytes.decode('utf-8').splitlines():
+                parts = raw_policy.split('|')
+                if len(parts) < 4:
+                    continue
 
-            if action == "auto_run":
-                self.registry[file_path] = {
-                    "rule_id": parts[0].strip(),
-                    "time_ranges": self._parse_time_ranges(parts[1], parts[2]),
-                    "auto_close": auto_close,
-                }
+                action = None
+                auto_close = False
+                if len(parts) >= 8:
+                    action = parts[6].strip()
+                    auto_close = parts[7].strip() == "true"
+                elif len(parts) == 7:
+                    if parts[6].strip() in ("true", "false"):
+                        action = parts[5].strip()
+                        auto_close = parts[6].strip() == "true"
+                    else:
+                        action = parts[6].strip()
+                elif len(parts) == 6:
+                    action = parts[5].strip()
+                elif len(parts) == 4:
+                    action = parts[3].strip()
+
+                if action == "auto_run":
+                    rule_id = parts[0].strip()
+                    registry_key = f"{file_path}#{rule_id}"
+                    self.registry[registry_key] = {
+                        "file_path": file_path,
+                        "rule_id": rule_id,
+                        "time_ranges": self._parse_time_ranges(parts[1], parts[2]),
+                        "auto_close": auto_close,
+                    }
         except OSError:
             pass
 
@@ -88,8 +95,10 @@ class ContextRegistry:
         return ranges or [(-1, -1)]
 
 
-def close_auto_run_process(registry_obj, file_path):
-    process = registry_obj.processes.pop(file_path, None)
+def close_auto_run_process(registry_obj, registry_key):
+    policy = registry_obj.registry.get(registry_key, {})
+    file_path = policy.get("file_path", registry_key)
+    process = registry_obj.processes.pop(registry_key, None)
     if process and process.poll() is None:
         process.terminate()
         try:
@@ -104,12 +113,13 @@ def close_auto_run_process(registry_obj, file_path):
 # ====================================================================
 # ⏰ [모듈 2] 문맥 모니터링 및 자동 실행 스레드
 # ====================================================================
-def context_monitor_thread(registry_obj):
+def legacy_context_monitor_thread(registry_obj):
     """지정된 주기마다 조건이 맞으면 파일을 자동 실행"""
     while True:
         current_hour = datetime.now().hour
         
-        for file_path, policy in registry_obj.registry.items():
+        for registry_key, policy in registry_obj.registry.items():
+            file_path = policy["file_path"]
             is_active_context = False
             for start_t, end_t in policy["time_ranges"]:
                 if start_t == -1:
@@ -123,13 +133,13 @@ def context_monitor_thread(registry_obj):
                     break
 
             # 격발 (조건 부합 & 최초 실행)
-            if is_active_context and file_path not in registry_obj.triggered:
+            if is_active_context and registry_key not in registry_obj.triggered:
                 print(f"[능동 실행] 문맥 진입 감지! 자동 오픈: {file_path}")
                 try:
                     process = subprocess.Popen(["xdg-open", file_path])
                     if policy.get("auto_close"):
-                        registry_obj.processes[file_path] = process
-                    registry_obj.triggered.add(file_path)
+                        registry_obj.processes[registry_key] = process
+                    registry_obj.triggered.add(registry_key)
                 except Exception as e:
                     print(f"[실행 실패] {file_path} : {e}")
                     
@@ -145,6 +155,44 @@ def context_monitor_thread(registry_obj):
 # ====================================================================
 # 🛡️ [모듈 3] 소켓 통신 및 방어 팝업 스레드 (렌더링 안정화)
 # ====================================================================
+def context_monitor_thread(registry_obj):
+    """Run auto_run policies when their time context becomes active."""
+    while True:
+        current_hour = datetime.now().hour
+
+        for registry_key, policy in registry_obj.registry.items():
+            file_path = policy["file_path"]
+            is_active_context = False
+
+            for start_t, end_t in policy["time_ranges"]:
+                if start_t == -1:
+                    is_active_context = True
+                elif start_t <= end_t:
+                    is_active_context = start_t <= current_hour <= end_t
+                else:
+                    is_active_context = current_hour >= start_t or current_hour <= end_t
+
+                if is_active_context:
+                    break
+
+            if is_active_context and registry_key not in registry_obj.triggered:
+                print(f"[auto_run] context matched, opening: {file_path}")
+                try:
+                    process = subprocess.Popen(["xdg-open", file_path])
+                    if policy.get("auto_close"):
+                        registry_obj.processes[registry_key] = process
+                    registry_obj.triggered.add(registry_key)
+                except Exception as e:
+                    print(f"[auto_run failed] {file_path}: {e}")
+            elif not is_active_context and registry_key in registry_obj.triggered:
+                if policy.get("auto_close"):
+                    close_auto_run_process(registry_obj, registry_key)
+                registry_obj.triggered.remove(registry_key)
+                print(f"[auto_run reset] {file_path}")
+
+        time.sleep(10)
+
+
 def udp_server_thread():
     if os.path.exists(EXT_SOCK_PATH): os.remove(EXT_SOCK_PATH)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)

@@ -269,32 +269,10 @@ static int process_matches_context(const char *process_list) {
     return 0;
 }
 
-
-// ============================================================================
-// 3. CAAFS 핵심 정책 평가 엔진 (xattr 파싱)
-// ============================================================================
-// 반환값: 0 (허용), 1 (hide 처리), 2 (deny 처리), 3 (read_only 처리)
-static int evaluate_policy(const char *path, char *out_action) {
-    char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
-
+static int evaluate_policy_line(const char *policy_line, int current_hour, char *out_action) {
     char policy_buf[4096];
-    ssize_t res = lgetxattr(fullpath, "user.cafs.policy", policy_buf, sizeof(policy_buf) - 1);
-    if (res <= 0) return 0; // 정책이 없으면 통과
+    snprintf(policy_buf, sizeof(policy_buf), "%s", policy_line);
 
-    policy_buf[res] = '\0';
-    char raw_policy[4096];
-    snprintf(raw_policy, sizeof(raw_policy), "%s", policy_buf);
-    int current_hour = get_current_hour(); 
-    
-    // [엑스레이 디버그] 파이썬이 쓴 raw 문자열 확인
-    write_log("[POLICY] path: %s | hour: %d | raw_xattr: %s", path, current_hour, raw_policy);
-
-    // ====================================================================
-    // 🛡️ [파이썬 포맷 파싱]
-    // 최신: rule_id | start_t[,start_t...] | end_t[,end_t...] | wifi[,wifi...] | bt[,bt...] | action | auto_close
-    // 구버전: rule_id | start_t | end_t | action
-    // ====================================================================
     char *saveptr;
     char *rule_id = strtok_r(policy_buf, "|", &saveptr);
     char *start_str = strtok_r(NULL, "|", &saveptr);
@@ -326,27 +304,70 @@ static int evaluate_policy(const char *path, char *out_action) {
         action_str = fourth_str;
     }
 
-    if (action_str) {
-        int condition_matched =
-            hour_matches_ranges(start_str, end_str, current_hour) &&
-            wifi_matches_context(wifi_str) &&
-            bt_matches_context(bt_str) &&
-            process_matches_context(process_str);
+    if (!action_str) return 0;
 
-        if (condition_matched) {
-            if (strstr(action_str, "hide")) {
-                strcpy(out_action, "hide");
-                return 1;
-            } else if (strstr(action_str, "deny")) {
-                strcpy(out_action, "DENY_ACCESS");
-                return 2;
-            } else if (strstr(action_str, "read_only")) {
-                strcpy(out_action, "READ_ONLY_MODE");
-                return 3;
+    int condition_matched =
+        hour_matches_ranges(start_str, end_str, current_hour) &&
+        wifi_matches_context(wifi_str) &&
+        bt_matches_context(bt_str) &&
+        process_matches_context(process_str);
+
+    if (!condition_matched) return 0;
+
+    if (strstr(action_str, "hide")) {
+        strcpy(out_action, "hide");
+        return 1;
+    } else if (strstr(action_str, "deny")) {
+        strcpy(out_action, "DENY_ACCESS");
+        return 2;
+    } else if (strstr(action_str, "read_only")) {
+        strcpy(out_action, "READ_ONLY_MODE");
+        return 3;
+    }
+
+    return 0;
+}
+
+
+// ============================================================================
+// 3. CAAFS 핵심 정책 평가 엔진 (xattr 파싱)
+// ============================================================================
+// 반환값: 0 (허용), 1 (hide 처리), 2 (deny 처리), 3 (read_only 처리)
+static int evaluate_policy(const char *path, char *out_action) {
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    char policy_buf[4096];
+    ssize_t res = lgetxattr(fullpath, "user.cafs.policy", policy_buf, sizeof(policy_buf) - 1);
+    if (res <= 0) return 0; // 정책이 없으면 통과
+
+    policy_buf[res] = '\0';
+    char raw_policy[4096];
+    snprintf(raw_policy, sizeof(raw_policy), "%s", policy_buf);
+    int current_hour = get_current_hour();
+
+    // [엑스레이 디버그] 파이썬이 쓴 raw 문자열 확인
+    write_log("[POLICY] path: %s | hour: %d | raw_xattr: %s", path, current_hour, raw_policy);
+
+    // ====================================================================
+    // 🛡️ [파이썬 포맷 파싱]
+    // 최신: rule_id | start_t[,start_t...] | end_t[,end_t...] | wifi[,wifi...] | bt[,bt...] | action | auto_close
+    // 구버전: rule_id | start_t | end_t | action
+    // ====================================================================
+    char policies_buf[4096];
+    snprintf(policies_buf, sizeof(policies_buf), "%s", raw_policy);
+
+    char *line_saveptr;
+    char *line = strtok_r(policies_buf, "\n", &line_saveptr);
+    while (line != NULL) {
+        line = trim_spaces(line);
+        if (line[0] != '\0') {
+            int policy_status = evaluate_policy_line(line, current_hour, out_action);
+            if (policy_status != 0) {
+                return policy_status;
             }
         }
-    } else {
-        write_log("[POLICY ERROR] 파이썬 포맷 불일치: %s", raw_policy);
+        line = strtok_r(NULL, "\n", &line_saveptr);
     }
 
     return 0; // 걸리지 않으면 무사 통과
