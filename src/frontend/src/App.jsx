@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Bluetooth,
@@ -12,7 +12,7 @@ import {
   Wifi
 } from "lucide-react";
 
-const API_BASE_URL = "http://localhost:5000/api";
+const API_BASE_URL = "http://192.168.189.129:5000/api";
 const ACTIONS = ["hide", "deny", "read_only", "auto_run", "auto_close", "show"];
 const EMPTY_CONTEXT_VALUE = "X";
 
