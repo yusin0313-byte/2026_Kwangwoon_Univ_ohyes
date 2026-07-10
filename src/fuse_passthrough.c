@@ -178,7 +178,7 @@ static char *trim_spaces(char *value) {
 static int value_in_csv(const char *csv, const char *value) {
     if (is_no_condition(csv) || value == NULL || value[0] == '\0') return 0;
 
-    char list_buf[512];
+    char list_buf[4096];
     snprintf(list_buf, sizeof(list_buf), "%s", csv);
 
     char *saveptr = NULL;
@@ -253,6 +253,22 @@ static int bt_matches_context(const char *bt_list) {
     return 0;
 }
 
+static int process_matches_context(const char *process_list) {
+    if (is_no_condition(process_list)) return 1;
+
+    Context *ctx = shm_read();
+    if (ctx == NULL) return 0;
+
+    int count = ctx->process.count;
+    if (count > MAX_PROCESS_CONTEXT) count = MAX_PROCESS_CONTEXT;
+
+    for (int i = 0; i < count; i++) {
+        if (ctx->process.list[i].path[0] == '\0') continue;
+        if (value_in_csv(process_list, ctx->process.list[i].path)) return 1;
+    }
+    return 0;
+}
+
 
 // ============================================================================
 // 3. CAAFS 핵심 정책 평가 엔진 (xattr 파싱)
@@ -262,12 +278,12 @@ static int evaluate_policy(const char *path, char *out_action) {
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    char policy_buf[1024];
+    char policy_buf[4096];
     ssize_t res = lgetxattr(fullpath, "user.cafs.policy", policy_buf, sizeof(policy_buf) - 1);
     if (res <= 0) return 0; // 정책이 없으면 통과
 
     policy_buf[res] = '\0';
-    char raw_policy[1024];
+    char raw_policy[4096];
     snprintf(raw_policy, sizeof(raw_policy), "%s", policy_buf);
     int current_hour = get_current_hour(); 
     
@@ -287,15 +303,25 @@ static int evaluate_policy(const char *path, char *out_action) {
     char *fifth_str = strtok_r(NULL, "|", &saveptr);
     char *sixth_str = strtok_r(NULL, "|", &saveptr);
     char *seventh_str = strtok_r(NULL, "|", &saveptr);
+    char *eighth_str = strtok_r(NULL, "|", &saveptr);
     char *wifi_str = "X";
     char *bt_str = "X";
+    char *process_str = "X";
     char *action_str = NULL;
 
-    if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str) {
+    if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str && seventh_str) {
+        wifi_str = fourth_str;
+        bt_str = fifth_str;
+        if (eighth_str || (strcmp(seventh_str, "true") != 0 && strcmp(seventh_str, "false") != 0)) {
+            process_str = sixth_str;
+            action_str = seventh_str;
+        } else {
+            action_str = sixth_str;
+        }
+    } else if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str) {
         wifi_str = fourth_str;
         bt_str = fifth_str;
         action_str = sixth_str;
-        (void) seventh_str;
     } else if (rule_id && start_str && end_str && fourth_str) {
         action_str = fourth_str;
     }
@@ -304,7 +330,8 @@ static int evaluate_policy(const char *path, char *out_action) {
         int condition_matched =
             hour_matches_ranges(start_str, end_str, current_hour) &&
             wifi_matches_context(wifi_str) &&
-            bt_matches_context(bt_str);
+            bt_matches_context(bt_str) &&
+            process_matches_context(process_str);
 
         if (condition_matched) {
             if (strstr(action_str, "hide")) {
