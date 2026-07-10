@@ -195,8 +195,8 @@ static int hour_matches_ranges(const char *start_list, const char *end_list, int
     if (is_no_condition(start_list)) return 1;
     if (is_no_condition(end_list)) return 0;
 
-    char start_buf[256];
-    char end_buf[256];
+    char start_buf[1024];
+    char end_buf[1024];
     snprintf(start_buf, sizeof(start_buf), "%s", start_list);
     snprintf(end_buf, sizeof(end_buf), "%s", end_list);
 

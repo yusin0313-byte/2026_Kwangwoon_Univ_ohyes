@@ -22,6 +22,11 @@ const splitContextValue = (value) => {
   return value.split(",").map((item) => item.trim()).filter(Boolean);
 };
 
+const splitTimeValue = (value) => {
+  if (!value || value === EMPTY_CONTEXT_VALUE) return [];
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
+};
+
 function App() {
   const [context, setContext] = useState({ wifi: [], bt: [], process: [] });
   const [policies, setPolicies] = useState([]);
@@ -293,10 +298,13 @@ function PolicyForm({ context, form, loading, onChange, onSubmit }) {
       <form onSubmit={onSubmit} className="mt-5 space-y-4">
         <TextInput label="대상 파일 경로" value={form.target_file} onChange={(value) => update("target_file", value)} placeholder="/tmp/fuse_mount/secret.txt" />
         <TextInput label="정책 ID" value={form.rule_id} onChange={(value) => update("rule_id", value)} placeholder="night_hide" />
-        <div className="grid gap-4 sm:grid-cols-2">
-          <TextInput label="시작 시간" value={form.start} onChange={(value) => update("start", value)} placeholder="9 또는 X" />
-          <TextInput label="종료 시간" value={form.end} onChange={(value) => update("end", value)} placeholder="18 또는 X" />
-        </div>
+        <TimeRangeSelector
+          startValue={form.start}
+          endValue={form.end}
+          onChange={(nextStart, nextEnd) => {
+            onChange((prev) => ({ ...prev, start: nextStart, end: nextEnd }));
+          }}
+        />
         <MultiContextSelector
           label="Wi-Fi 문맥"
           value={form.wifi}
@@ -458,6 +466,112 @@ function TextInput({ label, value, onChange, placeholder }) {
         className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
       />
     </label>
+  );
+}
+
+function TimeRangeSelector({ startValue, endValue, onChange }) {
+  const startItems = splitTimeValue(startValue);
+  const endItems = splitTimeValue(endValue);
+  const isNoCondition = startItems.length === 0 && endItems.length === 0;
+  const rowCount = Math.max(startItems.length, endItems.length, 1);
+  const sourceRows = Array.from({ length: rowCount }, (_, index) => ({
+    start: startItems[index] || "",
+    end: endItems[index] || ""
+  }));
+  const [draftRows, setDraftRows] = useState(sourceRows);
+  const noConditionSelected = isNoCondition && draftRows.length === 0;
+  const rows = noConditionSelected ? sourceRows : draftRows;
+
+  useEffect(() => {
+    setDraftRows(isNoCondition ? [] : sourceRows);
+  }, [startValue, endValue]);
+
+  const commitRows = (nextRows) => {
+    setDraftRows(nextRows);
+
+    const cleanedRows = nextRows
+      .map((row) => ({ start: row.start.trim(), end: row.end.trim() }))
+      .filter((row) => row.start && row.end);
+
+    if (cleanedRows.length === 0) {
+      onChange(EMPTY_CONTEXT_VALUE, EMPTY_CONTEXT_VALUE);
+      return;
+    }
+
+    onChange(
+      cleanedRows.map((row) => row.start).join(","),
+      cleanedRows.map((row) => row.end).join(",")
+    );
+  };
+
+  const updateRow = (index, field, nextValue) => {
+    const nextRows = rows.map((row, rowIndex) => (
+      rowIndex === index ? { ...row, [field]: nextValue } : row
+    ));
+    commitRows(nextRows);
+  };
+
+  const addRow = () => {
+    setDraftRows([...(noConditionSelected ? [] : rows), { start: "", end: "" }]);
+  };
+
+  const removeRow = (index) => {
+    commitRows(rows.filter((_, rowIndex) => rowIndex !== index));
+  };
+
+  return (
+    <fieldset className="block">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium text-slate-300">시간 문맥</span>
+        <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">
+          {noConditionSelected ? 0 : rows.filter((row) => row.start && row.end).length}
+        </span>
+      </div>
+      <div className="mt-2 space-y-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
+          <input
+            type="checkbox"
+            checked={noConditionSelected}
+            onChange={() => {
+              setDraftRows([]);
+              onChange(EMPTY_CONTEXT_VALUE, EMPTY_CONTEXT_VALUE);
+            }}
+            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30"
+          />
+          선택 안 함
+        </label>
+        {!noConditionSelected && rows.map((row, index) => (
+          <div key={`time-range-${index}`} className="grid gap-2 rounded-md border border-slate-800 bg-slate-950/40 p-2 sm:grid-cols-[1fr_1fr_auto]">
+            <input
+              value={row.start}
+              onChange={(event) => updateRow(index, "start", event.target.value)}
+              placeholder="시작 시간"
+              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+            />
+            <input
+              value={row.end}
+              onChange={(event) => updateRow(index, "end", event.target.value)}
+              placeholder="종료 시간"
+              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+            />
+            <button
+              type="button"
+              onClick={() => removeRow(index)}
+              className="rounded-md border border-red-400/40 px-3 py-2 text-sm font-semibold text-red-100 transition hover:bg-red-500/20"
+            >
+              삭제
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          onClick={addRow}
+          className="w-full rounded-md border border-sky-400/40 px-3 py-2 text-sm font-semibold text-sky-100 transition hover:bg-sky-400/10"
+        >
+          시간 구간 추가
+        </button>
+      </div>
+    </fieldset>
   );
 }
 
