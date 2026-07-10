@@ -11,6 +11,9 @@ from flask_cors import CORS
 MAX_BT_DEVICE = 20
 WIFI_SCAN_MAX = 32
 WIFI_CONTEXT_NEEDED = 5
+MAX_PROCESS_CONTEXT = 256
+PROCESS_NAME_SIZE = 128
+PROCESS_PATH_SIZE = 256
 
 SHM_NAME = "/caafs_context"
 SEM_NAME = "/caafs_sema"
@@ -34,11 +37,27 @@ class Wifi(ctypes.Structure):
     ]
 
 
+class ProcessInfo(ctypes.Structure):
+    _fields_ = [
+        ("pid", ctypes.c_int),
+        ("name", ctypes.c_char * PROCESS_NAME_SIZE),
+        ("path", ctypes.c_char * PROCESS_PATH_SIZE)
+    ]
+
+
+class ProcessSharedContext(ctypes.Structure):
+    _fields_ = [
+        ("count", ctypes.c_int),
+        ("list", ProcessInfo * MAX_PROCESS_CONTEXT)
+    ]
+
+
 class Context(ctypes.Structure):
     _fields_ = [
         ("bt", BTDevice * MAX_BT_DEVICE),
         ("Wifis", Wifi * WIFI_CONTEXT_NEEDED),
-        ("connected_Wifi", Wifi)
+        ("connected_Wifi", Wifi),
+        ("process", ProcessSharedContext)
     ]
 
 
@@ -57,7 +76,7 @@ def get_current_context():
 
         try:
             ctx = Context.from_buffer_copy(map_file)
-            result = {"wifi": [], "bt": [], "connected_wifi": None}
+            result = {"wifi": [], "bt": [], "process": [], "connected_wifi": None}
 
             for w in ctx.Wifis:
                 if w.signal == 0:
@@ -75,6 +94,18 @@ def get_current_context():
                     "mac": b.mac.decode("utf-8", errors="ignore").strip("\x00"),
                     "rssi": b.rssi,
                     "last_seen": b.last_seen
+                })
+
+            process_count = min(ctx.process.count, MAX_PROCESS_CONTEXT)
+            for index in range(process_count):
+                process = ctx.process.list[index]
+                if process.pid <= 0:
+                    continue
+
+                result["process"].append({
+                    "pid": process.pid,
+                    "name": process.name.decode("utf-8", errors="ignore").strip("\x00"),
+                    "path": process.path.decode("utf-8", errors="ignore").strip("\x00")
                 })
 
             return result
@@ -147,7 +178,7 @@ def create_app():
                     "file_name": entry_name,
                     "target_file": file_path,
                     "raw_policy": raw_policy,
-                    "parse_error": "Expected 6 fields: rule_id|start|end|wifi|bt|action"
+                    "parse_error": "Expected 6 or 7 fields: rule_id|start|end|wifi|bt|process|action"
                 })
                 continue
 
@@ -162,7 +193,8 @@ def create_app():
     @app.post("/api/policy")
     def api_set_policy():
         payload = request.get_json(silent=True) or {}
-        required_fields = ["target_file", "rule_id", "start", "end", "wifi", "bt", "action"]
+        payload.setdefault("process", "X")
+        required_fields = ["target_file", "rule_id", "start", "end", "wifi", "bt", "process", "action"]
         missing_fields = [field for field in required_fields if field not in payload]
         if missing_fields:
             return jsonify({
@@ -214,16 +246,21 @@ def create_app():
 
 def parse_policy_string(policy_string):
     parts = policy_string.split("|")
-    if len(parts) != 6:
+    if len(parts) == 6:
+        rule_id, start, end, wifi, bt, action = parts
+        process = "X"
+    elif len(parts) == 7:
+        rule_id, start, end, wifi, bt, process, action = parts
+    else:
         return None
 
-    rule_id, start, end, wifi, bt, action = parts
     return {
         "rule_id": rule_id,
         "start": start,
         "end": end,
         "wifi": wifi,
         "bt": bt,
+        "process": process,
         "action": action
     }
 
@@ -231,7 +268,7 @@ def parse_policy_string(policy_string):
 def format_policy_string(payload):
     return "|".join(
         normalize_policy_value(payload[field])
-        for field in ["rule_id", "start", "end", "wifi", "bt", "action"]
+        for field in ["rule_id", "start", "end", "wifi", "bt", "process", "action"]
     )
 
 

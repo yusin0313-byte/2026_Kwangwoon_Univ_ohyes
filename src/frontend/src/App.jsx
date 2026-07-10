@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Bluetooth,
+  Cpu,
   Database,
   FileLock2,
   FolderSearch,
@@ -21,8 +22,13 @@ const splitContextValue = (value) => {
   return value.split(",").map((item) => item.trim()).filter(Boolean);
 };
 
+const splitTimeValue = (value) => {
+  if (!value || value === EMPTY_CONTEXT_VALUE) return [];
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
+};
+
 function App() {
-  const [context, setContext] = useState({ wifi: [], bt: [] });
+  const [context, setContext] = useState({ wifi: [], bt: [], process: [] });
   const [policies, setPolicies] = useState([]);
   const [scanPath, setScanPath] = useState("/tmp/fuse_mount");
   const [loading, setLoading] = useState({ context: false, policies: false, submit: false, delete: "" });
@@ -34,6 +40,7 @@ function App() {
     end: "",
     wifi: EMPTY_CONTEXT_VALUE,
     bt: EMPTY_CONTEXT_VALUE,
+    process: EMPTY_CONTEXT_VALUE,
     action: "deny"
   });
 
@@ -59,7 +66,7 @@ function App() {
     setLoading((prev) => ({ ...prev, context: true }));
     try {
       const data = await requestJson("/context");
-      setContext({ wifi: data.wifi || [], bt: data.bt || [] });
+      setContext({ wifi: data.wifi || [], bt: data.bt || [], process: data.process || [] });
     } catch (error) {
       showNotice("error", `문맥 정보를 불러오지 못했습니다. Flask 서버와 CAAFS 데몬을 확인하세요. (${error.message})`);
     } finally {
@@ -205,11 +212,12 @@ function Notice({ type, message }) {
 function ContextDashboard({ context, loading }) {
   const wifiList = context.wifi || [];
   const btList = context.bt || [];
+  const processList = context.process || [];
 
   return (
     <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
       <SectionTitle icon={Activity} title="실시간 문맥 대시보드" subtitle="10초 간격 자동 갱신" loading={loading} />
-      <div className="mt-5 grid gap-4 lg:grid-cols-2">
+      <div className="mt-5 grid gap-4 xl:grid-cols-3">
         <ContextList
           icon={Wifi}
           title="Wi-Fi"
@@ -233,6 +241,19 @@ function ContextDashboard({ context, loading }) {
               <p className="font-semibold text-white">{item.mac}</p>
               <p className="mt-2 text-sm text-sky-200">RSSI {item.rssi}</p>
               <p className="mt-1 text-xs text-slate-400">Last seen {item.last_seen}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={Cpu}
+          title="Process"
+          emptyText="감지된 실행 프로그램이 없습니다."
+          items={processList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.name || "Unknown Process"}</p>
+              <p className="mt-1 break-all text-xs text-slate-400">{item.path}</p>
+              <p className="mt-2 text-sm text-sky-200">PID {item.pid}</p>
             </>
           )}
         />
@@ -267,6 +288,7 @@ function ContextList({ icon: Icon, title, items, emptyText, renderItem }) {
 function PolicyForm({ context, form, loading, onChange, onSubmit }) {
   const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
   const btOptions = useMemo(() => context.bt || [], [context.bt]);
+  const processOptions = useMemo(() => context.process || [], [context.process]);
 
   const update = (field, value) => onChange((prev) => ({ ...prev, [field]: value }));
 
@@ -276,10 +298,13 @@ function PolicyForm({ context, form, loading, onChange, onSubmit }) {
       <form onSubmit={onSubmit} className="mt-5 space-y-4">
         <TextInput label="대상 파일 경로" value={form.target_file} onChange={(value) => update("target_file", value)} placeholder="/tmp/fuse_mount/secret.txt" />
         <TextInput label="정책 ID" value={form.rule_id} onChange={(value) => update("rule_id", value)} placeholder="night_hide" />
-        <div className="grid gap-4 sm:grid-cols-2">
-          <TextInput label="시작 시간" value={form.start} onChange={(value) => update("start", value)} placeholder="9 또는 X" />
-          <TextInput label="종료 시간" value={form.end} onChange={(value) => update("end", value)} placeholder="18 또는 X" />
-        </div>
+        <TimeRangeSelector
+          startValue={form.start}
+          endValue={form.end}
+          onChange={(nextStart, nextEnd) => {
+            onChange((prev) => ({ ...prev, start: nextStart, end: nextEnd }));
+          }}
+        />
         <MultiContextSelector
           label="Wi-Fi 문맥"
           value={form.wifi}
@@ -300,6 +325,17 @@ function PolicyForm({ context, form, loading, onChange, onSubmit }) {
             key: `${item.mac}-${index}`,
             value: item.mac,
             label: `${item.mac} / RSSI ${item.rssi}`
+          }))}
+        />
+        <MultiContextSelector
+          label="Process 문맥"
+          value={form.process}
+          onChange={(value) => update("process", value)}
+          emptyText="감지된 실행 프로그램이 없습니다."
+          options={processOptions.map((item, index) => ({
+            key: `${item.path || item.name}-${item.pid}-${index}`,
+            value: item.path,
+            label: `${item.name || "Unknown Process"} / PID ${item.pid} / ${item.path}`
           }))}
         />
         <SelectInput label="Action" value={form.action} onChange={(value) => update("action", value)}>
@@ -354,6 +390,7 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
                 <th className="px-4 py-3">End</th>
                 <th className="px-4 py-3">Wi-Fi</th>
                 <th className="px-4 py-3">BT</th>
+                <th className="px-4 py-3">Process</th>
                 <th className="px-4 py-3">Action</th>
                 <th className="px-4 py-3 text-right">관리</th>
               </tr>
@@ -361,7 +398,7 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
             <tbody className="divide-y divide-slate-800 bg-caafs-panel2/40">
               {policies.length === 0 ? (
                 <tr>
-                  <td colSpan="8" className="px-4 py-10 text-center text-slate-400">
+                  <td colSpan="9" className="px-4 py-10 text-center text-slate-400">
                     표시할 정책이 없습니다. 폴더 경로를 입력하고 스캔하세요.
                   </td>
                 </tr>
@@ -376,6 +413,7 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
                       <td className="px-4 py-3">{policy.end_t || policy.end || "-"}</td>
                       <td className="px-4 py-3">{policy.wifi || "-"}</td>
                       <td className="px-4 py-3">{policy.bt || "-"}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{policy.process || "-"}</td>
                       <td className="px-4 py-3">
                         <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
                           {policy.action || "-"}
@@ -428,6 +466,112 @@ function TextInput({ label, value, onChange, placeholder }) {
         className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
       />
     </label>
+  );
+}
+
+function TimeRangeSelector({ startValue, endValue, onChange }) {
+  const startItems = splitTimeValue(startValue);
+  const endItems = splitTimeValue(endValue);
+  const isNoCondition = startItems.length === 0 && endItems.length === 0;
+  const rowCount = Math.max(startItems.length, endItems.length, 1);
+  const sourceRows = Array.from({ length: rowCount }, (_, index) => ({
+    start: startItems[index] || "",
+    end: endItems[index] || ""
+  }));
+  const [draftRows, setDraftRows] = useState(sourceRows);
+  const noConditionSelected = isNoCondition && draftRows.length === 0;
+  const rows = noConditionSelected ? sourceRows : draftRows;
+
+  useEffect(() => {
+    setDraftRows(isNoCondition ? [] : sourceRows);
+  }, [startValue, endValue]);
+
+  const commitRows = (nextRows) => {
+    setDraftRows(nextRows);
+
+    const cleanedRows = nextRows
+      .map((row) => ({ start: row.start.trim(), end: row.end.trim() }))
+      .filter((row) => row.start && row.end);
+
+    if (cleanedRows.length === 0) {
+      onChange(EMPTY_CONTEXT_VALUE, EMPTY_CONTEXT_VALUE);
+      return;
+    }
+
+    onChange(
+      cleanedRows.map((row) => row.start).join(","),
+      cleanedRows.map((row) => row.end).join(",")
+    );
+  };
+
+  const updateRow = (index, field, nextValue) => {
+    const nextRows = rows.map((row, rowIndex) => (
+      rowIndex === index ? { ...row, [field]: nextValue } : row
+    ));
+    commitRows(nextRows);
+  };
+
+  const addRow = () => {
+    setDraftRows([...(noConditionSelected ? [] : rows), { start: "", end: "" }]);
+  };
+
+  const removeRow = (index) => {
+    commitRows(rows.filter((_, rowIndex) => rowIndex !== index));
+  };
+
+  return (
+    <fieldset className="block">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium text-slate-300">시간 문맥</span>
+        <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">
+          {noConditionSelected ? 0 : rows.filter((row) => row.start && row.end).length}
+        </span>
+      </div>
+      <div className="mt-2 space-y-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
+          <input
+            type="checkbox"
+            checked={noConditionSelected}
+            onChange={() => {
+              setDraftRows([]);
+              onChange(EMPTY_CONTEXT_VALUE, EMPTY_CONTEXT_VALUE);
+            }}
+            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30"
+          />
+          선택 안 함
+        </label>
+        {!noConditionSelected && rows.map((row, index) => (
+          <div key={`time-range-${index}`} className="grid gap-2 rounded-md border border-slate-800 bg-slate-950/40 p-2 sm:grid-cols-[1fr_1fr_auto]">
+            <input
+              value={row.start}
+              onChange={(event) => updateRow(index, "start", event.target.value)}
+              placeholder="시작 시간"
+              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+            />
+            <input
+              value={row.end}
+              onChange={(event) => updateRow(index, "end", event.target.value)}
+              placeholder="종료 시간"
+              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+            />
+            <button
+              type="button"
+              onClick={() => removeRow(index)}
+              className="rounded-md border border-red-400/40 px-3 py-2 text-sm font-semibold text-red-100 transition hover:bg-red-500/20"
+            >
+              삭제
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          onClick={addRow}
+          className="w-full rounded-md border border-sky-400/40 px-3 py-2 text-sm font-semibold text-sky-100 transition hover:bg-sky-400/10"
+        >
+          시간 구간 추가
+        </button>
+      </div>
+    </fieldset>
   );
 }
 
