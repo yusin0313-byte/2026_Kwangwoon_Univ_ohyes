@@ -18,6 +18,7 @@ PROCESS_PATH_SIZE = 256
 SHM_NAME = "/caafs_context"
 SEM_NAME = "/caafs_sema"
 XATTR_KEY = "user.cafs.policy"
+POLICY_SEPARATOR = "\n"
 
 
 # --- 1:1 memory-mapped structures ---
@@ -172,8 +173,8 @@ def create_app():
             except OSError:
                 continue
 
-            parsed_policy = parse_policy_string(raw_policy)
-            if not parsed_policy:
+            parsed_policies = parse_policy_blob(raw_policy)
+            if not parsed_policies:
                 policies.append({
                     "file_name": entry_name,
                     "target_file": file_path,
@@ -182,11 +183,12 @@ def create_app():
                 })
                 continue
 
-            policies.append({
-                "file_name": entry_name,
-                "target_file": file_path,
-                **parsed_policy
-            })
+            for parsed_policy in parsed_policies:
+                policies.append({
+                    "file_name": entry_name,
+                    "target_file": file_path,
+                    **parsed_policy
+                })
 
         return jsonify({"policies": policies}), 200
 
@@ -209,7 +211,15 @@ def create_app():
 
         policy_string = format_policy_string(payload)
         try:
-            os.setxattr(target_file, XATTR_KEY, policy_string.encode("utf-8"))
+            existing_policy_blob = read_policy_blob(target_file)
+            existing_policies = [
+                policy
+                for policy in parse_policy_blob(existing_policy_blob)
+                if policy["rule_id"] != str(payload["rule_id"]).strip()
+            ]
+            existing_policies.append(parse_policy_string(policy_string))
+            next_policy_blob = format_policy_blob(existing_policies)
+            os.setxattr(target_file, XATTR_KEY, next_policy_blob.encode("utf-8"))
         except OSError as e:
             return jsonify({"error": "setxattr_failed", "message": str(e)}), 500
 
@@ -217,7 +227,8 @@ def create_app():
             "message": "Policy applied successfully.",
             "target_file": target_file,
             "policy": parse_policy_string(policy_string),
-            "raw_policy": policy_string
+            "policies": existing_policies,
+            "raw_policy": next_policy_blob
         }), 200
 
     @app.delete("/api/policy")
@@ -230,8 +241,26 @@ def create_app():
         if not os.path.isfile(target_file):
             return jsonify({"error": "invalid_target_file", "message": "Target file does not exist."}), 400
 
+        rule_id = str(payload.get("rule_id") or request.args.get("rule_id") or "").strip()
+
         try:
-            os.removexattr(target_file, XATTR_KEY)
+            if rule_id:
+                existing_policies = parse_policy_blob(read_policy_blob(target_file))
+                next_policies = [policy for policy in existing_policies if policy["rule_id"] != rule_id]
+
+                if len(next_policies) == len(existing_policies):
+                    return jsonify({
+                        "message": "No matching policy existed on the target file.",
+                        "target_file": target_file,
+                        "rule_id": rule_id
+                    }), 200
+
+                if next_policies:
+                    os.setxattr(target_file, XATTR_KEY, format_policy_blob(next_policies).encode("utf-8"))
+                else:
+                    os.removexattr(target_file, XATTR_KEY)
+            else:
+                os.removexattr(target_file, XATTR_KEY)
         except OSError as e:
             return jsonify({
                 "message": "No policy xattr existed on the target file.",
@@ -239,9 +268,32 @@ def create_app():
                 "detail": str(e)
             }), 200
 
-        return jsonify({"message": "Policy removed successfully.", "target_file": target_file}), 200
+        return jsonify({"message": "Policy removed successfully.", "target_file": target_file, "rule_id": rule_id or None}), 200
 
     return app
+
+
+def read_policy_blob(target_file):
+    try:
+        return os.getxattr(target_file, XATTR_KEY).decode("utf-8")
+    except OSError:
+        return ""
+
+
+def parse_policy_blob(policy_blob):
+    return [
+        parsed_policy
+        for parsed_policy in (
+            parse_policy_string(line.strip())
+            for line in policy_blob.splitlines()
+            if line.strip()
+        )
+        if parsed_policy
+    ]
+
+
+def format_policy_blob(policies):
+    return POLICY_SEPARATOR.join(format_policy_string(policy) for policy in policies)
 
 
 def parse_policy_string(policy_string):

@@ -7,6 +7,7 @@ import {
   FileLock2,
   FolderSearch,
   Loader2,
+  Pencil,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -118,17 +119,32 @@ function App() {
     }
   };
 
-  const deletePolicy = async (targetFile) => {
+  const editPolicy = (policy) => {
+    setPolicyForm({
+      target_file: policy.target_file || "",
+      rule_id: policy.rule_id || "",
+      start: policy.start || EMPTY_CONTEXT_VALUE,
+      end: policy.end || EMPTY_CONTEXT_VALUE,
+      wifi: policy.wifi || EMPTY_CONTEXT_VALUE,
+      bt: policy.bt || EMPTY_CONTEXT_VALUE,
+      process: policy.process || EMPTY_CONTEXT_VALUE,
+      action: policy.action || "deny"
+    });
+    showNotice("success", "선택한 정책을 수정 폼에 불러왔습니다.");
+  };
+
+  const deletePolicy = async (targetFile, ruleId) => {
     if (!targetFile) {
       showNotice("error", "삭제할 대상 파일 경로가 없습니다.");
       return;
     }
 
-    setLoading((prev) => ({ ...prev, delete: targetFile }));
+    const deleteKey = `${targetFile}:${ruleId || ""}`;
+    setLoading((prev) => ({ ...prev, delete: deleteKey }));
     try {
       await requestJson("/policy", {
         method: "DELETE",
-        body: JSON.stringify({ target_file: targetFile })
+        body: JSON.stringify({ target_file: targetFile, rule_id: ruleId })
       });
       showNotice("success", "정책이 삭제되었습니다.");
       await fetchPolicies();
@@ -169,6 +185,7 @@ function App() {
           loading={loading}
           onScanPathChange={setScanPath}
           onScan={fetchPolicies}
+          onEdit={editPolicy}
           onDelete={deletePolicy}
         />
       </div>
@@ -356,7 +373,7 @@ function PolicyForm({ context, form, loading, onChange, onSubmit }) {
   );
 }
 
-function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, onDelete }) {
+function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, onEdit, onDelete }) {
   return (
     <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
@@ -420,14 +437,23 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <button
-                          onClick={() => onDelete(targetFile)}
-                          disabled={loading.delete === targetFile}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-400/40 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-100 transition hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-60"
-                        >
-                          {loading.delete === targetFile ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
-                          삭제
-                        </button>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            onClick={() => onEdit(policy)}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-100 transition hover:bg-sky-500/20"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            수정
+                          </button>
+                          <button
+                            onClick={() => onDelete(targetFile, policy.rule_id)}
+                            disabled={loading.delete === `${targetFile}:${policy.rule_id || ""}`}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-400/40 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-100 transition hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            {loading.delete === `${targetFile}:${policy.rule_id || ""}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                            삭제
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
