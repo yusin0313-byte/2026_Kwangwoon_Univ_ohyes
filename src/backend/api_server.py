@@ -230,9 +230,18 @@ def parse_policy_string(policy_string):
 
 def format_policy_string(payload):
     return "|".join(
-        str(payload[field]).strip()
+        normalize_policy_value(payload[field])
         for field in ["rule_id", "start", "end", "wifi", "bt", "action"]
     )
+
+
+def normalize_policy_value(value):
+    if isinstance(value, list):
+        cleaned_values = [str(item).strip() for item in value if str(item).strip()]
+        return ",".join(cleaned_values) if cleaned_values else "X"
+
+    text_value = str(value).strip()
+    return text_value if text_value else "X"
 
 
 app = create_app()
