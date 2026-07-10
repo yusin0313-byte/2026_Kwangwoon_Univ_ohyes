@@ -12,7 +12,6 @@
 #include <ncurses.h> /*모니터링용 출력*/
 #include <dirent.h>
 
-#include <libudev.h> //udev API
 
 /*============================ socket =============================*/
 /* socket for sending data*/
@@ -41,6 +40,118 @@ int set_socket()
 
 /*============================================================ Dev ===================================================*/
 
+/*장치의 자세한 정보 추출*/
+void extract_id(struct udev_device *d, char *model, char *serial) 
+{
+    const char *sub = udev_device_get_subsystem(d); //-> usb/block/drm/input/sound
+    const char *m = NULL, *s = NULL;
+
+    /*서브 시스템 따라서 추출 정보 달라짐*/
+    
+    // ===== usb: libudev 가 /sys/.../idVendor등의 경로에서 읽어옴 (idVendor/idProduct/serial) =====
+    if (!strcmp(sub, "usb")) {// sysattr 함수로 읽어옴
+        const char *ven = udev_device_get_sysattr_value(d, "idVendor"); //제조사 16진수 4자리
+        const char *pro = udev_device_get_sysattr_value(d, "idProduct");//장치 id 16진수 4자리
+        
+        s = udev_device_get_sysattr_value(d, "serial");
+
+        snprintf(model, 128, "%s:%s", ven?ven:"NULL", pro?pro:"NULL");
+        snprintf(serial, 128, "%s", s?s:"NULL");
+        return;
+    }
+
+    
+    // ===== drm: status만 (EDID 파싱 skip, VM서 불가) =====
+    if (!strcmp(sub, "drm")) {// 모니터와 gpu관련 정보는 status만 (VM이라서)
+        s = udev_device_get_sysattr_value(d, "status");   // connected/disconnected
+        
+        snprintf(model, 128, "NULL"); // 모델 식별 안 함
+        snprintf(serial, 128, "%s", s?s:"NULL"); // serial 칸에 status 편법으로 넣기
+        
+        return;
+    }
+
+    // ===== input: role만 (mouse/keyboard 유무), 키/마는 시리얼 없다고 하는듯 따라서 유무만 판단 (컴당 키마 1개씩만 쓰는게 일반적이니까)  =====
+    if (!strcmp(sub, "input")) {
+        const char *is_m = udev_device_get_property_value(d, "ID_INPUT_MOUSE");
+        const char *is_k = udev_device_get_property_value(d, "ID_INPUT_KEYBOARD");
+    
+        if (is_m)      snprintf(model, 128, "mouse");
+        else if (is_k) snprintf(model, 128, "keyboard");
+        else           snprintf(model, 128, "other");   // 전원버튼 등 → 나중 버림
+        snprintf(serial, 128, "NULL");                      // input serial 무의미
+        return;
+    }
+
+
+    // ===== block/input/sound: libudev 에서 가공한 값 가져옴(==property 경로 공통) =====
+    m = udev_device_get_property_value(d, "ID_MODEL");
+    s = udev_device_get_property_value(d, "ID_SERIAL_SHORT"); 
+    snprintf(model, 128, "%s", m?m:"NULL");
+    snprintf(serial, 128, "%s", s?s:"NULL");
+
+    return;
+}
+
+int keep_device(struct udev_device *d) { //추가적인 필터링, 필요한 장치만 잡게.(가상장치나 내부 ssd같은건 제외, 뺐다끼지 못하니까)
+    const char *sub = udev_device_get_subsystem(d);
+    if (!sub) return 0; //서브 시스템이 존재하고
+
+    if (!strcmp(sub,"usb"))  //usb중에서
+    {
+        const char *dt = udev_device_get_devtype(d);
+        return dt && !strcmp(dt,"usb_device");        // usb_device만
+    }
+    
+    if (!strcmp(sub,"block")) //저장 장치 중에서
+    {
+        const char *bus = udev_device_get_property_value(d,"ID_BUS");
+        return bus && !strcmp(bus,"usb");             // USB 저장소만
+    }
+
+    if (!strcmp(sub,"input")) {   //input에서 : mouse/keyboard만
+        return udev_device_get_property_value(d,"ID_INPUT_MOUSE")
+            || udev_device_get_property_value(d,"ID_INPUT_KEYBOARD");
+    }
+
+    return 1;  // drm/sound 통과
+}
+
+void init_scanning(struct udev* u) //시작 시 스캔 1 회 수행
+{
+    struct udev_enumerate* e = udev_enumerate_new(u); //enumerate = 현재 상태 스냅샷
+
+    udev_enumerate_add_match_subsystem(e, "usb");    // filter와 동일 5개
+    udev_enumerate_add_match_subsystem(e, "block");
+    udev_enumerate_add_match_subsystem(e, "drm");
+    udev_enumerate_add_match_subsystem(e, "input");
+    udev_enumerate_add_match_subsystem(e, "sound");
+    udev_enumerate_scan_devices(e);                  // 스캔 실행
+
+    struct udev_list_entry* list = udev_enumerate_get_list_entry(e), *entry;
+
+    udev_list_entry_foreach(entry, list)
+    {
+        const char* path = udev_list_entry_get_name(entry);
+        struct udev_device* d = udev_device_new_from_syspath(u, path);
+        
+        if(!d) continue;
+        if (!keep_device(d)) { udev_device_unref(d); continue; }
+
+
+        /*속성 추출*/
+        const char* sub = udev_device_get_subsystem(d);
+        char model[128], serial[128];
+        extract_id(d, model, serial);
+        printf("[init] sub=%s model=%s serial=%s\n", sub, model, serial);
+        
+        udev_device_unref(d); //할당 해제
+
+    }
+    udev_enumerate_unref(e); //할당해제
+}
+
+
 int main()
 {
     /*socket settings*/
@@ -62,6 +173,8 @@ int main()
 
     udev_monitor_enable_receiving(m); // 수신 활성화 (이 호출 후부터 이벤트 큐잉 시작)
     
+    init_scanning(u);//시작 전 스캔 1회 수행
+
     int fd = udev_monitor_get_fd(m);  // 모니터 fd 획득, 이벤트 큐 내부 보기, 이벤트 왔나 확인용, 쓸데없이 while도는거 방지.
 
     while (1) 
@@ -70,19 +183,21 @@ int main()
         struct udev_device *d = udev_monitor_receive_device(m);  // 이벤트 1건 수신. 논블로킹 → 없으면 NULL 즉시 반환 → busy-wait(CPU 100%)
         if (!d) continue; // 이벤트 없음 → 재시도
 
+        if (!keep_device(d)) { udev_device_unref(d); continue; }
+
         /*이벤트 필터링, add/remove만 받도록 처리*/
         const char* act = udev_device_get_action(d);
-        if (!act) {udev_device_unref(0); continue;} //act 가 NULL 일 가능성 
+        if (!act) {udev_device_unref(d); continue;} //act 가 NULL 일 가능성 
         if (strcmp(act,"add") && strcmp(act,"remove")) { udev_device_unref(d); continue; }
 
 
         /*속성 얻기*/
         const char *sub = udev_device_get_subsystem(d);
-        const char *ven = udev_device_get_sysattr_value(d, "idVendor");  //제조사 //  usb: "046d", 없으면 NULL
-        const char *pro = udev_device_get_sysattr_value(d, "idProduct"); //모델명
-        const char *ser = udev_device_get_sysattr_value(d, "serial");    // 없으면 NULL
 
-        printf("act=%s sub=%s ven=%s pro=%s ser=%s\n", act, sub, ven?ven:"NULL", pro?pro:"NULL", ser?ser:"NULL");// NULL 가드, 3항 연산자
+        char model[128],serial[128];
+        extract_id(d,model,serial);
+
+        printf("act=%s sub=%s model=%s serial=%s\n", act, sub, model, serial);
 
 
         udev_device_unref(d);   // 장치 객체 해제 (필수, 이벤트마다 안 하면 누수)

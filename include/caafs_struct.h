@@ -12,6 +12,8 @@
 #define MAX_BT_DEVICE 20
 #define EXPIRE_SEC 60
 #define RSSI_THRESHOLD -80
+
+
 /*=============================== WIFI ===============================*/
 
 #include <sys/timerfd.h> // define _POSIX_C_SOURCE 199309L // POSIX.1b (타이머 관련 표준) 활성화 => CLOCK_MONOTONIC용
@@ -24,6 +26,11 @@
 #define WIFI_SCAN_MAX 32 /*max scan wifi num*/
 #define WIFI_CONTEXT_NEEDED 5 /*5개만 받기*/
 
+/*=============================== DEVICE ===============================*/
+
+#include <libudev.h> //udev API
+
+#define DEVICE_MAX 64 //최대 감지할 장치 개수
 
 /*=============================== BT ===============================*/
 
@@ -53,10 +60,23 @@ typedef struct {
 } Gateway;
 
 
+/*=============================== DEVICE ===============================*/
+typedef struct {
+    char subsystem[16];   // "usb"/"block"/"drm"/"input"
+    char model[64];       // usb:"ven:pro" block:모델명 input:"mouse"/"keyboard" drm:"NULL"
+    char serial[64];      // usb/block:개체serial  input:"NULL"  drm:status("connected"등)
+} DeviceInfo;
+
+
+typedef struct {
+    DeviceInfo list[DEVICE_MAX];   // 고정 배열, 포인터 금지
+    int count;
+} DeviceTable;
+
 /*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
 
 
-typedef enum {BT, WIFI, GATEWAY} DetectorType;
+typedef enum {BT, WIFI, GATEWAY, DEVICE} DetectorType;
 
 /*send to aggregator*/
 typedef struct
@@ -67,6 +87,7 @@ typedef struct
         BTDevice bt[MAX_BT_DEVICE];
         Wifi Wifis[WIFI_SCAN_MAX];
         Gateway GW;
+        DeviceTable Devices;
     } data;
 } DGRAM_Event;
 
@@ -76,19 +97,11 @@ typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
     Wifi Wifis[WIFI_CONTEXT_NEEDED];
-    Wifi connected_Wifi;
+    // Wifi connected_Wifi;
     Gateway GW;
+    DeviceTable Devices;
 
 
 } Context;
-
-/*for FUSE -> external helper*/
-typedef struct
-{
-    char ops[20];
-    char target_path[512];
-    // char auth; /*권한?*/
-}DGRAM_External;
-
 
 #endif /*CAAFS_STRUCT*/
