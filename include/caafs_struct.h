@@ -65,7 +65,7 @@ typedef struct {
     char subsystem[16];   // "usb"/"block"/"drm"/"input"
     char model[64];       // usb:"ven:pro" block:모델명 input:"mouse"/"keyboard" drm:"NULL"
     char serial[64];      // usb/block:개체serial  input:"NULL"  drm:status("connected"등)
-} DeviceInfo;
+} DeviceInfo; /*장치 하나에 관한 정보들*/
 
 
 typedef struct {
