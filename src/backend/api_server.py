@@ -9,6 +9,7 @@ from flask_cors import CORS
 
 # --- C header-compatible constants ---
 MAX_BT_DEVICE = 20
+BT_NAME_SIZE = 248
 WIFI_SCAN_MAX = 32
 WIFI_CONTEXT_NEEDED = 5
 MAX_PROCESS_CONTEXT = 256
@@ -55,6 +56,7 @@ APP_KEYWORDS = [
 class BTDevice(ctypes.Structure):
     _fields_ = [
         ("mac", ctypes.c_char * 18),
+        ("name", ctypes.c_char * BT_NAME_SIZE),
         ("rssi", ctypes.c_int16),
         ("last_seen", ctypes.c_long)
     ]
@@ -130,7 +132,8 @@ def get_current_context():
                 if b.rssi == 0:
                     continue
                 result["bt"].append({
-                    "mac": b.mac.decode("utf-8", errors="ignore").strip("\x00"),
+                    "mac": decode_c_string(b.mac),
+                    "name": decode_c_string(b.name),
                     "rssi": b.rssi,
                     "last_seen": b.last_seen
                 })
@@ -314,6 +317,10 @@ def create_app():
         return jsonify({"message": "Policy removed successfully.", "target_file": target_file, "rule_id": rule_id or None}), 200
 
     return app
+
+
+def decode_c_string(value):
+    return bytes(value).split(b"\0", 1)[0].decode("utf-8", errors="ignore")
 
 
 def split_processes_for_display(processes):

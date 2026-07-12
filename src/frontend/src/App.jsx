@@ -283,7 +283,8 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
           items={btList}
           renderItem={(item) => (
             <>
-              <p className="font-semibold text-white">{item.mac}</p>
+              <p className="font-semibold text-white">{item.name || item.mac}</p>
+              {item.name && <p className="mt-1 text-xs text-slate-400">{item.mac}</p>}
               <p className="mt-2 text-sm text-sky-200">RSSI {item.rssi}</p>
               <p className="mt-1 text-xs text-slate-400">Last seen {item.last_seen}</p>
             </>
@@ -392,7 +393,7 @@ function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHidde
           options={btOptions.map((item, index) => ({
             key: `${item.mac}-${index}`,
             value: item.mac,
-            label: `${item.mac} / RSSI ${item.rssi}`
+            label: `${item.name ? `${item.name} (${item.mac})` : item.mac} / RSSI ${item.rssi}`
           }))}
         />
         <MultiContextSelector
