@@ -2,9 +2,13 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Bluetooth,
+  Check,
+  ChevronUp,
   Cpu,
   Database,
+  File,
   FileLock2,
+  Folder,
   FolderSearch,
   Eye,
   EyeOff,
@@ -13,7 +17,8 @@ import {
   RefreshCw,
   ShieldCheck,
   Trash2,
-  Wifi
+  Wifi,
+  X
 } from "lucide-react";
 
 const API_BASE_URL = "http://localhost:5000/api";
@@ -28,6 +33,23 @@ const splitContextValue = (value) => {
 const splitTimeValue = (value) => {
   if (!value || value === EMPTY_CONTEXT_VALUE) return [];
   return value.split(",").map((item) => item.trim()).filter(Boolean);
+};
+
+const formatFileSize = (size) => {
+  if (size === null || size === undefined) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let nextSize = Number(size);
+  let unitIndex = 0;
+  while (nextSize >= 1024 && unitIndex < units.length - 1) {
+    nextSize /= 1024;
+    unitIndex += 1;
+  }
+  return `${nextSize >= 10 || unitIndex === 0 ? nextSize.toFixed(0) : nextSize.toFixed(1)} ${units[unitIndex]}`;
+};
+
+const formatModifiedAt = (timestamp) => {
+  if (!timestamp) return "";
+  return new Date(timestamp * 1000).toLocaleString();
 };
 
 function App() {
@@ -349,6 +371,7 @@ function ContextList({ icon: Icon, title, items, emptyText, renderItem, action }
 }
 
 function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onSubmit }) {
+  const [isFileBrowserOpen, setIsFileBrowserOpen] = useState(false);
   const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
   const btOptions = useMemo(() => context.bt || [], [context.bt]);
   const processOptions = useMemo(() => {
@@ -365,7 +388,25 @@ function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHidde
     <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
       <SectionTitle icon={FileLock2} title="정책 주입/수정" subtitle="xattr user.cafs.policy 설정" />
       <form onSubmit={onSubmit} className="mt-5 space-y-4">
-        <TextInput label="대상 파일 경로" value={form.target_file} onChange={(value) => update("target_file", value)} placeholder="/tmp/fuse_mount/secret.txt" />
+        <label className="block">
+          <span className="text-sm font-medium text-slate-300">대상 파일 경로</span>
+          <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+            <input
+              value={form.target_file}
+              onChange={(event) => update("target_file", event.target.value)}
+              placeholder="/tmp/fuse_mount/secret.txt"
+              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+            />
+            <button
+              type="button"
+              onClick={() => setIsFileBrowserOpen(true)}
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-400/40 px-3 py-2.5 text-sm font-semibold text-sky-100 transition hover:bg-sky-400/10"
+            >
+              <FolderSearch className="h-4 w-4" />
+              서버 파일 선택
+            </button>
+          </div>
+        </label>
         <TextInput label="정책 ID" value={form.rule_id} onChange={(value) => update("rule_id", value)} placeholder="night_hide" />
         <TimeRangeSelector
           startValue={form.start}
@@ -429,7 +470,208 @@ function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHidde
           정책 저장
         </button>
       </form>
+      <ServerFileBrowserModal
+        isOpen={isFileBrowserOpen}
+        onClose={() => setIsFileBrowserOpen(false)}
+        onSelect={(file) => {
+          update("target_file", file.absolute_path);
+          setIsFileBrowserOpen(false);
+        }}
+      />
     </section>
+  );
+}
+
+function ServerFileBrowserModal({ isOpen, onClose, onSelect }) {
+  const [browserData, setBrowserData] = useState(null);
+  const [currentBrowserPath, setCurrentBrowserPath] = useState("");
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const loadPath = useCallback(async (path = "") => {
+    const nextPath = path || "";
+    setCurrentBrowserPath(nextPath);
+    setLoading(true);
+    setError("");
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/files?path=${encodeURIComponent(nextPath)}`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.error || "파일 목록 조회에 실패했습니다.");
+      }
+
+      setBrowserData(data);
+      setSelectedFile(null);
+    } catch (loadError) {
+      setError(loadError.message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isOpen) {
+      loadPath("");
+    } else {
+      setBrowserData(null);
+      setCurrentBrowserPath("");
+      setSelectedFile(null);
+      setError("");
+    }
+  }, [isOpen, loadPath]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
+  const currentPath = browserData?.current_path || currentBrowserPath;
+  const parentPath = browserData?.parent_path;
+  const items = browserData?.items || [];
+
+  const chooseFile = (file) => {
+    if (!file?.selectable) return;
+    setSelectedFile(file);
+  };
+
+  const confirmSelection = () => {
+    if (selectedFile) {
+      onSelect(selectedFile);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 px-4 py-6"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="flex max-h-[86vh] w-full max-w-3xl flex-col rounded-lg border border-caafs-line bg-caafs-panel shadow-2xl shadow-slate-950/60">
+        <div className="flex items-center gap-3 border-b border-slate-700 px-5 py-4">
+          <FolderSearch className="h-5 w-5 text-sky-200" />
+          <div className="min-w-0">
+            <h2 className="font-bold text-white">서버 파일 선택</h2>
+            <p className="truncate text-sm text-slate-400">현재 위치: /{currentPath}</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="ml-auto rounded-md border border-slate-700 p-2 text-slate-200 transition hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col gap-3 p-5">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => parentPath !== null && loadPath(parentPath || "")}
+              disabled={loading || parentPath === null || parentPath === undefined}
+              className="inline-flex items-center gap-2 rounded-md border border-slate-700 px-3 py-2 text-sm font-semibold text-slate-100 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <ChevronUp className="h-4 w-4" />
+              상위 폴더
+            </button>
+            {loading && (
+              <span className="inline-flex items-center gap-2 text-sm text-sky-100">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                파일 목록을 불러오는 중...
+              </span>
+            )}
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-red-400/40 bg-red-500/10 px-4 py-3 text-sm text-red-100">
+              <p>{error}</p>
+              <button
+                type="button"
+                onClick={() => loadPath(currentBrowserPath)}
+                className="mt-2 rounded-md border border-red-300/40 px-3 py-1.5 text-xs font-semibold transition hover:bg-red-500/20"
+              >
+                다시 시도
+              </button>
+            </div>
+          )}
+
+          {!error && (
+            <div className="min-h-72 overflow-hidden rounded-lg border border-slate-700">
+              <div className="max-h-[46vh] overflow-y-auto">
+                {items.length === 0 && !loading ? (
+                  <p className="px-4 py-10 text-center text-sm text-slate-400">이 폴더에는 표시할 파일이 없습니다.</p>
+                ) : (
+                  items.map((item) => {
+                    const isDirectory = item.type === "directory";
+                    const isSelected = selectedFile?.absolute_path === item.absolute_path;
+                    return (
+                      <button
+                        type="button"
+                        key={`${item.type}-${item.path}`}
+                        onClick={() => (isDirectory ? setSelectedFile(null) : chooseFile(item))}
+                        onDoubleClick={() => (isDirectory ? loadPath(item.path) : onSelect(item))}
+                        className={`grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 border-b border-slate-800 px-4 py-3 text-left text-sm transition last:border-b-0 hover:bg-slate-800/70 ${isSelected ? "bg-sky-500/15" : "bg-caafs-panel2/40"}`}
+                      >
+                        {isDirectory ? <Folder className="h-5 w-5 text-sky-200" /> : <File className="h-5 w-5 text-slate-300" />}
+                        <span className="min-w-0">
+                          <span className="block truncate font-semibold text-slate-100">{item.name}</span>
+                          <span className="block truncate text-xs text-slate-500">
+                            {isDirectory ? "directory" : `${formatFileSize(item.size)} · ${formatModifiedAt(item.modified_at)}`}
+                          </span>
+                        </span>
+                        {isDirectory ? (
+                          <span className="rounded-md border border-sky-400/30 px-2 py-1 text-xs text-sky-100">열기</span>
+                        ) : (
+                          <span className="flex items-center gap-2 text-xs text-slate-400">
+                            {isSelected && <Check className="h-4 w-4 text-sky-200" />}
+                            선택
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-2 text-sm text-slate-300">
+            선택한 파일: <span className="break-all text-sky-100">{selectedFile?.absolute_path || "-"}</span>
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 border-t border-slate-700 px-5 py-4">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-100 transition hover:bg-slate-800"
+          >
+            취소
+          </button>
+          <button
+            type="button"
+            onClick={confirmSelection}
+            disabled={!selectedFile}
+            className="inline-flex items-center gap-2 rounded-lg bg-sky-400 px-4 py-2 text-sm font-bold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Check className="h-4 w-4" />
+            파일 선택
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 

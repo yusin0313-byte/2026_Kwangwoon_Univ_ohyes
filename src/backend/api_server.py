@@ -20,6 +20,8 @@ SHM_NAME = "/caafs_context"
 SEM_NAME = "/caafs_sema"
 XATTR_KEY = "user.cafs.policy"
 POLICY_SEPARATOR = "\n"
+FILE_BROWSER_ROOT_ENV = "CAAFS_FILE_ROOT"
+DEFAULT_FILE_BROWSER_ROOT = "/tmp/fuse_mount"
 
 IGNORE_KEYWORDS = [
     "/usr/lib/systemd",
@@ -194,6 +196,52 @@ def create_app():
             return jsonify(context), 500
         return jsonify(context), 200
 
+    @app.get("/api/files")
+    def api_files():
+        requested_path = request.args.get("path", "")
+
+        try:
+            root = get_file_browser_root()
+            absolute_path = resolve_safe_browser_path(requested_path, root)
+        except ValueError as e:
+            return jsonify({"success": False, "error": str(e)}), 403
+
+        if not os.path.exists(absolute_path):
+            return jsonify({"success": False, "error": "Path does not exist."}), 404
+
+        if not os.path.isdir(absolute_path):
+            return jsonify({"success": False, "error": "Path is not a directory."}), 400
+
+        try:
+            entries = [
+                serialize_file_entry(os.path.join(absolute_path, entry_name), root)
+                for entry_name in os.listdir(absolute_path)
+                if not entry_name.startswith(".")
+            ]
+        except PermissionError:
+            return jsonify({"success": False, "error": "Permission denied."}), 403
+        except OSError as e:
+            return jsonify({"success": False, "error": f"Failed to list directory: {str(e)}"}), 500
+
+        items = [entry for entry in entries if entry is not None]
+        items.sort(key=lambda item: (item["type"] != "directory", item["name"].lower()))
+
+        current_path = path_relative_to_root(absolute_path, root)
+        parent_path = None
+        if current_path:
+            parent_absolute_path = os.path.dirname(absolute_path)
+            if is_path_within_root(root, parent_absolute_path):
+                parent_path = path_relative_to_root(parent_absolute_path, root)
+
+        return jsonify({
+            "success": True,
+            "root": root,
+            "current_path": current_path,
+            "current_absolute_path": absolute_path,
+            "parent_path": parent_path,
+            "items": items
+        }), 200
+
     @app.get("/api/policies")
     def api_policies():
         directory_path = request.args.get("path", "").strip()
@@ -321,6 +369,73 @@ def create_app():
 
 def decode_c_string(value):
     return bytes(value).split(b"\0", 1)[0].decode("utf-8", errors="ignore")
+
+
+def get_file_browser_root():
+    configured_root = os.environ.get(FILE_BROWSER_ROOT_ENV, DEFAULT_FILE_BROWSER_ROOT)
+    return os.path.realpath(os.path.abspath(os.path.expanduser(configured_root)))
+
+
+def resolve_safe_browser_path(requested_path, root=None):
+    root = root or get_file_browser_root()
+    requested_path = str(requested_path or "").strip()
+
+    if os.path.isabs(requested_path):
+        candidate = requested_path
+    else:
+        candidate = os.path.join(root, requested_path)
+
+    candidate = os.path.realpath(os.path.abspath(os.path.expanduser(candidate)))
+    if not is_path_within_root(root, candidate):
+        raise ValueError("Path is outside the allowed file browser root.")
+
+    return candidate
+
+
+def is_path_within_root(root, candidate):
+    try:
+        return os.path.commonpath([root, candidate]) == root
+    except ValueError:
+        return False
+
+
+def path_relative_to_root(path, root):
+    relative_path = os.path.relpath(path, root)
+    return "" if relative_path == "." else relative_path
+
+
+def serialize_file_entry(path, root):
+    try:
+        real_path = os.path.realpath(path)
+        if not is_path_within_root(root, real_path):
+            return None
+
+        stat_result = os.stat(real_path)
+    except PermissionError:
+        return None
+    except OSError:
+        return None
+
+    if os.path.isdir(real_path):
+        entry_type = "directory"
+        size = None
+        selectable = False
+    elif os.path.isfile(real_path):
+        entry_type = "file"
+        size = stat_result.st_size
+        selectable = True
+    else:
+        return None
+
+    return {
+        "name": os.path.basename(path),
+        "path": path_relative_to_root(real_path, root),
+        "absolute_path": real_path,
+        "type": entry_type,
+        "size": size,
+        "modified_at": int(stat_result.st_mtime),
+        "selectable": selectable
+    }
 
 
 def split_processes_for_display(processes):
