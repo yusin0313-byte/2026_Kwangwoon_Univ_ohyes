@@ -20,6 +20,36 @@ SEM_NAME = "/caafs_sema"
 XATTR_KEY = "user.cafs.policy"
 POLICY_SEPARATOR = "\n"
 
+IGNORE_KEYWORDS = [
+    "/usr/lib/systemd",
+    "/usr/sbin",
+    "/sbin",
+    "/lib/",
+    "dbus",
+    "daemon",
+    "systemd",
+    "pipewire",
+    "pulseaudio",
+    "gvfs",
+    "ibus",
+    "xdg",
+    "tracker",
+    "at-spi",
+    "gnome-shell",
+    "vmtoolsd",
+    "snapd",
+    "networkmanager"
+]
+
+APP_KEYWORDS = [
+    "/usr/bin",
+    "/usr/local/bin",
+    "/snap/bin",
+    "/opt",
+    "/usr/share",
+    "/home"
+]
+
 
 # --- 1:1 memory-mapped structures ---
 class BTDevice(ctypes.Structure):
@@ -77,7 +107,15 @@ def get_current_context():
 
         try:
             ctx = Context.from_buffer_copy(map_file)
-            result = {"wifi": [], "bt": [], "process": [], "connected_wifi": None}
+            result = {
+                "wifi": [],
+                "bt": [],
+                "process": [],
+                "all_processes": [],
+                "visible_processes": [],
+                "hidden_processes": [],
+                "connected_wifi": None
+            }
 
             for w in ctx.Wifis:
                 if w.signal == 0:
@@ -103,11 +141,16 @@ def get_current_context():
                 if process.pid <= 0:
                     continue
 
-                result["process"].append({
+                result["all_processes"].append({
                     "pid": process.pid,
                     "name": process.name.decode("utf-8", errors="ignore").strip("\x00"),
                     "path": process.path.decode("utf-8", errors="ignore").strip("\x00")
                 })
+
+            visible_processes, hidden_processes = split_processes_for_display(result["all_processes"])
+            result["visible_processes"] = visible_processes
+            result["hidden_processes"] = hidden_processes
+            result["process"] = visible_processes
 
             return result
 
@@ -271,6 +314,70 @@ def create_app():
         return jsonify({"message": "Policy removed successfully.", "target_file": target_file, "rule_id": rule_id or None}), 200
 
     return app
+
+
+def split_processes_for_display(processes):
+    visible_processes = []
+    hidden_processes = []
+
+    for process in dedupe_processes_by_path(processes):
+        classified_process = {
+            **process,
+            **classify_process(process)
+        }
+
+        if classified_process["classification"] == "visible":
+            visible_processes.append(classified_process)
+        else:
+            hidden_processes.append(classified_process)
+
+    return visible_processes, hidden_processes
+
+
+def dedupe_processes_by_path(processes):
+    grouped = {}
+
+    for process in processes:
+        path = process.get("path") or ""
+        name = process.get("name") or ""
+        key = path or name
+        if not key:
+            continue
+
+        if key not in grouped:
+            grouped[key] = {
+                **process,
+                "pids": [],
+                "process_count": 0
+            }
+
+        grouped[key]["pids"].append(process["pid"])
+        grouped[key]["process_count"] = len(grouped[key]["pids"])
+
+    return list(grouped.values())
+
+
+def classify_process(process):
+    process_text = f"{process.get('name', '')} {process.get('path', '')}".lower()
+
+    for keyword in IGNORE_KEYWORDS:
+        if keyword.lower() in process_text:
+            return {
+                "classification": "hidden",
+                "classification_reason": f"matched ignore keyword: {keyword}"
+            }
+
+    for keyword in APP_KEYWORDS:
+        if keyword.lower() in process_text:
+            return {
+                "classification": "visible",
+                "classification_reason": f"matched app keyword: {keyword}"
+            }
+
+    return {
+        "classification": "hidden",
+        "classification_reason": "no app keyword matched"
+    }
 
 
 def read_policy_blob(target_file):

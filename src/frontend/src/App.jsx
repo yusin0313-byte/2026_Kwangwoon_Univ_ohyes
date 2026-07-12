@@ -6,6 +6,8 @@ import {
   Database,
   FileLock2,
   FolderSearch,
+  Eye,
+  EyeOff,
   Loader2,
   Pencil,
   RefreshCw,
@@ -29,9 +31,17 @@ const splitTimeValue = (value) => {
 };
 
 function App() {
-  const [context, setContext] = useState({ wifi: [], bt: [], process: [] });
+  const [context, setContext] = useState({
+    wifi: [],
+    bt: [],
+    process: [],
+    all_processes: [],
+    visible_processes: [],
+    hidden_processes: []
+  });
   const [policies, setPolicies] = useState([]);
   const [scanPath, setScanPath] = useState("/tmp/fuse_mount");
+  const [showHiddenProcesses, setShowHiddenProcesses] = useState(false);
   const [loading, setLoading] = useState({ context: false, policies: false, submit: false, delete: "" });
   const [notice, setNotice] = useState(null);
   const [policyForm, setPolicyForm] = useState({
@@ -67,7 +77,14 @@ function App() {
     setLoading((prev) => ({ ...prev, context: true }));
     try {
       const data = await requestJson("/context");
-      setContext({ wifi: data.wifi || [], bt: data.bt || [], process: data.process || [] });
+      setContext({
+        wifi: data.wifi || [],
+        bt: data.bt || [],
+        process: data.process || [],
+        all_processes: data.all_processes || data.process || [],
+        visible_processes: data.visible_processes || data.process || [],
+        hidden_processes: data.hidden_processes || []
+      });
     } catch (error) {
       showNotice("error", `문맥 정보를 불러오지 못했습니다. Flask 서버와 CAAFS 데몬을 확인하세요. (${error.message})`);
     } finally {
@@ -169,11 +186,18 @@ function App() {
         {notice && <Notice type={notice.type} message={notice.message} />}
 
         <section className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_420px]">
-          <ContextDashboard context={context} loading={loading.context} />
+          <ContextDashboard
+            context={context}
+            loading={loading.context}
+            showHiddenProcesses={showHiddenProcesses}
+            onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
+          />
           <PolicyForm
             context={context}
             form={policyForm}
             loading={loading.submit}
+            showHiddenProcesses={showHiddenProcesses}
+            onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
             onChange={setPolicyForm}
             onSubmit={submitPolicy}
           />
@@ -201,7 +225,7 @@ function Header({ onRefresh, refreshing }) {
           <ShieldCheck className="h-7 w-7" />
           <span className="text-sm font-semibold uppercase tracking-[0.28em]">CAAFS Control Plane</span>
         </div>
-        <h1 className="mt-3 text-3xl font-bold tracking-tight text-white sm:text-4xl">문맥 기반 파일시스템 대시보드</h1>
+        <h1 className="mt-3 text-3xl font-bold tracking-tight text-white sm:text-4xl">CAAFS Policy Manager</h1>
       </div>
       <button
         onClick={onRefresh}
@@ -226,10 +250,14 @@ function Notice({ type, message }) {
   );
 }
 
-function ContextDashboard({ context, loading }) {
+function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHiddenProcesses }) {
   const wifiList = context.wifi || [];
   const btList = context.bt || [];
-  const processList = context.process || [];
+  const visibleProcesses = context.visible_processes || context.process || [];
+  const hiddenProcesses = context.hidden_processes || [];
+  const processList = showHiddenProcesses
+    ? [...visibleProcesses, ...hiddenProcesses]
+    : visibleProcesses;
 
   return (
     <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
@@ -266,11 +294,27 @@ function ContextDashboard({ context, loading }) {
           title="Process"
           emptyText="감지된 실행 프로그램이 없습니다."
           items={processList}
+          action={(
+            <button
+              type="button"
+              onClick={onToggleHiddenProcesses}
+              className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 px-2 py-1 text-xs font-semibold text-sky-100 transition hover:bg-sky-400/10"
+            >
+              {showHiddenProcesses ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              {showHiddenProcesses ? "기본 목록" : `더보기 ${hiddenProcesses.length}`}
+            </button>
+          )}
           renderItem={(item) => (
             <>
               <p className="font-semibold text-white">{item.name || "Unknown Process"}</p>
               <p className="mt-1 break-all text-xs text-slate-400">{item.path}</p>
-              <p className="mt-2 text-sm text-sky-200">PID {item.pid}</p>
+              <p className="mt-2 text-sm text-sky-200">
+                PID {item.pid}
+                {item.process_count > 1 ? ` 외 ${item.process_count - 1}개` : ""}
+              </p>
+              {item.classification === "hidden" && (
+                <p className="mt-1 text-xs text-amber-200">{item.classification_reason}</p>
+              )}
             </>
           )}
         />
@@ -279,12 +323,13 @@ function ContextDashboard({ context, loading }) {
   );
 }
 
-function ContextList({ icon: Icon, title, items, emptyText, renderItem }) {
+function ContextList({ icon: Icon, title, items, emptyText, renderItem, action }) {
   return (
     <div className="rounded-lg border border-slate-700/80 bg-caafs-panel2/80 p-4">
       <div className="flex items-center gap-2 text-sky-200">
         <Icon className="h-5 w-5" />
         <h2 className="font-semibold">{title}</h2>
+        {action}
         <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">{items.length}</span>
       </div>
       <div className="mt-4 space-y-3">
@@ -302,10 +347,16 @@ function ContextList({ icon: Icon, title, items, emptyText, renderItem }) {
   );
 }
 
-function PolicyForm({ context, form, loading, onChange, onSubmit }) {
+function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onSubmit }) {
   const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
   const btOptions = useMemo(() => context.bt || [], [context.bt]);
-  const processOptions = useMemo(() => context.process || [], [context.process]);
+  const processOptions = useMemo(() => {
+    const visibleProcesses = context.visible_processes || context.process || [];
+    const hiddenProcesses = context.hidden_processes || [];
+    return showHiddenProcesses
+      ? [...visibleProcesses, ...hiddenProcesses]
+      : visibleProcesses;
+  }, [context.visible_processes, context.hidden_processes, context.process, showHiddenProcesses]);
 
   const update = (field, value) => onChange((prev) => ({ ...prev, [field]: value }));
 
@@ -352,9 +403,17 @@ function PolicyForm({ context, form, loading, onChange, onSubmit }) {
           options={processOptions.map((item, index) => ({
             key: `${item.path || item.name}-${item.pid}-${index}`,
             value: item.path,
-            label: `${item.name || "Unknown Process"} / PID ${item.pid} / ${item.path}`
+            label: `${item.name || "Unknown Process"} / PID ${item.pid}${item.process_count > 1 ? ` 외 ${item.process_count - 1}개` : ""} / ${item.path}`
           }))}
         />
+        <button
+          type="button"
+          onClick={onToggleHiddenProcesses}
+          className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-sky-400/40 px-3 py-2 text-sm font-semibold text-sky-100 transition hover:bg-sky-400/10"
+        >
+          {showHiddenProcesses ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+          {showHiddenProcesses ? "프로세스 기본 목록만 보기" : `숨긴 프로세스 더보기 (${(context.hidden_processes || []).length})`}
+        </button>
         <SelectInput label="Action" value={form.action} onChange={(value) => update("action", value)}>
           {ACTIONS.map((action) => (
             <option key={action} value={action}>{action}</option>
