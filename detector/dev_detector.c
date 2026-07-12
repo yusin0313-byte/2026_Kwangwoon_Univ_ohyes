@@ -49,7 +49,7 @@ DevEntry dev_table[DEVICE_MAX]; //remove 된 장치 파악 용 배열 + 전달�
 int dev_table_count = 0;
 
 // dedup: 이미 있으면 인덱스, 없으면 -1. 장치 하나인데 중복 입력 되는 케이스 제거.
-int find_dup(const char *sub, const char *model, const char *serial) 
+int find_dup(const char *sub, const char *model, const char *serial,const char* name) 
 {
     for (int i = 0; i < dev_table_count; i++) 
     {
@@ -57,8 +57,8 @@ int find_dup(const char *sub, const char *model, const char *serial)
 
         if (!strcmp(sub, "input")) 
         {                    
-            // input: role만
-            if (!strcmp(dev_table[i].info.model, model)) return i;
+            // role + name으로 dedup (같은 장치의 event 다발만 합침)
+            if (!strcmp(dev_table[i].info.model, model) && !strcmp(dev_table[i].info.name, name)) return i;
         } 
         else if (!strcmp(sub, "drm")) 
         {               
@@ -74,9 +74,9 @@ int find_dup(const char *sub, const char *model, const char *serial)
     return -1;
 }
 
-void dev_table_add(const char *syspath, const char *sub, const char *model, const char *serial) 
+void dev_table_add(const char *syspath, const char *sub, const char *model, const char *serial, const char* name) 
 {
-    if (find_dup(sub, model, serial) >= 0) return;      // 중복 → 무시
+    if (find_dup(sub, model, serial,name) >= 0) return;      // 중복 → 무시
     
     if (dev_table_count >= DEVICE_MAX) return;           // 꽉참 가드
     
@@ -84,8 +84,10 @@ void dev_table_add(const char *syspath, const char *sub, const char *model, cons
     
     snprintf(e->syspath, 256, "%s", syspath);
     snprintf(e->info.subsystem, 16, "%s", sub);
+    snprintf(e->info.name, 64, "%s", name);
     snprintf(e->info.model, 64, "%s", model);
     snprintf(e->info.serial, 64, "%s", serial);
+    e->info.connected_at = time(NULL); //connected time
 }
 
 void dev_table_remove(const char *syspath) 
@@ -100,10 +102,13 @@ void dev_table_remove(const char *syspath)
         }
     }
 }
-void dev_table_remove_by_role(const char *sub, const char *model) {
-    for (int i = 0; i < dev_table_count; i++) {
-        if (!strcmp(dev_table[i].info.subsystem, sub)
-         && !strcmp(dev_table[i].info.model, model)) {
+
+void dev_table_remove_by_role(const char *sub, const char *model, const char* name) {
+    for (int i = 0; i < dev_table_count; i++) 
+    {
+        //서브 시스템, 모델 명, 이름 일치 시 제거
+        if (!strcmp(dev_table[i].info.subsystem, sub)&& !strcmp(dev_table[i].info.model, model)&& !strcmp(dev_table[i].info.name, name)) 
+        {      // name도 비교
             dev_table[i] = dev_table[dev_table_count-1];
             dev_table_count--;
             return;
@@ -113,10 +118,9 @@ void dev_table_remove_by_role(const char *sub, const char *model) {
 
 
 /*장치의 자세한 정보 추출*/
-void extract_id(struct udev_device *d, char *model, char *serial) 
+void extract_id(struct udev_device *d, char* model, char* serial, char* name) 
 {
     const char *sub = udev_device_get_subsystem(d); //-> usb/block/drm/input/sound
-    const char *m = NULL, *s = NULL;
 
     /*서브 시스템 따라서 추출 정보 달라짐*/
     
@@ -124,21 +128,27 @@ void extract_id(struct udev_device *d, char *model, char *serial)
     if (!strcmp(sub, "usb")) {// sysattr 함수로 읽어옴
         const char *ven = udev_device_get_sysattr_value(d, "idVendor"); //제조사 16진수 4자리
         const char *pro = udev_device_get_sysattr_value(d, "idProduct");//장치 id 16진수 4자리
-        
-        s = udev_device_get_sysattr_value(d, "serial");
+        const char *vname = udev_device_get_property_value(d,"ID_VENDOR");      // "Generic"
+        const char *mname = udev_device_get_property_value(d,"ID_MODEL");       // "Mass_Storage"
+        const char *ser  = udev_device_get_property_value(d,"ID_SERIAL_SHORT");// "A210060E"
 
-        snprintf(model, 128, "%s:%s", ven?ven:"NULL", pro?pro:"NULL");
-        snprintf(serial, 128, "%s", s?s:"NULL");
+        
+        // s = udev_device_get_sysattr_value(d, "serial");
+
+        snprintf(model, 64, "%s:%s", ven?ven:"NULL", pro?pro:"NULL");
+        snprintf(name, 64, "%s %s", vname?vname:"NULL", mname?mname:"NULL");
+        snprintf(serial, 64, "%s", ser?ser:"NULL");
         return;
     }
 
     
     // ===== drm: status만 (EDID 파싱 skip, VM서 불가) =====
     if (!strcmp(sub, "drm")) {// 모니터와 gpu관련 정보는 status만 (VM이라서)
-        s = udev_device_get_sysattr_value(d, "status");   // connected/disconnected
+        const char* s = udev_device_get_sysattr_value(d, "status");   // connected/disconnected
         
-        snprintf(model, 128, "NULL"); // 모델 식별 안 함
-        snprintf(serial, 128, "%s", s?s:"NULL"); // serial 칸에 status 편법으로 넣기
+        snprintf(model, 64, "NULL"); // 모델 식별 안 함
+        snprintf(name,   64, "%s", udev_device_get_sysname(d));      // "커넥터 이름?"
+        snprintf(serial, 64, "%s", s?s:"NULL"); // serial 칸에 status 편법으로 넣기
         
         return;
     }
@@ -147,20 +157,26 @@ void extract_id(struct udev_device *d, char *model, char *serial)
     if (!strcmp(sub, "input")) {
         const char *is_m = udev_device_get_property_value(d, "ID_INPUT_MOUSE");
         const char *is_k = udev_device_get_property_value(d, "ID_INPUT_KEYBOARD");
+        const char *vname = udev_device_get_property_value(d,"ID_VENDOR");   // "Telink"
+        const char *mname = udev_device_get_property_value(d,"ID_MODEL");    // "Wireless_Receiver"
     
-        if (is_m)      snprintf(model, 128, "mouse");
-        else if (is_k) snprintf(model, 128, "keyboard");
-        else           snprintf(model, 128, "other");   // 전원버튼 등 → 나중 버림
-        snprintf(serial, 128, "NULL");                      // input serial 무의미
+        if (is_m)      snprintf(model, 64, "mouse");
+        else if (is_k) snprintf(model, 64, "keyboard");
+        else           snprintf(model, 64, "other");   // 전원버튼 등 → 나중 버림
+
+        snprintf(name, 64, "%s %s", vname?vname:"NULL", mname?mname:"NULL");
+        snprintf(serial, 64, "NULL");                      // input serial 무의미
         return;
     }
 
 
     // ===== block/input/sound: libudev 에서 가공한 값 가져옴(==property 경로 공통) =====
-    m = udev_device_get_property_value(d, "ID_MODEL");
-    s = udev_device_get_property_value(d, "ID_SERIAL_SHORT"); 
-    snprintf(model, 128, "%s", m?m:"NULL");
-    snprintf(serial, 128, "%s", s?s:"NULL");
+    const char *vnam = udev_device_get_property_value(d,"ID_VENDOR");
+    const char *mnam = udev_device_get_property_value(d,"ID_MODEL");
+    const char *ser  = udev_device_get_property_value(d,"ID_SERIAL_SHORT");
+    snprintf(name,   64, "%s %s", vnam?vnam:"NULL", mnam?mnam:"NULL");
+    snprintf(model,  64, "%s", mnam?mnam:"NULL");
+    snprintf(serial, 64, "%s", ser?ser:"NULL");
 
     return;
 }
@@ -182,6 +198,9 @@ int keep_device(struct udev_device *d) { //추가적인 필터링, 필요한 장
     
     if (!strcmp(sub,"block")) //저장 장치 중에서
     {
+        const char *dt = udev_device_get_devtype(d);
+        if (!dt || strcmp(dt,"disk")) return 0;        // disk만, partition 제외
+        
         const char *bus = udev_device_get_property_value(d,"ID_BUS");
         return bus && !strcmp(bus,"usb");             // USB 저장소만
     }
@@ -224,13 +243,12 @@ void init_scanning(struct udev* u) //시작 시 스캔 1 회 수행
         /*속성 추출*/
         const char* sub = udev_device_get_subsystem(d);
 
-        char model[128], serial[128];
-        extract_id(d, model, serial);
+        char model[64], serial[64], name[64];
+        extract_id(d, model, serial, name);
 
-        dev_table_add(path, sub, model, serial);
+        dev_table_add(path, sub, model, serial,name);
 
-        printf("[init] sub=%s model=%s serial=%s | count=%d\n", sub, model, serial, dev_table_count);
-
+        printf("[init] sub=\"%s\" name=\"%s\" model=\"%s\" serial=\"%s\" | count=%d\n", sub, name, model, serial, dev_table_count);
         
         udev_device_unref(d); //할당 해제
 
@@ -252,7 +270,7 @@ int main()
     
     /*모니터 filter 설정, 필요없는 이벤트는 안받음*/
     udev_monitor_filter_add_match_subsystem_devtype(m,"usb","usb_device");  //usb로 연결하는 장치 전반, 그 중 usb_device만 받음(장치당 1개)
-    udev_monitor_filter_add_match_subsystem_devtype(m,"block",NULL);        //저장 장치 및 파티션, NULL 쓰면 저장 장치 서브 시스템 전체를 받음
+    udev_monitor_filter_add_match_subsystem_devtype(m,"block","disk");        //저장 장치, NULL 쓰면 저장 장치 서브 시스템 전체를 받음, 파티션은 안받게    
     udev_monitor_filter_add_match_subsystem_devtype(m,"drm",NULL);          //display
     udev_monitor_filter_add_match_subsystem_devtype(m,"input",NULL);        // 키보드 마우스 등 입력장치
     udev_monitor_filter_add_match_subsystem_devtype(m,"sound",NULL);        //오디오 장치
@@ -282,18 +300,18 @@ int main()
         const char *sub = udev_device_get_subsystem(d);
         const char *path = udev_device_get_syspath(d);       // remove 매칭용
 
-        char model[128],serial[128];
-        extract_id(d,model,serial);
+        char model[64],serial[64],name[64];
+        extract_id(d,model,serial,name);
 
         if (!strcmp(act, "add"))    
-            dev_table_add(path, sub, model, serial);
+            dev_table_add(path, sub, model, serial,name);
         else
         {
-            if (!strcmp(sub,"input")) dev_table_remove_by_role(sub, model);  // role 매칭
-            else                      dev_table_remove(path);                // syspath 매칭
+            if (!strcmp(sub,"input")) dev_table_remove_by_role(sub, model,name);  // role로 매칭
+            else                      dev_table_remove(path);                     // syspath로 매칭
         }
 
-        printf("act=%s sub=%s model=%s serial=%s | count=%d\n", act, sub, model, serial, dev_table_count);
+        printf("[%s] sub=\"%s\" name=\"%s\" model=\"%s\" serial=\"%s\" | count=%d\n", act, sub, name, model, serial, dev_table_count);
 
 
         udev_device_unref(d);   // 장치 객체 해제 (필수, 이벤트마다 안 하면 누수)

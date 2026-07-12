@@ -63,15 +63,17 @@ typedef struct {
 /*=============================== DEVICE ===============================*/
 typedef struct {
     char subsystem[16];   // "usb"/"block"/"drm"/"input"
+    char name[64];        // for human to distinguish the device
     char model[64];       // usb:"ven:pro" block:모델명 input:"mouse"/"keyboard" drm:"NULL"
     char serial[64];      // usb/block:개체serial  input:"NULL"  drm:status("connected"등)
+    time_t connected_at;  //  for human to distinguish the device
 } DeviceInfo; /*장치 하나에 관한 정보들*/
 
 
 typedef struct {
     DeviceInfo list[DEVICE_MAX];   // 고정 배열, 포인터 금지
     int count;
-} DeviceTable;
+} DeviceTable; /*장치 들에 대한 정보를 가진 구조체*/
 
 /*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
 
