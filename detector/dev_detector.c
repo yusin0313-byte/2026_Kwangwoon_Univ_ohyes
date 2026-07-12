@@ -48,6 +48,26 @@ typedef struct
 DevEntry dev_table[DEVICE_MAX]; //remove 된 장치 파악 용 배열 + 전달할 DeviceInfo
 int dev_table_count = 0;
 
+
+void send_table(void)
+{
+    DGRAM_Event ev;
+    memset(&ev,0,sizeof(ev));
+
+    ev.type= DEVICE;
+
+    ev.data.Devices.count = dev_table_count;
+
+    
+    for (int i = 0; i < dev_table_count; i++)
+    {
+        ev.data.Devices.list[i] = dev_table[i].info;
+    }
+
+    sendto(aggregator_sock_fd, &ev, sizeof(ev),0,(struct sockaddr*)&addr, sizeof addr);
+    
+}
+
 // dedup: 이미 있으면 인덱스, 없으면 -1. 장치 하나인데 중복 입력 되는 케이스 제거.
 int find_dup(const char *sub, const char *model, const char *serial,const char* name) 
 {
@@ -279,6 +299,7 @@ int main()
     udev_monitor_enable_receiving(m); // 수신 활성화 (이 호출 후부터 이벤트 큐잉 시작)
     
     init_scanning(u);//시작 전 스캔 1회 수행
+    send_table(); //스캔 정보 전달
 
     int fd = udev_monitor_get_fd(m);  // 모니터 fd 획득, 이벤트 큐 내부 보기, 이벤트 왔나 확인용, 쓸데없이 while도는거 방지.
 
@@ -311,6 +332,8 @@ int main()
             else                      dev_table_remove(path);                     // syspath로 매칭
         }
 
+        send_table(); //send data to aggregator.
+        
         printf("[%s] sub=\"%s\" name=\"%s\" model=\"%s\" serial=\"%s\" | count=%d\n", act, sub, name, model, serial, dev_table_count);
 
 
