@@ -145,7 +145,7 @@ void shm_update_device(DeviceTable* devs)
     mvprintw(LINE_DEVICE, 0, "--- Devices (%d) ---", curr_context->Devices.count);
     clrtoeol();
 
-    for (int i = 0; i < curr_context->Devices.count && i < 10; i++) 
+    for (int i = 0; i < MAX_DEV_SHOW && i < 10; i++) 
     {
         mvprintw(LINE_DEVICE+1+i, 0, "  [%s] %-30s %-12s %s",
             curr_context->Devices.list[i].subsystem,

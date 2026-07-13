@@ -34,16 +34,28 @@
 /*현재 문맥 출력*/
 void print_context(Context* ctx) {
     printf("=== Context ===\n");
-    for (int i = 0; i < MAX_BT_DEVICE; i++) {
+    for (int i = 0; i < MAX_BT_SHOW; i++) {
         if (ctx->bt[i].rssi == 0) break;
         printf("[BT] MAC: %s, RSSI: %d\n", ctx->bt[i].mac, ctx->bt[i].rssi);
     }
-    for (int i = 0; i < WIFI_SCAN_MAX; i++) {
+    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
         if (ctx->Wifis[i].signal == 0) break;
         printf("[WIFI] BSSID: %s, Signal: %d, SSID: %s\n",
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
     }
     printf("[GATEWAY] MAC: %s, Subnet: %s, VPN: %d\n", ctx->GW.gw_mac,ctx->GW.subnet,ctx->GW.tun0);
+
+    /* 장치 목록 */
+    printf("[DEVICE] count: %d\n", ctx->Devices.count);
+    
+    for (int i = 0; i < ctx->Devices.count; i++) 
+    {
+        printf("  [%s] %s | %s | %s\n",
+            ctx->Devices.list[i].subsystem,
+            ctx->Devices.list[i].name,
+            ctx->Devices.list[i].model,
+            ctx->Devices.list[i].serial);
+    }
 }
 
 /*=========================== shared mem =================================*/

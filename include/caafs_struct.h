@@ -32,6 +32,7 @@
 #include <libudev.h> //udev API
 
 #define DEVICE_MAX 64 //최대 감지할 장치 개수
+#define MAX_DEV_SHOW 12
 
 /*=============================== BT ===============================*/
 
