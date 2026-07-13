@@ -6,7 +6,13 @@
 
 #include <errno.h>
 
-#define MOV_PRINTS 5 
+/*=== 화면 줄 배치 (섹션별 시작줄) ===*/
+#define LINE_TIME     0                       // 시각
+#define LINE_GATEWAY  2                       // 게이트웨이
+#define LINE_BT       4                       // 블루투스 (헤더 1줄 + 목록)
+#define LINE_WIFI     (LINE_BT + MAX_BT_SHOW + 2)
+#define LINE_DEVICE   (LINE_WIFI + WIFI_CONTEXT_NEEDED + 2)
+
 
 /*it might be reused when the policies are newly updated.*/
 DIR* POLICY_DIR=NULL;
@@ -77,14 +83,16 @@ void shm_update_bt(BTDevice* new_context_bt)
     memcpy(curr_context->bt,new_context_bt,sizeof(BTDevice)*MAX_BT_DEVICE);
     
     /*잘 옮겨졌나 출력 부분*/
-    mvprintw(1+MOV_PRINTS,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
-    for (size_t i = 0; i < MAX_BT_DEVICE; i++)
+    mvprintw(LINE_BT, 0, "--- Bluetooth ---"); clrtoeol();
+    
+    for (int i = 0; i < MAX_BT_SHOW; i++) 
     {
-        if(new_context_bt[i].rssi == 0) break;
-        mvprintw(2+i+MOV_PRINTS,0,"MAC: %s, RSSI: %d, last seen: %lld", \
+        if (new_context_bt[i].rssi == 0) break;
+        mvprintw(LINE_BT+1+i,0,"MAC: %s, RSSI: %d, last seen: %lld", \
                         curr_context->bt[i].mac,curr_context->bt[i].rssi, curr_context->bt->last_seen);
+        
+        clrtoeol();
     }
-    mvprintw(2+MAX_BT_DEVICE+MOV_PRINTS,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
     
     sem_post(shm_sema); /*unlock SEMA*/
     refresh();
@@ -97,13 +105,17 @@ void shm_update_wifi(Wifi* new_context_wifi)
     memcpy(curr_context->Wifis,new_context_wifi,sizeof(Wifi)*WIFI_CONTEXT_NEEDED);
     
    /*잘 옮겨졌나 출력 부분*/
-    for (size_t i = 0; i < MAX_BT_DEVICE; i++)
-    {
-        if(new_context_wifi[i].signal == 0) break;
-        mvprintw(3+i+MAX_BT_DEVICE+MOV_PRINTS,0,"MAC(BSSID): %s, Signal: %d, SSID: %s", \
-                        new_context_wifi[i].bssid,new_context_wifi[i].signal,new_context_wifi[i].ssid);
+    mvprintw(LINE_WIFI, 0, "--- WiFi ---");
+
+    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
+        if (new_context_wifi[i].signal == 0) break;
+
+        mvprintw(LINE_WIFI+1+i, 0, " MAC: %s ,Signal %d ,SSID %s",
+            new_context_wifi[i].bssid, new_context_wifi[i].signal, new_context_wifi[i].ssid);
+        
+        clrtoeol();
     }
-    mvprintw(3+MAX_BT_DEVICE*2+MOV_PRINTS,0,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
+    
     sem_post(shm_sema); /*unlock SEMA*/
     refresh();
 }
@@ -115,8 +127,34 @@ void shm_update_gateway(Gateway* GW)
     memcpy(&curr_context->GW,GW,sizeof(Gateway));
     
    /*잘 옮겨졌나 출력 부분*/
-    mvprintw(3,0,"Gateway MAC: %s, subnet: %s, vpn: %d", \
+    mvprintw(LINE_GATEWAY,0,"Gateway MAC: %s, subnet: %s, vpn: %d", \
                                     curr_context->GW.gw_mac,curr_context->GW.subnet,curr_context->GW.tun0);
+    clrtoeol();
+
+    sem_post(shm_sema); /*unlock SEMA*/
+    refresh();
+}
+
+void shm_update_device(DeviceTable* devs)
+{
+    /*lock SEMA*/
+    sem_wait(shm_sema);
+    memcpy(&curr_context->Devices, devs, sizeof(DeviceTable));
+
+    /*잘 옮겨졌나 출력 부분*/
+    mvprintw(LINE_DEVICE, 0, "--- Devices (%d) ---", curr_context->Devices.count);
+    clrtoeol();
+
+    for (int i = 0; i < curr_context->Devices.count && i < 10; i++) 
+    {
+        mvprintw(LINE_DEVICE+1+i, 0, "  [%s] %-30s %-12s %s",
+            curr_context->Devices.list[i].subsystem,
+            curr_context->Devices.list[i].name,
+            curr_context->Devices.list[i].model,
+            curr_context->Devices.list[i].serial);
+        clrtoeol();
+    }
+
 
     sem_post(shm_sema); /*unlock SEMA*/
     refresh();
@@ -222,6 +260,10 @@ int main()
                 else if(recv_data.type == GATEWAY)
                 {
                     shm_update_gateway(&recv_data.data.GW);
+                }
+                else if(recv_data.type == DEVICE)              // 추가
+                {
+                    shm_update_device(&recv_data.data.Devices);
                 }
                 else
                 {

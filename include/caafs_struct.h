@@ -12,6 +12,7 @@
 #define MAX_BT_DEVICE 20
 #define EXPIRE_SEC 60
 #define RSSI_THRESHOLD -80
+#define MAX_BT_SHOW 10
 
 
 /*=============================== WIFI ===============================*/
