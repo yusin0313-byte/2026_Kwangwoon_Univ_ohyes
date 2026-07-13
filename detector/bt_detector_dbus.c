@@ -27,7 +27,6 @@
 
 #define MAX_DEVICE 256
 #define EXPIRE_SEC 60
-#define RSSI_THRESHOLD -80
 
 BTDevice table[256] = {0,};
 int table_size = 0;
@@ -185,7 +184,7 @@ gboolean on_timer(gpointer user_data)
 }
 
 /*===============================BT==============================*/
-// /org/bluez/hci1/dev_54_44_A3_EB_CF_75 → 54:44:A3:EB:CF:75
+// /org/bluez/hci0/dev_54_44_A3_EB_CF_75 → 54:44:A3:EB:CF:75
 void extract_mac(const gchar *object_path, gchar *mac, gsize mac_size)
 {
     const gchar *dev = strrchr(object_path, '/');
@@ -204,7 +203,7 @@ void extract_mac(const gchar *object_path, gchar *mac, gsize mac_size)
 
 void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *object_path, 
     const gchar *iface, const gchar *sig_name,GVariant *params,gpointer user_data)
-    /*DBUS 연결 객체, signal 송신측("org.bluez"), 기기 경로("/org/bluez/hci1/dev_AA_BB..."), 
+    /*DBUS 연결 객체, signal 송신측("org.bluez"), 기기 경로("/org/bluez/hci0/dev_AA_BB..."), 
     인터페이스 명 , signal이름("interfacesAdded"), 실제 데이터(Mac,Rssi 등), 사용자 데이터*/
 {
     struct tm *t = localtime(&(time_t){time(NULL)});
@@ -273,7 +272,6 @@ void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar
 
     /* org.bluez.Device1 이 아니면 블루투스 기기 변경 아님 → 무시 */
     if (g_strcmp0(iface_name, "org.bluez.Device1") != 0) {
-        g_variant_unref(changed);
         return;
     }
 
@@ -376,7 +374,7 @@ int main()
     "{'Transport': <'auto'>, 'DuplicateData': <true>}");
 
     g_dbus_connection_call_sync(conn,
-        "org.bluez", "/org/bluez/hci1",
+        "org.bluez", "/org/bluez/hci2",
         "org.bluez.Adapter1",
         "SetDiscoveryFilter",
         g_variant_new_tuple(&filter, 1),
@@ -389,7 +387,7 @@ int main()
 
     /*3. StartDiscovery 호출*/
     g_dbus_connection_call_sync(conn,"org.bluez",               /*service name*/
-                                        "/org/bluez/hci1",      /*adapter path*/
+                                        "/org/bluez/hci2",      /*adapter path*/
                                         "org.bluez.Adapter1",   /*interface*/
                                         "StartDiscovery",       /*method*/
                                         NULL,                   /*입력 인자 없음*/
