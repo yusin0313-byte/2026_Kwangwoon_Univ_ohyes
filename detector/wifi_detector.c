@@ -36,7 +36,7 @@ int set_socket()
 
 
 /*============================================================ Wifi ===================================================*/
-/*신호 세기 기준 비교*/
+/*신호 세기 기준 비교해주는 함수*/
 int cmp(const void *a, const void *b) {
     return ((Wifi*)b)->signal - ((Wifi*)a)->signal;
 }
@@ -104,6 +104,7 @@ int main ()
     /* 30초 마다 wifi 스캔 결과 얻기 ( wpa 설정으로 30초 마다 refresh 하게 사전 설정 필요)*/
     while(1)
     {
+        /* 모니터링 용 출력, 작동 여부 확인용*/
         struct tm *t = localtime(&(time_t){time(NULL)});
         mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d  WIFI event :%.*s", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec, ticks%20, "||||||||||||");
         ticks++;

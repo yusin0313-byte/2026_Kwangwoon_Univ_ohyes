@@ -3,6 +3,7 @@
 #include "shm_context.h"
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include <errno.h>
 
 DIR* POLICY_DIR = NULL;
 
@@ -203,7 +204,6 @@ int main()
     if (aggregator_init() == 1) return 1;
 
     char* cwd = getcwd(NULL, 0);
-    fprintf(stdout, "CWD: %s\n", cwd);
 
     if (cwd == NULL)
     {
@@ -211,6 +211,7 @@ int main()
         return 1;
     }
 
+    fprintf(stdout, "CWD: %s\n", cwd);
     free(cwd);
 
     if (set_socket_env() != 0)
@@ -271,7 +272,14 @@ int main()
 
         if (event_cnt == -1)
         {
-            fprintf(stderr, "[EPOLL] epoll_wait failed.\n");
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            fprintf(stderr,
+                    "[EPOLL] epoll_wait failed: %s\n",
+                    strerror(errno));
             return 1;
         }
 
@@ -300,10 +308,10 @@ int main()
                 {
                     shm_update_process(&recv_data.data.process);
                 }
-		else if(recv_data.type == GATEWAY)
-		{
-		    shm_update_gateway(&recv_data.data.GW);
-		}
+                else if(recv_data.type == GATEWAY)
+                {
+                    shm_update_gateway(&recv_data.data.GW);
+                }
             }
             else
             {

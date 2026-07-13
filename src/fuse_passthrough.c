@@ -43,6 +43,7 @@ void print_context(Context* ctx) {
         printf("[WIFI] BSSID: %s, Signal: %d, SSID: %s\n",
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
     }
+    printf("[GATEWAY] MAC: %s, Subnet: %s, VPN: %d\n", ctx->GW.gw_mac,ctx->GW.subnet,ctx->GW.tun0);
 }
 /*=========================== socket for externel connection =================================*/
 

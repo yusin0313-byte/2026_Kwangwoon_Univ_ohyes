@@ -26,7 +26,8 @@
 /*탐색 및 저장용*/
 
 #define MAX_DEVICE 256
-#define EXPIRE_SEC 60
+#define EXPIRE_SEC 30
+#define RSSI_THRESHOLD -80
 
 BTDevice table[256] = {0,};
 int table_size = 0;
@@ -161,11 +162,18 @@ gboolean on_timer(gpointer user_data)
     /* 2. RSSI 내림차순 정렬 */
     qsort(table, table_size, sizeof(BTDevice), compare_rssi);
 
+    erase(); /*모니터링 화면 비우기*/
+    
+    /* 기타 출력*/
+    struct tm *t = localtime(&(time_t){time(NULL)});
+    mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec);
+
     /* 3. top 20 출력 */
+    
     int top = table_size < 20 ? table_size : 20;
     mvprintw(1,0,"==================== top %d ====================\n", top);
     for (int i = 0; i < top; i++) {
-        mvprintw(i+2,0, "%d. MAC: %s, RSSI: %d dBm",i + 1, table[i].mac, table[i].rssi);
+        mvprintw(i+2,0, "%d. MAC: %s, RSSI: %d dBm, last seen: %lld",i + 1, table[i].mac, table[i].rssi,table[i].last_seen);
     }
     mvprintw(top+2,0,"================================================\n", top);
 
@@ -412,10 +420,21 @@ int main()
     g_timeout_add_seconds(10,on_timer,NULL);
 
    /*4. 대기*/
-   g_main_loop_run(g_main_loop_new(NULL,FALSE));
+   g_main_loop_run(g_main_loop_new(NULL,FALSE)); /*구독 해둔 설정들 기반으로 알아서 loop돎.*/
    endwin();
 
    
    return 0;
 
 }
+// 루프 코드 자체는 한 줄도 안 짰습니다. 짠 건 "소스 등록"뿐.
+// 
+// **구조**: `GMainLoop`은 범용 엔진 — 뭐가 등록됐는지 모르고 그냥 "context 안에 있는 소스들 prepare/poll/check/dispatch" 반복만 함. 이 4단계 로직은 GLib 라이브러리 코드, 내용 무관하게 항상 동일.
+// 
+// **내가 한 일**: `g_dbus_connection_signal_subscribe()`, `g_timeout_add_seconds()` 호출 — 이 함수들이 내부적으로 **GSource 객체**를 만들어서 default `GMainContext`에 등록(add)함.
+// - signal_subscribe → "D-Bus 연결 fd 감시, 데이터 오면 이 콜백 호출"이라는 GSource 추가
+// - timeout_add_seconds → "10초마다 만료, 만료되면 이 콜백 호출"이라는 GSource 추가
+// 
+// 즉 `g_main_loop_run()` 호출 시점엔 이미 context 안에 GSource 2종류(fd 감시용, 타이머용)가 들어있는 상태. 루프는 이 리스트를 매 iteration마다 순회하면서 "준비됐냐?" 확인하고 준비된 놈만 dispatch.
+// 
+// **비유**: 루프 = poll() 도는 빈 엔진. 등록 함수들 = 엔진에 "이 조건되면 이거 실행해" 플러그 꽂는 것. 플러그 안 꽂으면 루프는 그냥 영원히 깨어날 일 없이 블로킹만 함(아무 fd도 timer도 없으면 deadlock 상태).
