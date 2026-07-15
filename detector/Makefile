@@ -1,12 +1,12 @@
 CC:=gcc
 CFLAGS := -Wall -I../include $(shell pkg-config --cflags gio-2.0)
-LDFLAGS := -lncurses $(shell pkg-config --libs gio-2.0)
+LDFLAGS := -lncurses $(shell pkg-config --libs gio-2.0 libudev)
 
 SRCS := bt_detector_dbus.c
 
 OBJS := $(SRCS:.c=.o)
 
-TARGET := bt_detector_dbus wifi_detector gateway_detector
+TARGET := bt_detector_dbus wifi_detector gateway_detector dev_detector
 
 all: $(TARGET)
 
@@ -18,6 +18,9 @@ wifi_detector: wifi_detector.o
 
 gateway_detector: gateway_detector.o
 	$(CC) $(CFLAGS) -o $@ gateway_detector.o $(LDFLAGS)
+
+dev_detector: dev_detector.o
+	$(CC) $(CFLAGS) -o $@ dev_detector.o $(LDFLAGS)
 
 %.o:%.c
 	$(CC) $(CFLAGS) -c -o $@ $<

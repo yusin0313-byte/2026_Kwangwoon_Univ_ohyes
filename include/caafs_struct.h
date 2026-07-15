@@ -7,12 +7,14 @@
 #include <sys/timerfd.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <libudev.h>
 
 /*=============================== BT ===============================*/
 
 #define MAX_BT_DEVICE 20
 #define EXPIRE_SEC 60
 #define RSSI_THRESHOLD -80
+#define MAX_BT_SHOW 10
 
 typedef struct
 {
@@ -72,23 +74,54 @@ typedef struct
     ProcessInfo list[MAX_PROCESS_CONTEXT];
 } ProcessSharedContext;
 
+/*=============================== DEVICE ===============================*/
+
+#define DEVICE_MAX 64
+#define MAX_DEV_SHOW 12
+
+typedef struct
+{
+    char subsystem[16];
+    char name[64];
+    char model[64];
+    char serial[64];
+    time_t connected_at;
+} DeviceInfo;
+
+typedef struct
+{
+    DeviceInfo list[DEVICE_MAX];
+    int count;
+} DeviceTable;
+
 /*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
 
-typedef enum { BT, WIFI, PROCESS, GATEWAY } DetectorType;
+typedef enum
+{
+    BT,
+    WIFI,
+    PROCESS,
+    GATEWAY,
+    DEVICE
+} DetectorType;
 
 typedef struct
 {
     DetectorType type;
+
     union
     {
         BTDevice bt[MAX_BT_DEVICE];
         Wifi Wifis[WIFI_SCAN_MAX];
         ProcessContext process;
         Gateway GW;
+        DeviceTable Devices;
     } data;
+
 } DGRAM_Event;
 
-/*for shared mem between aggregator<->FUSE*/
+/*=============================== 공유메모리 Context ===============================*/
+
 typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
@@ -97,9 +130,12 @@ typedef struct
 
     ProcessSharedContext process;
     Gateway GW;
+    DeviceTable Devices;
+
 } Context;
 
-/*for FUSE -> external helper*/
+/*=============================== FUSE -> external helper ===============================*/
+
 typedef struct
 {
     char ops[20];

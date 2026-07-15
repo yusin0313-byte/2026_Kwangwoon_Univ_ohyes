@@ -34,42 +34,29 @@
 /*현재 문맥 출력*/
 void print_context(Context* ctx) {
     printf("=== Context ===\n");
-    for (int i = 0; i < MAX_BT_DEVICE; i++) {
+    for (int i = 0; i < MAX_BT_SHOW; i++) {
         if (ctx->bt[i].rssi == 0) break;
         printf("[BT] MAC: %s, RSSI: %d\n", ctx->bt[i].mac, ctx->bt[i].rssi);
     }
-    for (int i = 0; i < WIFI_SCAN_MAX; i++) {
+    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
         if (ctx->Wifis[i].signal == 0) break;
         printf("[WIFI] BSSID: %s, Signal: %d, SSID: %s\n",
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
     }
     printf("[GATEWAY] MAC: %s, Subnet: %s, VPN: %d\n", ctx->GW.gw_mac,ctx->GW.subnet,ctx->GW.tun0);
-}
-/*=========================== socket for externel connection =================================*/
 
-int external_fd;
-struct sockaddr_un external_dst_addr;
-
-int notify_external(char* opcode, char* path)
-{
-    if(external_fd <0)
-    {
-        printf("[FUSE] external_fd ERR.\n");
-        return -1;
-    }
-
-    fcntl(external_fd, F_SETFL, O_NONBLOCK); /*non blocking send*/
-    DGRAM_External msg;
-    memset(&msg, 0, sizeof(msg)); 
-    strcpy(msg.ops,opcode);
-    strcpy(msg.target_path,path);
-    ssize_t r = sendto(external_fd, &msg, sizeof(DGRAM_External), 0,(struct sockaddr*)&external_dst_addr, sizeof(external_dst_addr));
-
+    /* 장치 목록 */
+    printf("[DEVICE] count: %d\n", ctx->Devices.count);
     
-    printf("[FUSE] send msg to external helper:\n%s:%s\nr value : %d\n",msg.ops,msg.target_path,r);
-    return (r == sizeof(DGRAM_External)) ? 0 : -1;
+    for (int i = 0; i < ctx->Devices.count; i++) 
+    {
+        printf("  [%s] %s | %s | %s\n",
+            ctx->Devices.list[i].subsystem,
+            ctx->Devices.list[i].name,
+            ctx->Devices.list[i].model,
+            ctx->Devices.list[i].serial);
+    }
 }
-
 
 /*=========================== shared mem =================================*/
 /*공유 메모리용 전역 변수*/
@@ -187,13 +174,6 @@ static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 
     mkdir(rootdir,0666);
 
-    /* setting sockets*/
-    external_fd = socket(AF_UNIX,SOCK_DGRAM,0);
-    if(external_fd <0) return NULL;
-
-    external_dst_addr.sun_family = AF_UNIX;
-    strcpy(external_dst_addr.sun_path,EXT_SOCK_PATH);
-    /* end of setting sockets*/
 
     /* 새로고침용*/
     refresh_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -213,7 +193,6 @@ static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 static void caf_destroy(void *private_data)
 {
     (void)private_data;
-    close(external_fd); /*close external socket*/
     write_log("op=destroy path=/ result=0");
     
     pthread_cancel(ctx_watch_tid);
@@ -245,10 +224,6 @@ static int caf_getattr(const char *path, struct stat *stbuf, struct fuse_file_in
 
     log_result("getattr", path, res);
     
-    /*소켓 테스트 */
-    notify_external("our caf_getattr",fullpath);
-
-
     return res;
 }
 

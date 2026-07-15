@@ -15,7 +15,7 @@ nmcli dev wifi connect "$HOTSPOT_SSID" password "$HOTSPOT_PASS" ifname "$DONGLE"
 sudo ip link set ens33 down   # 가짜 NAT GW route 차단 (복구: sudo ip link set ens33 up)
 ip route show default         # 동글만 남았는지 확인용 출력
 
-gnome-terminal --window --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; exec bash" &
+gnome-terminal --window --geometry=120x50 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; exec bash" &
 
 # gnome-terminal --window --title="helper"     -- bash -c "make -C external_module && ./external_module/ext_helper; exec bash" &
 
@@ -36,3 +36,5 @@ echo 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control
 gnome-terminal --window --title="bt"         -- bash -c "make -C detector bt_detector_dbus && ./detector/bt_detector_dbus; exec bash" &
 
 gnome-terminal --window --title="gateway"    -- bash -c "make -C detector gateway_detector && ./detector/gateway_detector; exec bash" &
+
+gnome-terminal --window --title="device"     -- bash -c "make -C detector dev_detector && ./detector/dev_detector; exec bash" &
