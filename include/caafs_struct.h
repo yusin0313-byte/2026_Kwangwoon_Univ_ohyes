@@ -14,6 +14,8 @@
 #define RSSI_THRESHOLD -80
 #define MAX_BT_SHOW 10
 
+#define MAX_CONNECTED_BT 8
+
 
 /*=============================== WIFI ===============================*/
 
@@ -41,7 +43,7 @@ typedef struct
     gchar mac[18];
     gint16 rssi;
     time_t last_seen;
-    int connected; // 1=연결됨,0=연결안됨
+    char name[32];
 } BTDevice;
 
 
@@ -80,7 +82,7 @@ typedef struct {
 /*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
 
 
-typedef enum {BT, WIFI, CONNECTED_WIFI, GATEWAY, DEVICE} DetectorType;
+typedef enum {BT, CONNECTED_BT,WIFI, CONNECTED_WIFI, GATEWAY, DEVICE} DetectorType;
 
 /*send to aggregator*/
 typedef struct
@@ -89,6 +91,7 @@ typedef struct
     union
     {
         BTDevice bt[MAX_BT_DEVICE];
+        BTDevice connected_bt[MAX_CONNECTED_BT];
         Wifi Wifis[WIFI_SCAN_MAX];
         Wifi connected_Wifi; //연결된 wifi,없을 시 '\0'
         Gateway GW;
@@ -101,6 +104,7 @@ typedef struct
 typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
+    BTDevice connected_bt[MAX_CONNECTED_BT];
     Wifi Wifis[WIFI_CONTEXT_NEEDED];
     Wifi connected_Wifi; //연결된 wifi,없을 시 '\0'
     Gateway GW;
