@@ -38,3 +38,10 @@ gnome-terminal --window --title="bt"         -- bash -c "make -C detector bt_det
 gnome-terminal --window --title="gateway"    -- bash -c "make -C detector gateway_detector && ./detector/gateway_detector; exec bash" &
 
 gnome-terminal --window --title="device"     -- bash -c "make -C detector dev_detector && ./detector/dev_detector; exec bash" &
+
+
+# 인터넷이 안되면 다음을 수행:
+# sudo netplan apply
+# sudo systemctl restart systemd-networkd
+# sudo dhclient ens33
+# ip addr show ens33
