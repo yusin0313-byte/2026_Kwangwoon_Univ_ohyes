@@ -80,6 +80,30 @@ int scan_wifi(Wifi* Wifis)
     return n; /* 스캔 한 수 만큼 리턴*/
 }
 
+int get_connected_wifi(Wifi* out)
+{
+    FILE* fp = popen("wpa_cli status", "r");
+    if(!fp) return -1;
+
+    char line[256]; int connected = 0;
+    Wifi w = {0}; w.signal = 0;
+
+    while(fgets(line,sizeof(line),fp))
+    {
+        if(!strncmp(line,"bssid=",6)) //명령어 출력물 중 일치하는 부분 추출
+            sscanf(line+6,"%17s",w.bssid);
+        else if(!strncmp(line,"ssid=",5))
+            sscanf(line+5,"%32[^\n]",w.ssid);
+        else if(!strncmp(line,"wpa_state=COMPLETED",19)) connected=1;
+    }
+    pclose(fp);
+    
+    if(!connected) return -1;
+    *out = w;
+    return 0;
+
+}
+
 /* sudo ./wifi_detector로 실행*/
 int main ()
 {
@@ -124,6 +148,31 @@ int main ()
         memcpy(sent_data.data.Wifis,Wifis,sizeof(Wifi)*n);
 
         sendto(aggregator_sock_fd,&sent_data,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr, sizeof(addr));
+
+        /*연결된 wifi 전송*/
+        DGRAM_Event connected_wifi;
+        connected_wifi.type = CONNECTED_WIFI;
+
+        if(get_connected_wifi(&connected_wifi.data.connected_Wifi) !=0) //연결된 WIFI 얻기
+        { 
+            memset(&connected_wifi.data.connected_Wifi,0,sizeof(Wifi)); //연결된 AP없을 시 0으로 set
+        }
+        
+        /*모니터링 용 값 출력*/
+        /*연결 AP 화면 출력*/
+        mvprintw(9,0,"===================== [CONNECTED WIFI] =====================");
+        if(connected_wifi.data.connected_Wifi.bssid[0] == '\0')
+            mvprintw(10,0,"(not connected)");
+        else
+            mvprintw(10,0,"  BSSID: %s, SSID: %s",
+                connected_wifi.data.connected_Wifi.bssid,
+                connected_wifi.data.connected_Wifi.ssid);
+        refresh();
+
+        sendto(aggregator_sock_fd,&connected_wifi,sizeof(DGRAM_Event),0,(struct sockaddr*) &addr, sizeof(addr));
+
+
+
 
         read(tfd,&exp,sizeof(exp)); /*30sec wait*/
         

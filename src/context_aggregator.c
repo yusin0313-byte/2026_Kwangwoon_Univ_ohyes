@@ -8,8 +8,9 @@
 
 /*=== 화면 줄 배치 (섹션별 시작줄) ===*/
 #define LINE_TIME     0                       // 시각
-#define LINE_GATEWAY  2                       // 게이트웨이
-#define LINE_BT       4                       // 블루투스 (헤더 1줄 + 목록)
+#define LINE_CONN_WIFI 2
+#define LINE_GATEWAY  4                      // 게이트웨이
+#define LINE_BT       6                       // 블루투스 (헤더 1줄 + 목록)
 #define LINE_WIFI     (LINE_BT + MAX_BT_SHOW + 2)
 #define LINE_DEVICE   (LINE_WIFI + WIFI_CONTEXT_NEEDED + 2)
 
@@ -115,6 +116,26 @@ void shm_update_wifi(Wifi* new_context_wifi)
         
         clrtoeol();
     }
+    
+    sem_post(shm_sema); /*unlock SEMA*/
+    refresh();
+}
+void shm_update_connected_wifi(Wifi new_context_wifi)
+{
+    /*lock SEMA*/
+    sem_wait(shm_sema);
+    memcpy(&(curr_context->connected_Wifi),&new_context_wifi,sizeof(Wifi));
+    
+    /*잘 옮겨졌나 출력 부분*/
+    /*출력*/
+    mvprintw(LINE_CONN_WIFI, 0, "--- Connected WiFi ---"); clrtoeol();
+    if(curr_context->connected_Wifi.bssid[0] == '\0')
+        mvprintw(LINE_CONN_WIFI+1, 0, "  (not connected)");
+    else
+        mvprintw(LINE_CONN_WIFI+1, 0, "  BSSID: %s, SSID: %s",
+            curr_context->connected_Wifi.bssid,
+            curr_context->connected_Wifi.ssid);
+    clrtoeol();
     
     sem_post(shm_sema); /*unlock SEMA*/
     refresh();
@@ -255,6 +276,11 @@ int main()
                 else if(recv_data.type == WIFI)
                 {
                     shm_update_wifi(recv_data.data.Wifis);
+
+                }
+                else if(recv_data.type == CONNECTED_WIFI)
+                {
+                    shm_update_connected_wifi(recv_data.data.connected_Wifi);
 
                 }
                 else if(recv_data.type == GATEWAY)

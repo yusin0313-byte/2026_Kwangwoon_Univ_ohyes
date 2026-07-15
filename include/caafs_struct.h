@@ -41,7 +41,7 @@ typedef struct
     gchar mac[18];
     gint16 rssi;
     time_t last_seen;
-
+    int connected; // 1=연결됨,0=연결안됨
 } BTDevice;
 
 
@@ -80,7 +80,7 @@ typedef struct {
 /*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
 
 
-typedef enum {BT, WIFI, GATEWAY, DEVICE} DetectorType;
+typedef enum {BT, WIFI, CONNECTED_WIFI, GATEWAY, DEVICE} DetectorType;
 
 /*send to aggregator*/
 typedef struct
@@ -90,6 +90,7 @@ typedef struct
     {
         BTDevice bt[MAX_BT_DEVICE];
         Wifi Wifis[WIFI_SCAN_MAX];
+        Wifi connected_Wifi; //연결된 wifi,없을 시 '\0'
         Gateway GW;
         DeviceTable Devices;
     } data;
@@ -101,7 +102,7 @@ typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
     Wifi Wifis[WIFI_CONTEXT_NEEDED];
-    // Wifi connected_Wifi;
+    Wifi connected_Wifi; //연결된 wifi,없을 시 '\0'
     Gateway GW;
     DeviceTable Devices;
 
