@@ -1,18 +1,137 @@
-#!/bin/bash
-# 사전 조건: /etc/fuse.conf 에 "user_allow_other" 줄이 있어야 함
-# 없으면: sudo nano /etc/fuse.conf → "user_allow_other" 추가 후 저장
-MOUNT="/tmp/fuse_mount"
-mkdir -p $MOUNT
-export DISPLAY=:0
+#!/usr/bin/env bash
+set -euo pipefail
 
-gnome-terminal --window --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; exec bash" &
-gnome-terminal --window --title="helper"     -- bash -c "make -C external_module && ./external_module/ext_helper; exec bash" &
-gnome-terminal --window --title="fuse"       -- bash -c "make fuse_caafs && sudo ./fuse_caafs $MOUNT -f -s -d -o allow_other; exec bash" &
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MOUNT_DIR="${CAAFS_MOUNT_DIR:-/tmp/fuse_mount}"
+API_PORT="${PORT:-5000}"
+FRONTEND_PORT="${FRONTEND_PORT:-5173}"
+RUN_MODE="${1:-check}"
 
-read -p "fuse 비밀번호 입력 완료 후 Enter..."
+cd "$ROOT_DIR"
 
-WIFI_IF=$(iw dev | awk '/Interface/{print $2}' | head -1)  # WiFi 인터페이스명 자동 탐지
-sudo wpa_supplicant -B -i $WIFI_IF -c <(echo "ctrl_interface=/var/run/wpa_supplicant")  # wpa_supplicant 백그라운드 실행 (wpa_cli 동작에 필요)
-gnome-terminal --window --title="wifi"       -- bash -c "make -C detector wifi_detector && sudo ./detector/wifi_detector; exec bash" &
-echo 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control
-gnome-terminal --window --title="bt"         -- bash -c "make -C detector bt_detector_dbus && ./detector/bt_detector_dbus; exec bash" &
+log() {
+    printf '\n[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
+}
+
+need_cmd() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        printf 'Missing required command: %s\n' "$1" >&2
+        exit 1
+    fi
+}
+
+run_step() {
+    log "$*"
+    "$@"
+}
+
+terminal_cmd() {
+    if command -v gnome-terminal >/dev/null 2>&1; then
+        gnome-terminal --window --title="$1" -- bash -lc "$2; exec bash"
+    elif command -v x-terminal-emulator >/dev/null 2>&1; then
+        x-terminal-emulator -T "$1" -e bash -lc "$2; exec bash"
+    else
+        printf 'No supported terminal emulator found. Install gnome-terminal or run each command manually.\n' >&2
+        printf '[%s] %s\n' "$1" "$2" >&2
+        exit 1
+    fi
+}
+
+build_all() {
+    need_cmd make
+    need_cmd python3
+
+    run_step make context_aggregator
+    run_step make caafs_daemon
+    run_step make -C external_module
+    run_step make -C detector wifi_detector bt_detector_dbus process_detector
+    run_step python3 -m py_compile src/backend/api_server.py
+
+    if [ -f src/frontend/package.json ]; then
+        need_cmd npm
+        (
+            cd src/frontend
+            if [ ! -d node_modules ]; then
+                run_step npm install
+            fi
+            run_step npm run build
+        )
+    fi
+}
+
+prepare_wifi_cli() {
+    if ! command -v iw >/dev/null 2>&1 || ! command -v wpa_cli >/dev/null 2>&1; then
+        log "Skipping Wi-Fi helper setup; iw or wpa_cli is missing."
+        return
+    fi
+
+    local wifi_if
+    wifi_if="$(iw dev | awk '/Interface/{print $2; exit}')"
+    if [ -z "$wifi_if" ]; then
+        log "Skipping Wi-Fi helper setup; no wireless interface found."
+        return
+    fi
+
+    if wpa_cli status >/dev/null 2>&1; then
+        log "wpa_cli is already available."
+        return
+    fi
+
+    log "Starting minimal wpa_supplicant control interface for $wifi_if."
+    sudo wpa_supplicant -B -i "$wifi_if" -c <(printf 'ctrl_interface=/var/run/wpa_supplicant\n') || true
+}
+
+run_all() {
+    build_all
+
+    mkdir -p "$MOUNT_DIR"
+    export DISPLAY="${DISPLAY:-:0}"
+
+    log "Launching CAAFS services in separate terminals."
+    terminal_cmd "aggregator" "cd '$ROOT_DIR' && ./context_aggregator" &
+    sleep 1
+
+    terminal_cmd "helper" "cd '$ROOT_DIR' && ./external_module/ext_helper" &
+    sleep 1
+
+    terminal_cmd "fuse" "cd '$ROOT_DIR' && sudo ./caafs_daemon '$MOUNT_DIR' -f -s -d -o allow_other" &
+    sleep 1
+
+    terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' python3 src/backend/api_server.py" &
+    sleep 1
+
+    if [ -f src/frontend/package.json ]; then
+        terminal_cmd "frontend" "cd '$ROOT_DIR/src/frontend' && npm run dev -- --port '$FRONTEND_PORT'" &
+        sleep 1
+    fi
+
+    prepare_wifi_cli
+    terminal_cmd "wifi" "cd '$ROOT_DIR' && sudo ./detector/wifi_detector" &
+    sleep 1
+
+    if [ -w /sys/bus/usb/devices/usb1/power/control ]; then
+        printf 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control >/dev/null || true
+    fi
+    terminal_cmd "bt" "cd '$ROOT_DIR' && ./detector/bt_detector_dbus" &
+    sleep 1
+
+    terminal_cmd "process" "cd '$ROOT_DIR' && ./detector/process_detector" &
+
+    log "Started. API: http://127.0.0.1:${API_PORT}/api/context"
+    log "Frontend: http://127.0.0.1:${FRONTEND_PORT}"
+    log "FUSE mount: ${MOUNT_DIR}"
+}
+
+case "$RUN_MODE" in
+    check)
+        build_all
+        log "All build checks completed."
+        ;;
+    run)
+        run_all
+        ;;
+    *)
+        printf 'Usage: %s [check|run]\n' "$0" >&2
+        exit 1
+        ;;
+esac

@@ -36,6 +36,12 @@ typedef struct
     char ssid[33];
 } Wifi;
 
+typedef struct
+{
+    Wifi Wifis[WIFI_SCAN_MAX];
+    Wifi connected_Wifi;
+} WifiContext;
+
 /*=============================== PROCESS ===============================*/
 
 #define MAX_PROCESS_CONTEXT 256
@@ -76,6 +82,7 @@ typedef struct
     {
         BTDevice bt[MAX_BT_DEVICE];
         Wifi Wifis[WIFI_SCAN_MAX];
+        WifiContext wifi_context;
         ProcessContext process;
     } data;
 } DGRAM_Event;
