@@ -109,6 +109,7 @@ static void copy_device_name(BTDevice *device, const gchar *name)
 void update_device(const gchar * mac, gint16 rssi, const gchar *name)
 {
     /* RSSI 임계값 미만이면 무시 */
+    if (rssi == 0 || rssi == 127) return;
     if (rssi < RSSI_THRESHOLD) return;
 
     /*기존 탐색*/

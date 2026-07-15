@@ -39,9 +39,33 @@ IGNORE_KEYWORDS = [
     "tracker",
     "at-spi",
     "gnome-shell",
+    "context_aggregator",
+    "process_detector",
+    "bt_detector",
+    "wifi_detector",
+    "ext_helper",
+    "esbuild",
+    "/usr/bin/bash",
+    "/usr/bin/dash",
+    "/usr/bin/node",
+    "/usr/bin/python",
+    "gjs-console",
+    "update-notifier",
     "vmtoolsd",
     "snapd",
     "networkmanager"
+]
+
+APP_NAME_KEYWORDS = [
+    "firefox",
+    "chrome",
+    "chromium",
+    "code",
+    "gedit",
+    "nautilus",
+    "libreoffice",
+    "evince",
+    "terminal"
 ]
 
 APP_KEYWORDS = [
@@ -139,6 +163,13 @@ def get_current_context():
                     "rssi": b.rssi,
                     "last_seen": b.last_seen
                 })
+
+            if ctx.connected_Wifi.signal != 0:
+                result["connected_wifi"] = {
+                    "bssid": decode_c_string(ctx.connected_Wifi.bssid),
+                    "ssid": decode_c_string(ctx.connected_Wifi.ssid),
+                    "signal": ctx.connected_Wifi.signal
+                }
 
             process_count = min(ctx.process.count, MAX_PROCESS_CONTEXT)
             for index in range(process_count):
@@ -480,7 +511,15 @@ def dedupe_processes_by_path(processes):
 
 
 def classify_process(process):
-    process_text = f"{process.get('name', '')} {process.get('path', '')}".lower()
+    process_name = (process.get("name") or "").lower()
+    process_text = f"{process_name} {process.get('path', '')}".lower()
+
+    for keyword in APP_NAME_KEYWORDS:
+        if keyword.lower() in process_name:
+            return {
+                "classification": "visible",
+                "classification_reason": f"matched app name keyword: {keyword}"
+            }
 
     for keyword in IGNORE_KEYWORDS:
         if keyword.lower() in process_text:

@@ -79,12 +79,17 @@ void shm_update_bt(BTDevice* new_context_bt)
     refresh();
 }
 
-void shm_update_wifi(Wifi* new_context_wifi)
+void shm_update_wifi(Wifi* new_context_wifi, Wifi* connected_wifi)
 {
     sem_wait(shm_sema);
 
     memset(curr_context->Wifis, 0, sizeof(curr_context->Wifis));
     memcpy(curr_context->Wifis, new_context_wifi, sizeof(Wifi) * WIFI_CONTEXT_NEEDED);
+    memset(&curr_context->connected_Wifi, 0, sizeof(curr_context->connected_Wifi));
+    if (connected_wifi != NULL && connected_wifi->signal != 0)
+    {
+        memcpy(&curr_context->connected_Wifi, connected_wifi, sizeof(Wifi));
+    }
 
     for (size_t i = 0; i < WIFI_CONTEXT_NEEDED; i++)
     {
@@ -274,7 +279,8 @@ int main()
                 }
                 else if (recv_data.type == WIFI)
                 {
-                    shm_update_wifi(recv_data.data.Wifis);
+                    shm_update_wifi(recv_data.data.wifi_context.Wifis,
+                                    &recv_data.data.wifi_context.connected_Wifi);
                 }
                 else if (recv_data.type == PROCESS)
                 {

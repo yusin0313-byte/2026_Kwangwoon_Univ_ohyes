@@ -81,6 +81,46 @@ int scan_wifi(Wifi* Wifis)
 }
 
 /* sudo ./wifi_detector로 실행*/
+int scan_connected_wifi(Wifi* connected_wifi, Wifi* scanned_wifis, int scanned_count)
+{
+    memset(connected_wifi, 0, sizeof(Wifi));
+
+    FILE* fp = popen("wpa_cli status 2>/dev/null", "r");
+    if (!fp) return -1;
+
+    char line[WIFI_SCAN_LINE_LEN] = {0};
+    char bssid[sizeof(connected_wifi->bssid)] = {0};
+    char ssid[sizeof(connected_wifi->ssid)] = {0};
+
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "bssid=", 6) == 0) {
+            sscanf(line + 6, "%17s", bssid);
+        } else if (strncmp(line, "ssid=", 5) == 0) {
+            sscanf(line + 5, "%32[^\n]", ssid);
+        }
+    }
+
+    pclose(fp);
+
+    if (bssid[0] == '\0') return 0;
+
+    snprintf(connected_wifi->bssid, sizeof(connected_wifi->bssid), "%s", bssid);
+    snprintf(connected_wifi->ssid, sizeof(connected_wifi->ssid), "%s", ssid);
+
+    for (int i = 0; i < scanned_count; i++) {
+        if (strcmp(scanned_wifis[i].bssid, bssid) == 0) {
+            connected_wifi->signal = scanned_wifis[i].signal;
+            if (connected_wifi->ssid[0] == '\0') {
+                snprintf(connected_wifi->ssid, sizeof(connected_wifi->ssid), "%s", scanned_wifis[i].ssid);
+            }
+            return 1;
+        }
+    }
+
+    connected_wifi->signal = 1;
+    return 1;
+}
+
 int main ()
 {
     int sock_create_ret = set_socket();
@@ -121,7 +161,8 @@ int main ()
         DGRAM_Event sent_data = {0};
         sent_data.type = WIFI;
         int copy_count = n > WIFI_SCAN_MAX ? WIFI_SCAN_MAX : n;
-        memcpy(sent_data.data.Wifis, Wifis, sizeof(Wifi) * copy_count);
+        memcpy(sent_data.data.wifi_context.Wifis, Wifis, sizeof(Wifi) * copy_count);
+        scan_connected_wifi(&sent_data.data.wifi_context.connected_Wifi, Wifis, copy_count);
 
         sendto(aggregator_sock_fd,&sent_data,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr, sizeof(addr));
 
