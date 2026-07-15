@@ -11,12 +11,14 @@
 /*=============================== BT ===============================*/
 
 #define MAX_BT_DEVICE 20
+#define BT_NAME_SIZE 248
 #define EXPIRE_SEC 60
 #define RSSI_THRESHOLD -80
 
 typedef struct
 {
     gchar mac[18];
+    char name[BT_NAME_SIZE];
     gint16 rssi;
     time_t last_seen;
 } BTDevice;

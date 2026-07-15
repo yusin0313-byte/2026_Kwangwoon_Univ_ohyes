@@ -65,8 +65,9 @@ int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
 
     /*전달 할 구조체 생성,  값 세팅*/
     DGRAM_Event dgram;
+    memset(&dgram, 0, sizeof(DGRAM_Event));
     dgram.type = BT;
-    memcpy(&dgram.data,table,sizeof(BTDevice)*MAX_BT_DEVICE); /*목록에서 MAX_BT_DEVICE 개 복사해감*/
+    memcpy(dgram.data.bt,table,sizeof(BTDevice)*MAX_BT_DEVICE); /*목록에서 MAX_BT_DEVICE 개 복사해감*/
 
 
     /*전송 메세지 작성 및 전송*/
@@ -97,7 +98,15 @@ int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
 }
 /*============================================================================ */
 
-void update_device(const gchar * mac, gint16 rssi)
+static void copy_device_name(BTDevice *device, const gchar *name)
+{
+    if (name != NULL && name[0] != '\0')
+    {
+        g_strlcpy(device->name, name, sizeof(device->name));
+    }
+}
+
+void update_device(const gchar * mac, gint16 rssi, const gchar *name)
 {
     /* RSSI 임계값 미만이면 무시 */
     if (rssi < RSSI_THRESHOLD) return;
@@ -109,6 +118,7 @@ void update_device(const gchar * mac, gint16 rssi)
         {
             table[i].rssi = rssi;
             table[i].last_seen = time(NULL);
+            copy_device_name(&table[i], name);
             return;
         }
     }
@@ -118,9 +128,25 @@ void update_device(const gchar * mac, gint16 rssi)
     if(table_size<MAX_DEVICE)
     {
         snprintf(table[table_size].mac,sizeof(table[0].mac),"%s",mac);
+        table[table_size].name[0] = '\0';
+        copy_device_name(&table[table_size], name);
         table[table_size].rssi = rssi;
         table[table_size].last_seen = time(NULL);
         table_size++;
+    }
+}
+
+void update_device_name(const gchar *mac, const gchar *name)
+{
+    if (name == NULL || name[0] == '\0') return;
+
+    for (size_t i = 0; i < table_size; i++)
+    {
+        if(strcmp(table[i].mac,mac)==0)
+        {
+            copy_device_name(&table[i], name);
+            return;
+        }
     }
 }
 
@@ -201,6 +227,35 @@ void extract_mac(const gchar *object_path, gchar *mac, gsize mac_size)
         p[9],p[10], p[12],p[13], p[15],p[16]);
 }
 
+void extract_device_name(GVariant *properties, gchar *name, gsize name_size)
+{
+    name[0] = '\0';
+
+    GVariant *name_v = g_variant_lookup_value(properties, "Name", G_VARIANT_TYPE_STRING);
+    if (name_v)
+    {
+        const gchar *value = g_variant_get_string(name_v, NULL);
+        if (value != NULL && value[0] != '\0')
+        {
+            g_strlcpy(name, value, name_size);
+            g_variant_unref(name_v);
+            return;
+        }
+        g_variant_unref(name_v);
+    }
+
+    GVariant *alias_v = g_variant_lookup_value(properties, "Alias", G_VARIANT_TYPE_STRING);
+    if (alias_v)
+    {
+        const gchar *value = g_variant_get_string(alias_v, NULL);
+        if (value != NULL && value[0] != '\0')
+        {
+            g_strlcpy(name, value, name_size);
+        }
+        g_variant_unref(alias_v);
+    }
+}
+
 
 void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *object_path, 
     const gchar *iface, const gchar *sig_name,GVariant *params,gpointer user_data)
@@ -241,8 +296,11 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
         rssi =g_variant_get_int16(rssi_v);
     }
 
+    gchar name[BT_NAME_SIZE] = {0};
+    extract_device_name(device, name, sizeof(name));
+
     // fprintf(stdout,"[NEW] MAC : %s RSSI: %d dBm\n",mac,rssi);
-    update_device(mac,rssi);
+    update_device(mac,rssi,name);
 
     /*Mem free*/
     if(rssi_v)g_variant_unref(rssi_v);
@@ -277,16 +335,19 @@ void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar
         return;
     }
 
+    gchar mac[18] = {0};
+    extract_mac(object_path, mac, sizeof(mac));
+
+    gchar name[BT_NAME_SIZE] = {0};
+    extract_device_name(changed, name, sizeof(name));
+    update_device_name(mac, name);
+
     /* RSSI 키가 변경됐는지 확인 */
     GVariant *rssi_v = g_variant_lookup_value(changed, "RSSI", NULL);
     if (rssi_v) {
-        /* object_path에서 MAC 추출 */
-        gchar mac[18] = {0};
-        extract_mac(object_path, mac, sizeof(mac));
-
         gint16 rssi = g_variant_get_int16(rssi_v);
         // fprintf(stdout, "[CHG] MAC: %s  RSSI: %d dBm\n", mac, rssi);
-        update_device(mac,rssi);
+        update_device(mac,rssi,name);
 
 
         g_variant_unref(rssi_v);

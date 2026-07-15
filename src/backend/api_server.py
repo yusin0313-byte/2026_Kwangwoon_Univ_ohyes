@@ -9,6 +9,7 @@ from flask_cors import CORS
 
 # --- C header-compatible constants ---
 MAX_BT_DEVICE = 20
+BT_NAME_SIZE = 248
 WIFI_SCAN_MAX = 32
 WIFI_CONTEXT_NEEDED = 5
 MAX_PROCESS_CONTEXT = 256
@@ -19,12 +20,45 @@ SHM_NAME = "/caafs_context"
 SEM_NAME = "/caafs_sema"
 XATTR_KEY = "user.cafs.policy"
 POLICY_SEPARATOR = "\n"
+FILE_BROWSER_ROOT_ENV = "CAAFS_FILE_ROOT"
+DEFAULT_FILE_BROWSER_ROOT = "/tmp/fuse_mount"
+
+IGNORE_KEYWORDS = [
+    "/usr/lib/systemd",
+    "/usr/sbin",
+    "/sbin",
+    "/lib/",
+    "dbus",
+    "daemon",
+    "systemd",
+    "pipewire",
+    "pulseaudio",
+    "gvfs",
+    "ibus",
+    "xdg",
+    "tracker",
+    "at-spi",
+    "gnome-shell",
+    "vmtoolsd",
+    "snapd",
+    "networkmanager"
+]
+
+APP_KEYWORDS = [
+    "/usr/bin",
+    "/usr/local/bin",
+    "/snap/bin",
+    "/opt",
+    "/usr/share",
+    "/home"
+]
 
 
 # --- 1:1 memory-mapped structures ---
 class BTDevice(ctypes.Structure):
     _fields_ = [
         ("mac", ctypes.c_char * 18),
+        ("name", ctypes.c_char * BT_NAME_SIZE),
         ("rssi", ctypes.c_int16),
         ("last_seen", ctypes.c_long)
     ]
@@ -77,7 +111,15 @@ def get_current_context():
 
         try:
             ctx = Context.from_buffer_copy(map_file)
-            result = {"wifi": [], "bt": [], "process": [], "connected_wifi": None}
+            result = {
+                "wifi": [],
+                "bt": [],
+                "process": [],
+                "all_processes": [],
+                "visible_processes": [],
+                "hidden_processes": [],
+                "connected_wifi": None
+            }
 
             for w in ctx.Wifis:
                 if w.signal == 0:
@@ -92,7 +134,8 @@ def get_current_context():
                 if b.rssi == 0:
                     continue
                 result["bt"].append({
-                    "mac": b.mac.decode("utf-8", errors="ignore").strip("\x00"),
+                    "mac": decode_c_string(b.mac),
+                    "name": decode_c_string(b.name),
                     "rssi": b.rssi,
                     "last_seen": b.last_seen
                 })
@@ -103,11 +146,16 @@ def get_current_context():
                 if process.pid <= 0:
                     continue
 
-                result["process"].append({
+                result["all_processes"].append({
                     "pid": process.pid,
                     "name": process.name.decode("utf-8", errors="ignore").strip("\x00"),
                     "path": process.path.decode("utf-8", errors="ignore").strip("\x00")
                 })
+
+            visible_processes, hidden_processes = split_processes_for_display(result["all_processes"])
+            result["visible_processes"] = visible_processes
+            result["hidden_processes"] = hidden_processes
+            result["process"] = visible_processes
 
             return result
 
@@ -147,6 +195,52 @@ def create_app():
         if "error" in context:
             return jsonify(context), 500
         return jsonify(context), 200
+
+    @app.get("/api/files")
+    def api_files():
+        requested_path = request.args.get("path", "")
+
+        try:
+            root = get_file_browser_root()
+            absolute_path = resolve_safe_browser_path(requested_path, root)
+        except ValueError as e:
+            return jsonify({"success": False, "error": str(e)}), 403
+
+        if not os.path.exists(absolute_path):
+            return jsonify({"success": False, "error": "Path does not exist."}), 404
+
+        if not os.path.isdir(absolute_path):
+            return jsonify({"success": False, "error": "Path is not a directory."}), 400
+
+        try:
+            entries = [
+                serialize_file_entry(os.path.join(absolute_path, entry_name), root)
+                for entry_name in os.listdir(absolute_path)
+                if not entry_name.startswith(".")
+            ]
+        except PermissionError:
+            return jsonify({"success": False, "error": "Permission denied."}), 403
+        except OSError as e:
+            return jsonify({"success": False, "error": f"Failed to list directory: {str(e)}"}), 500
+
+        items = [entry for entry in entries if entry is not None]
+        items.sort(key=lambda item: (item["type"] != "directory", item["name"].lower()))
+
+        current_path = path_relative_to_root(absolute_path, root)
+        parent_path = None
+        if current_path:
+            parent_absolute_path = os.path.dirname(absolute_path)
+            if is_path_within_root(root, parent_absolute_path):
+                parent_path = path_relative_to_root(parent_absolute_path, root)
+
+        return jsonify({
+            "success": True,
+            "root": root,
+            "current_path": current_path,
+            "current_absolute_path": absolute_path,
+            "parent_path": parent_path,
+            "items": items
+        }), 200
 
     @app.get("/api/policies")
     def api_policies():
@@ -271,6 +365,141 @@ def create_app():
         return jsonify({"message": "Policy removed successfully.", "target_file": target_file, "rule_id": rule_id or None}), 200
 
     return app
+
+
+def decode_c_string(value):
+    return bytes(value).split(b"\0", 1)[0].decode("utf-8", errors="ignore")
+
+
+def get_file_browser_root():
+    configured_root = os.environ.get(FILE_BROWSER_ROOT_ENV, DEFAULT_FILE_BROWSER_ROOT)
+    return os.path.realpath(os.path.abspath(os.path.expanduser(configured_root)))
+
+
+def resolve_safe_browser_path(requested_path, root=None):
+    root = root or get_file_browser_root()
+    requested_path = str(requested_path or "").strip()
+
+    if os.path.isabs(requested_path):
+        candidate = requested_path
+    else:
+        candidate = os.path.join(root, requested_path)
+
+    candidate = os.path.realpath(os.path.abspath(os.path.expanduser(candidate)))
+    if not is_path_within_root(root, candidate):
+        raise ValueError("Path is outside the allowed file browser root.")
+
+    return candidate
+
+
+def is_path_within_root(root, candidate):
+    try:
+        return os.path.commonpath([root, candidate]) == root
+    except ValueError:
+        return False
+
+
+def path_relative_to_root(path, root):
+    relative_path = os.path.relpath(path, root)
+    return "" if relative_path == "." else relative_path
+
+
+def serialize_file_entry(path, root):
+    try:
+        real_path = os.path.realpath(path)
+        if not is_path_within_root(root, real_path):
+            return None
+
+        stat_result = os.stat(real_path)
+    except PermissionError:
+        return None
+    except OSError:
+        return None
+
+    if os.path.isdir(real_path):
+        entry_type = "directory"
+        size = None
+        selectable = False
+    elif os.path.isfile(real_path):
+        entry_type = "file"
+        size = stat_result.st_size
+        selectable = True
+    else:
+        return None
+
+    return {
+        "name": os.path.basename(path),
+        "path": path_relative_to_root(real_path, root),
+        "absolute_path": real_path,
+        "type": entry_type,
+        "size": size,
+        "modified_at": int(stat_result.st_mtime),
+        "selectable": selectable
+    }
+
+
+def split_processes_for_display(processes):
+    visible_processes = []
+    hidden_processes = []
+
+    for process in dedupe_processes_by_path(processes):
+        classified_process = {
+            **process,
+            **classify_process(process)
+        }
+
+        if classified_process["classification"] == "visible":
+            visible_processes.append(classified_process)
+        else:
+            hidden_processes.append(classified_process)
+
+    return visible_processes, hidden_processes
+
+
+def dedupe_processes_by_path(processes):
+    grouped = {}
+
+    for process in processes:
+        path = process.get("path") or ""
+        name = process.get("name") or ""
+        key = path or name
+        if not key:
+            continue
+
+        if key not in grouped:
+            grouped[key] = {
+                **process,
+                "pids": [],
+                "process_count": 0
+            }
+
+        grouped[key]["pids"].append(process["pid"])
+        grouped[key]["process_count"] = len(grouped[key]["pids"])
+
+    return list(grouped.values())
+
+
+def classify_process(process):
+    process_text = f"{process.get('name', '')} {process.get('path', '')}".lower()
+
+    for keyword in IGNORE_KEYWORDS:
+        if keyword.lower() in process_text:
+            return {
+                "classification": "hidden",
+                "classification_reason": f"matched ignore keyword: {keyword}"
+            }
+
+    for keyword in APP_KEYWORDS:
+        if keyword.lower() in process_text:
+            return {
+                "classification": "visible",
+                "classification_reason": f"matched app keyword: {keyword}"
+            }
+
+    return {
+        "classification": "hidden",
+        "classification_reason": "no app keyword matched"
+    }
 
 
 def read_policy_blob(target_file):
