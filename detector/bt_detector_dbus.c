@@ -23,9 +23,6 @@
 /* 화면 출력 */
 #include <ncurses.h>
 
-/* 한글 출력 용*/
-#include <locale.h>
-
 /*탐색 및 저장용*/
 
 #define MAX_DEVICE 256
@@ -108,6 +105,25 @@ int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
 
     return 0;
 }
+
+int send_connected()
+{
+    if(aggregator_sock_fd == -1) return -1;
+
+    /* 빈 슬롯 명확히 (Aggregator가 mac[0]=='\0'로 끝 판단) */
+    for(int i=connected_size;i<MAX_CONNECTED_BT;i++)
+        connected[i].mac[0] = '\0';
+
+    DGRAM_Event dgram;
+    dgram.type = CONNECTED_BT;
+    memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice)*MAX_CONNECTED_BT);
+
+    int ret = sendto(aggregator_sock_fd, &dgram, sizeof(DGRAM_Event), 0,(struct sockaddr*)&addr, sizeof(addr));
+    if(ret < 0){ fprintf(stderr,"send_connected 실패: %s\n", strerror(errno)); return -1; }
+
+    return 0;
+}
+
 /*============================================================================ */
 
 void update_device(const gchar * mac, gint16 rssi, const gchar *name)
@@ -188,7 +204,8 @@ gboolean on_timer(gpointer user_data)
     
     int top = table_size < 20 ? table_size : 20;
     mvprintw(1,0,"==================== top %d ====================\n", top);
-    for (int i = 0; i < top; i++) {
+    for (int i = 0; i < top; i++) 
+    {
         mvprintw(i+2,0, "%d. [%s] MAC: %s, RSSI: %d dBm, last seen: %lld",i + 1, table[i].name, table[i].mac, table[i].rssi,table[i].last_seen);
     }
     mvprintw(top+2,0,"================================================\n", top);
@@ -213,6 +230,8 @@ gboolean on_timer(gpointer user_data)
         fprintf(stderr,"[on_timer] send_top 20 ERR.\n");
         exit(1);
     }
+
+    send_connected(); //connected devices list sending
 
     return G_SOURCE_CONTINUE;
 }

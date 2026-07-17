@@ -1,10 +1,10 @@
 CC:=gcc
 CFLAGS := -Wall -Iinclude $(shell pkg-config --cflags gio-2.0)
-LDFLAGS1 = -L/usr/lib/x86_64-linux-gnu -lpthread -lncurses -lrt $(shell pkg-config --libs gio-2.0)
+LDFLAGS1 = -L/usr/lib/x86_64-linux-gnu -lpthread -lncursesw -lrt $(shell pkg-config --libs gio-2.0)
 
 
 #fuse 용 플래그들
-LDFLAGS2 = -L/usr/lib/x86_64-linux-gnu -lfuse3 -lpthread -lncurses -lrt
+LDFLAGS2 = -L/usr/lib/x86_64-linux-gnu -lfuse3 -lpthread -lncursesw -lrt
 MYFUSE= `pkg-config fuse3 --cflags --libs`
 
 SRCS := src/context_aggregator.c \

@@ -13,6 +13,7 @@
 #define LINE_BT       6                       // 블루투스 (헤더 1줄 + 목록)
 #define LINE_WIFI     (LINE_BT + MAX_BT_SHOW + 2)
 #define LINE_DEVICE   (LINE_WIFI + WIFI_CONTEXT_NEEDED + 2)
+#define LINE_CONN_BT (LINE_DEVICE + MAX_DEV_SHOW + 2)
 
 
 /*it might be reused when the policies are newly updated.*/
@@ -96,6 +97,30 @@ void shm_update_bt(BTDevice* new_context_bt)
     }
     
     sem_post(shm_sema); /*unlock SEMA*/
+    refresh();
+}
+
+void shm_update_connected_bt(BTDevice* new_conn)
+{
+    sem_wait(shm_sema);
+    memcpy(curr_context->connected_bt, new_conn, sizeof(BTDevice)*MAX_CONNECTED_BT);
+
+    /* 출력 */
+    mvprintw(LINE_CONN_BT, 0, "--- Connected BT ---"); clrtoeol();
+    
+    int r = 1; //출력 위치용 변수
+    for(int i=0;i<MAX_CONNECTED_BT;i++)
+    {
+        if(curr_context->connected_bt[i].mac[0]=='\0') break;
+
+        mvprintw(LINE_CONN_BT+r, 0, "  %s [%s]",
+            curr_context->connected_bt[i].name,
+            curr_context->connected_bt[i].mac);
+        
+        clrtoeol(); r++;
+    }
+    
+    sem_post(shm_sema);
     refresh();
 }
 
@@ -193,6 +218,7 @@ void aggregator_destroy()
 
 int main()
 {
+    setlocale(LC_ALL,""); //한글 출력 용도
     /*===================================== init aggregator ======================================*/
     if(aggregator_init() == 1) return 1;
     
@@ -271,6 +297,11 @@ int main()
                 if(recv_data.type == BT)
                 {
                     shm_update_bt(recv_data.data.bt);
+
+                }
+                else if(recv_data.type == CONNECTED_BT)
+                {
+                    shm_update_connected_bt(recv_data.data.connected_bt);
 
                 }
                 else if(recv_data.type == WIFI)

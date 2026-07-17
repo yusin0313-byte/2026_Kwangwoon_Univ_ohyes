@@ -32,24 +32,38 @@
 
 /*=========================== 기타 함수 =================================*/
 /*현재 문맥 출력*/
+/*현재 문맥 출력*/
 void print_context(Context* ctx) {
     printf("=== Context ===\n");
     for (int i = 0; i < MAX_BT_SHOW; i++) {
         if (ctx->bt[i].rssi == 0) break;
-        printf("[BT] MAC: %s, RSSI: %d\n", ctx->bt[i].mac, ctx->bt[i].rssi);
+        printf("[BT] MAC: %s, RSSI: %d, name: %s\n",
+               ctx->bt[i].mac, ctx->bt[i].rssi, ctx->bt[i].name);
     }
     for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
         if (ctx->Wifis[i].signal == 0) break;
         printf("[WIFI] BSSID: %s, Signal: %d, SSID: %s\n",
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
     }
-    printf("[GATEWAY] MAC: %s, Subnet: %s, VPN: %d\n", ctx->GW.gw_mac,ctx->GW.subnet,ctx->GW.tun0);
+    /* 연결된 WiFi */
+    if (ctx->connected_Wifi.bssid[0] == '\0')
+        printf("[CONN WIFI] (not connected)\n");
+    else
+        printf("[CONN WIFI] BSSID: %s, SSID: %s\n",
+               ctx->connected_Wifi.bssid, ctx->connected_Wifi.ssid);
 
+    /* 연결된 BT */
+    for (int i = 0; i < MAX_CONNECTED_BT; i++) {
+        if (ctx->connected_bt[i].mac[0] == '\0') break;
+        printf("[CONN BT] %s [%s]\n",
+               ctx->connected_bt[i].name, ctx->connected_bt[i].mac);
+    }
+
+    printf("[GATEWAY] MAC: %s, Subnet: %s, VPN: %d\n",
+           ctx->GW.gw_mac, ctx->GW.subnet, ctx->GW.tun0);
     /* 장치 목록 */
     printf("[DEVICE] count: %d\n", ctx->Devices.count);
-    
-    for (int i = 0; i < ctx->Devices.count; i++) 
-    {
+    for (int i = 0; i < ctx->Devices.count; i++) {
         printf("  [%s] %s | %s | %s\n",
             ctx->Devices.list[i].subsystem,
             ctx->Devices.list[i].name,
@@ -174,6 +188,7 @@ static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 
     mkdir(rootdir,0666);
 
+    setlocale(LC_ALL,""); //한글 출력 용
 
     /* 새로고침용*/
     refresh_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
