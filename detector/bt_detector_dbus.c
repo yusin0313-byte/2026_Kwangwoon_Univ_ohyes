@@ -29,8 +29,18 @@
 #define BT_EXPIRE_SEC 30
 #define RSSI_THRESHOLD -80
 
+
+
+//주변 bt 장치들 관련 변수
 BTDevice table[256] = {0,};
 int table_size = 0;
+
+//연결된 bt 장치들 관련 변수
+BTDevice connected[MAX_CONNECTED_BT];
+int connected_size = 0;
+
+
+GDBusConnection *conn = NULL;
 
 static int tick = 0;
 
@@ -96,6 +106,26 @@ int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
 
     return 0;
 }
+
+int send_connected()
+{
+    if(aggregator_sock_fd == -1) return -1;
+
+    /* 빈 슬롯 명확히 (Aggregator가 mac[0]=='\0'로 끝 판단) */
+    for(int i=connected_size;i<MAX_CONNECTED_BT;i++)
+        connected[i].mac[0] = '\0';
+
+    DGRAM_Event dgram;
+    memset(&dgram, 0, sizeof(dgram));
+    dgram.type = CONNECTED_BT;
+    memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice)*MAX_CONNECTED_BT);
+
+    int ret = sendto(aggregator_sock_fd, &dgram, sizeof(DGRAM_Event), 0,(struct sockaddr*)&addr, sizeof(addr));
+    if(ret < 0){ fprintf(stderr,"send_connected 실패: %s\n", strerror(errno)); return -1; }
+
+    return 0;
+}
+
 /*============================================================================ */
 
 static void copy_device_name(BTDevice *device, const gchar *name)
@@ -120,6 +150,7 @@ void update_device(const gchar * mac, gint16 rssi, const gchar *name)
             table[i].rssi = rssi;
             table[i].last_seen = time(NULL);
             copy_device_name(&table[i], name);
+
             return;
         }
     }
@@ -172,6 +203,8 @@ int compare_rssi(const void *a, const void *b)
 
 /*============================== TIMER =========================*/
 
+void scan_connected(void);
+
 gboolean on_timer(gpointer user_data)
 {
     time_t now = time(NULL);
@@ -199,10 +232,21 @@ gboolean on_timer(gpointer user_data)
 
     int top = table_size < 20 ? table_size : 20;
     mvprintw(1,0,"==================== top %d ====================\n", top);
-    for (int i = 0; i < top; i++) {
-        mvprintw(i+2,0, "%d. MAC: %s, RSSI: %d dBm, last seen: %lld",i + 1, table[i].mac, table[i].rssi,table[i].last_seen);
+    for (int i = 0; i < top; i++)
+    {
+        mvprintw(i+2,0, "%d. [%s] MAC: %s, RSSI: %d dBm, last seen: %lld",i + 1, table[i].name, table[i].mac, table[i].rssi,table[i].last_seen);
     }
     mvprintw(top+2,0,"================================================\n", top);
+
+
+    /* 4. 연결된 bt 장치 출력 (8개)*/
+    scan_connected();   /* connected[] 갱신 */
+
+    mvprintw(top+4,0,"============ CONNECTED BT (%d) ============", connected_size);
+    for(int i=0;i<connected_size;i++)
+    {
+        mvprintw(top+5+i,0,"CONN. [%s] MAC: %s, last seen: %lld", connected[i].name, connected[i].mac, connected[i].last_seen);
+    }
 
     refresh();/*모니터링 화면 새로고침*/
 
@@ -214,6 +258,8 @@ gboolean on_timer(gpointer user_data)
         fprintf(stderr,"[on_timer] send_top 20 ERR.\n");
         exit(1);
     }
+
+    send_connected(); //connected devices list sending
 
     return G_SOURCE_CONTINUE;
 }
@@ -262,6 +308,82 @@ void extract_device_name(GVariant *properties, gchar *name, gsize name_size)
         }
         g_variant_unref(alias_v);
     }
+}
+
+/* 연결된 BT 장치 조회 */
+/* Discovery(주변 스캔)와 별개 경로.
+   이미 BlueZ에 등록·연결된 장치를 GetManagedObjects로 직접 질의한다.
+   반환 구조 a{oa{sa{sv}}}:
+     o        → 객체 경로 (/org/bluez/hci1/dev_XX_XX...)
+     a{sv}    → 인터페이스별 프로퍼티 (org.bluez.Device1: {Connected, Name...})
+   이 중 Device1 인터페이스가 있고 Connected==true인 것만 connected[]에 담는다. */
+void scan_connected()
+{
+    GError *err = NULL;
+
+    /* 1. BlueZ에 등록된 전체 객체 목록 요청.
+       반환 타입을 명시(a{oa{sa{sv}}})해야 파싱이 안전하다. */
+    GVariant *reply = g_dbus_connection_call_sync(conn,
+        "org.bluez", "/",                              /* 서비스, root 경로 */
+        "org.freedesktop.DBus.ObjectManager",          /* 인터페이스 */
+        "GetManagedObjects",                           /* 메서드 */
+        NULL, G_VARIANT_TYPE("(a{oa{sa{sv}}})"),       /* 입력 없음, 반환 타입 */
+        G_DBUS_CALL_FLAGS_NONE, -1, NULL, &err);
+
+    if(err){ g_error_free(err); return; }              /* 실패 시 이전 목록 유지하고 종료 */
+
+    connected_size = 0;                                /* 매번 새로 채운다 */
+
+    /* 2. 튜플 껍데기 벗겨 객체 배열만 꺼내기 */
+    GVariant *objs;
+    g_variant_get(reply, "(@a{oa{sa{sv}}})", &objs);
+
+    GVariantIter it;
+    const gchar *path;                                 /* 객체 경로 */
+    GVariant *ifaces;                                  /* 그 객체의 인터페이스 딕셔너리 */
+    g_variant_iter_init(&it, objs);
+
+    /* 3. 객체마다 순회 */
+    while(g_variant_iter_next(&it, "{&o@a{sa{sv}}}", &path, &ifaces))
+    {
+        /* 이 객체가 org.bluez.Device1 인터페이스를 갖는가? (아니면 어댑터 등 → 건너뜀) */
+        GVariant *dev = g_variant_lookup_value(ifaces, "org.bluez.Device1", NULL);
+
+        if(dev)
+        {
+            /* Connected 프로퍼티 == true 인지 확인 */
+            gboolean c = FALSE;
+            GVariant *cv = g_variant_lookup_value(dev, "Connected", NULL);
+            if(cv){ c = g_variant_get_boolean(cv); g_variant_unref(cv); }
+
+            /* 연결된 장치만 배열에 담기 (최대 MAX_CONNECTED_BT개) */
+            if(c && connected_size < MAX_CONNECTED_BT)
+            {
+                extract_mac(path, connected[connected_size].mac,sizeof(connected[0].mac));  /* 경로 → MAC 변환 (기존 함수 재사용) */
+
+                /*get name*/
+                GVariant *nv = g_variant_lookup_value(dev, "Alias", NULL);
+                if(nv)
+                {
+                    snprintf(connected[connected_size].name, sizeof(connected[0].name),
+                            "%s", g_variant_get_string(nv, NULL));
+
+                    g_variant_unref(nv);
+                }
+                else connected[connected_size].name[0] = '\0';
+
+                connected[connected_size].last_seen = time(NULL);
+                connected[connected_size].rssi = 0;     /* 연결장치는 RSSI 의미 없음 */
+                connected_size++;
+            }
+            g_variant_unref(dev);
+        }
+        g_variant_unref(ifaces);                        /* 객체마다 해제 (메모리 누수 방지) */
+    }
+
+    /* 4. 정리 */
+    g_variant_unref(objs);
+    g_variant_unref(reply);
 }
 
 
@@ -351,17 +473,20 @@ void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar
 
     /* RSSI 키가 변경됐는지 확인 */
     GVariant *rssi_v = g_variant_lookup_value(changed, "RSSI", NULL);
-    if (rssi_v) {
-        gint16 rssi = g_variant_get_int16(rssi_v);
-        // fprintf(stdout, "[CHG] MAC: %s  RSSI: %d dBm\n", mac, rssi);
-        update_device(mac,rssi,name);
 
+    if (rssi_v)
+    {
+        gint16 rssi = g_variant_get_int16(rssi_v);
+
+        update_device(
+            mac,
+            rssi,
+            name[0] ? name : NULL
+        );
 
         g_variant_unref(rssi_v);
     }
-
     g_variant_unref(changed);
-
 
     return;
 }
@@ -452,24 +577,41 @@ gchar *find_adapter_path(GDBusConnection *conn)
 /*동글 자동으로 절전모드됨 -> echo 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control 설정*/
 int main()
 {
+    setlocale(LC_ALL,"");
+
     set_socket();
 
     GError *err = NULL; /*save err when occured*/
 
     /*1. system bus connect*/
-    GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SYSTEM,NULL,&err);
-    if (conn == NULL) {
-        fprintf(stderr, "System bus connection failed: %s\n", err ? err->message : "unknown error");
+    conn = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
+
+    if (conn == NULL)
+    {
+        fprintf(
+            stderr,
+            "System bus connection failed: %s\n",
+            err ? err->message : "unknown error"
+        );
+
         if (err) g_error_free(err);
         return 1;
     }
 
     gchar *adapter_path = find_adapter_path(conn);
-    if (adapter_path == NULL) {
-        fprintf(stderr, "Bluetooth adapter not found. Check USB passthrough, bluetooth service, and rfkill.\n");
+
+    if (adapter_path == NULL)
+    {
+        fprintf(
+            stderr,
+            "Bluetooth adapter not found. Check USB passthrough, bluetooth service, and rfkill.\n"
+        );
+
         g_object_unref(conn);
+        conn = NULL;
         return 1;
     }
+
     fprintf(stdout, "BT adapter path: %s\n", adapter_path);
 
     /*2. signal 수신 등록 (StartDiscovery 전에 등록해야 signal 놓치지 않음)*/

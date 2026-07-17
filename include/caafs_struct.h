@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <libudev.h>
 
+/* 한글 출력 용*/
+#include <locale.h>
 /*=============================== BT ===============================*/
 
 #define MAX_BT_DEVICE 20
@@ -16,6 +18,7 @@
 #define EXPIRE_SEC 60
 #define RSSI_THRESHOLD -80
 #define MAX_BT_SHOW 10
+#define MAX_CONNECTED_BT 8
 
 typedef struct
 {
@@ -107,7 +110,9 @@ typedef struct
 typedef enum
 {
     BT,
+    CONNECTED_BT,
     WIFI,
+    CONNECTED_WIFI,
     PROCESS,
     GATEWAY,
     DEVICE
@@ -120,9 +125,12 @@ typedef struct
     union
     {
         BTDevice bt[MAX_BT_DEVICE];
+        BTDevice connected_bt[MAX_CONNECTED_BT];
         Wifi Wifis[WIFI_SCAN_MAX];
         WifiContext wifi_context;
+        Wifi connected_Wifi; //연결된 wifi,없을 시 '\0'
         ProcessContext process;
+
         Gateway GW;
         DeviceTable Devices;
     } data;
@@ -134,10 +142,10 @@ typedef struct
 typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
+    BTDevice connected_bt[MAX_CONNECTED_BT];
     Wifi Wifis[WIFI_CONTEXT_NEEDED];
-    Wifi connected_Wifi;
-
     ProcessSharedContext process;
+    Wifi connected_Wifi; //연결된 wifi,없을 시 '\0'
     Gateway GW;
     DeviceTable Devices;
 

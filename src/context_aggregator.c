@@ -9,12 +9,15 @@
 
 /*=========================== 화면 출력 위치 ===========================*/
 
-#define LINE_TIME       0
-#define LINE_GATEWAY    2
-#define LINE_BT         4
-#define LINE_WIFI       (LINE_BT + MAX_BT_SHOW + 2)
-#define LINE_DEVICE     (LINE_WIFI + WIFI_CONTEXT_NEEDED + 2)
-#define LINE_PROCESS    (LINE_DEVICE + MAX_DEV_SHOW + 2)
+/*=== 화면 줄 배치 (섹션별 시작줄) ===*/
+#define LINE_TIME         0
+#define LINE_GATEWAY      2
+#define LINE_BT           4
+#define LINE_WIFI         (LINE_BT + MAX_BT_SHOW + 2)
+#define LINE_DEVICE       (LINE_WIFI + WIFI_CONTEXT_NEEDED + 2)
+#define LINE_CONN_WIFI    (LINE_DEVICE + MAX_DEV_SHOW + 2)
+#define LINE_CONN_BT      (LINE_CONN_WIFI + 2)
+#define LINE_PROCESS      (LINE_CONN_BT + MAX_CONNECTED_BT + 2)
 
 /*it might be reused when the policies are newly updated.*/
 DIR* POLICY_DIR = NULL;
@@ -163,6 +166,31 @@ void shm_update_bt(BTDevice* new_context_bt)
     refresh();
 }
 
+
+void shm_update_connected_bt(BTDevice* new_conn)
+{
+    sem_wait(shm_sema);
+    memcpy(curr_context->connected_bt, new_conn, sizeof(BTDevice)*MAX_CONNECTED_BT);
+
+    /* 출력 */
+    mvprintw(LINE_CONN_BT, 0, "--- Connected BT ---"); clrtoeol();
+
+    int r = 1; //출력 위치용 변수
+    for(int i=0;i<MAX_CONNECTED_BT;i++)
+    {
+        if(curr_context->connected_bt[i].mac[0]=='\0') break;
+
+        mvprintw(LINE_CONN_BT+r, 0, "  %s [%s]",
+            curr_context->connected_bt[i].name,
+            curr_context->connected_bt[i].mac);
+
+        clrtoeol(); r++;
+    }
+
+    sem_post(shm_sema);
+    refresh();
+}
+
 /*=========================== WIFI ===========================*/
 
 void shm_update_wifi(Wifi* new_context_wifi, Wifi* connected_wifi)
@@ -302,6 +330,26 @@ void shm_update_process(ProcessContext* new_context_process)
     sem_post(shm_sema);
     refresh();
 }
+void shm_update_connected_wifi(Wifi new_context_wifi)
+{
+    /*lock SEMA*/
+    sem_wait(shm_sema);
+    memcpy(&(curr_context->connected_Wifi),&new_context_wifi,sizeof(Wifi));
+
+    /*잘 옮겨졌나 출력 부분*/
+    /*출력*/
+    mvprintw(LINE_CONN_WIFI, 0, "--- Connected WiFi ---"); clrtoeol();
+    if(curr_context->connected_Wifi.bssid[0] == '\0')
+        mvprintw(LINE_CONN_WIFI+1, 0, "  (not connected)");
+    else
+        mvprintw(LINE_CONN_WIFI+1, 0, "  BSSID: %s, SSID: %s",
+            curr_context->connected_Wifi.bssid,
+            curr_context->connected_Wifi.ssid);
+    clrtoeol();
+
+    sem_post(shm_sema); /*unlock SEMA*/
+    refresh();
+}
 
 /*=========================== GATEWAY ===========================*/
 
@@ -393,6 +441,9 @@ void aggregator_destroy()
 
 int main()
 {
+    /*===================================== init aggregator ======================================*/
+    setlocale(LC_ALL,""); //한글 출력 용도
+
     if (aggregator_init() == 1)
     {
         return 1;
@@ -407,6 +458,7 @@ int main()
     }
 
     fprintf(stdout, "CWD: %s\n", cwd);
+
     free(cwd);
 
     if (set_socket_env() != 0)
@@ -558,11 +610,23 @@ int main()
             {
                 shm_update_bt(recv_data.data.bt);
             }
+            else if (recv_data.type == CONNECTED_BT)
+            {
+                shm_update_connected_bt(
+                    recv_data.data.connected_bt
+                );
+            }
             else if (recv_data.type == WIFI)
             {
                 shm_update_wifi(
                     recv_data.data.wifi_context.Wifis,
                     &recv_data.data.wifi_context.connected_Wifi
+                );
+            }
+            else if (recv_data.type == CONNECTED_WIFI)
+            {
+                shm_update_connected_wifi(
+                    recv_data.data.connected_Wifi
                 );
             }
             else if (recv_data.type == PROCESS)
