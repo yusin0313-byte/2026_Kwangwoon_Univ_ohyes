@@ -1,2 +1,23 @@
 .venv/
 __pycache__/
+node_modules/
+# Build outputs
+*.o
+caafs_daemon
+context_aggregator
+fuse_caafs
+gateway_detector
+process_detector
+
+detector/bt_detector_dbus
+detector/dev_detector
+detector/gateway_detector
+detector/process_detector
+detector/wifi_detector
+
+external_module/ext_helper
+
+# Runtime logs
+*.log
+out.log
+fuse_log.txt

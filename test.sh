@@ -1,40 +1,143 @@
-#!/bin/bash
-# 사전 조건: /etc/fuse.conf 에 "user_allow_other" 줄이 있어야 함
-# 없으면: sudo nano /etc/fuse.conf → "user_allow_other" 추가 후 저장
-# sulchi.sh 의 내용 설치 필요
-MOUNT="/tmp/fuse_mount"
-mkdir -p $MOUNT
-export DISPLAY=:0
+#!/usr/bin/env bash
+set -euo pipefail
 
-# === 게이트웨이 데모용 동글 핫스팟 셋업 ===
-DONGLE="wlx90de803214ba" #다른 기기 사용시 수정 필요
-read -p "WiFi SSID 입력: " HOTSPOT_SSID
-read -rsp "WiFi 비밀번호 입력: " HOTSPOT_PASS; echo   # -s: 비번 화면에 안 보임
-sudo ip link set "$DONGLE" up
-nmcli dev wifi connect "$HOTSPOT_SSID" password "$HOTSPOT_PASS" ifname "$DONGLE"
-sudo ip link set ens33 down   # 가짜 NAT GW route 차단 (복구: sudo ip link set ens33 up)
-ip route show default         # 동글만 남았는지 확인용 출력
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MOUNT_DIR="${CAAFS_MOUNT_DIR:-/tmp/fuse_mount}"
+API_PORT="${PORT:-5000}"
+FRONTEND_PORT="${FRONTEND_PORT:-5173}"
+RUN_MODE="${1:-check}"
 
-gnome-terminal --window --geometry=120x50 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; exec bash" &
+cd "$ROOT_DIR"
 
-# gnome-terminal --window --title="helper"     -- bash -c "make -C external_module && ./external_module/ext_helper; exec bash" &
+log() {
+    printf '\n[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
+}
 
-gnome-terminal --window --title="fuse"       -- bash -c "make fuse_caafs && sudo ./fuse_caafs $MOUNT -f -s -d -o allow_other; exec bash" &
-read -p "fuse 비밀번호 입력 완료 후 Enter..."
+need_cmd() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        printf 'Missing required command: %s\n' "$1" >&2
+        exit 1
+    fi
+}
 
+run_step() {
+    log "$*"
+    "$@"
+}
 
-# === wpa_supplicant 수동 실행: nmcli connect가 NM 통해 이미 띄우므로 불필요. 직접 띄우면 인터페이스 점유→GW 충돌 ===
-# WIFI_IF=$(iw dev | awk '/Interface/{print $2}' | head -1)  # WiFi 인터페이스명 자동 탐지
-# echo "ctrl_interface=/var/run/wpa_supplicant" > /tmp/wpa_caafs.conf
-# sudo pkill wpa_supplicant 2>/dev/null; sleep 1 #이전에 켜둔거 있다면 종료시킴
-# sudo wpa_supplicant -B -i "$WIFI_IF" -c /tmp/wpa_caafs.conf
-# #sudo wpa_supplicant -B -i $WIFI_IF -c <(echo "ctrl_interface=/var/run/wpa_supplicant")  # wpa_supplicant 백그라운드 실행 (wpa_cli 동작에 필요) -> fd 63을 만드는데 sudo가 그걸 닫아서 에러가 있을거라함. 수정했음.
-# ===================================================================================================================
-gnome-terminal --window --title="wifi"       -- bash -c "make -C detector wifi_detector && sudo ./detector/wifi_detector; exec bash" &
+terminal_cmd() {
+    if command -v gnome-terminal >/dev/null 2>&1; then
+        gnome-terminal --window --title="$1" -- bash -lc "$2; exec bash"
+    elif command -v x-terminal-emulator >/dev/null 2>&1; then
+        x-terminal-emulator -T "$1" -e bash -lc "$2; exec bash"
+    else
+        printf 'No supported terminal emulator found. Install gnome-terminal or run each command manually.\n' >&2
+        printf '[%s] %s\n' "$1" "$2" >&2
+        exit 1
+    fi
+}
 
-echo 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control
-gnome-terminal --window --title="bt"         -- bash -c "make -C detector bt_detector_dbus && ./detector/bt_detector_dbus; exec bash" &
+build_all() {
+    need_cmd make
+    need_cmd python3
 
-gnome-terminal --window --title="gateway"    -- bash -c "make -C detector gateway_detector && ./detector/gateway_detector; exec bash" &
+    run_step make context_aggregator
+    run_step make caafs_daemon
+    run_step make -C external_module
+    run_step make -C detector wifi_detector bt_detector_dbus process_detector gateway_detector dev_detector
+    run_step python3 -m py_compile src/backend/api_server.py
 
-gnome-terminal --window --title="device"     -- bash -c "make -C detector dev_detector && ./detector/dev_detector; exec bash" &
+    if [ -f src/frontend/package.json ]; then
+        need_cmd npm
+        (
+            cd src/frontend
+            if [ ! -d node_modules ]; then
+                run_step npm install
+            fi
+            run_step npm run build
+        )
+    fi
+}
+
+prepare_wifi_cli() {
+    if ! command -v iw >/dev/null 2>&1 || ! command -v wpa_cli >/dev/null 2>&1; then
+        log "Skipping Wi-Fi helper setup; iw or wpa_cli is missing."
+        return
+    fi
+
+    local wifi_if
+    wifi_if="$(iw dev | awk '/Interface/{print $2; exit}')"
+    if [ -z "$wifi_if" ]; then
+        log "Skipping Wi-Fi helper setup; no wireless interface found."
+        return
+    fi
+
+    if wpa_cli status >/dev/null 2>&1; then
+        log "wpa_cli is already available."
+        return
+    fi
+
+    log "Starting minimal wpa_supplicant control interface for $wifi_if."
+    sudo wpa_supplicant -B -i "$wifi_if" -c <(printf 'ctrl_interface=/var/run/wpa_supplicant\n') || true
+}
+
+run_all() {
+    build_all
+
+    mkdir -p "$MOUNT_DIR"
+    export DISPLAY="${DISPLAY:-:0}"
+
+    log "Launching CAAFS services in separate terminals."
+    terminal_cmd "aggregator" "cd '$ROOT_DIR' && ./context_aggregator" &
+    sleep 1
+
+    terminal_cmd "helper" "cd '$ROOT_DIR' && ./external_module/ext_helper" &
+    sleep 1
+
+    terminal_cmd "fuse" "cd '$ROOT_DIR' && sudo ./caafs_daemon '$MOUNT_DIR' -f -s -d -o allow_other" &
+    sleep 1
+
+    terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' python3 src/backend/api_server.py" &
+    sleep 1
+
+    if [ -f src/frontend/package.json ]; then
+        terminal_cmd "frontend" "cd '$ROOT_DIR/src/frontend' && npm run dev -- --port '$FRONTEND_PORT'" &
+        sleep 1
+    fi
+
+    prepare_wifi_cli
+    terminal_cmd "wifi" "cd '$ROOT_DIR' && sudo ./detector/wifi_detector" &
+    sleep 1
+
+    if [ -w /sys/bus/usb/devices/usb1/power/control ]; then
+        printf 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control >/dev/null || true
+    fi
+    terminal_cmd "bt" "cd '$ROOT_DIR' && ./detector/bt_detector_dbus" &
+    sleep 1
+
+    terminal_cmd "process" "cd '$ROOT_DIR' && ./detector/process_detector" &
+    sleep 1
+
+    terminal_cmd "gateway" "cd '$ROOT_DIR' && ./detector/gateway_detector" &
+    sleep 1
+
+    terminal_cmd "device" "cd '$ROOT_DIR' && ./detector/dev_detector" &
+
+    log "Started. API: http://127.0.0.1:${API_PORT}/api/context"
+    log "Frontend: http://127.0.0.1:${FRONTEND_PORT}"
+    log "FUSE mount: ${MOUNT_DIR}"
+}
+
+case "$RUN_MODE" in
+    check)
+        build_all
+        log "All build checks completed."
+        ;;
+    run)
+        run_all
+        ;;
+    *)
+        printf 'Usage: %s [check|run]\n' "$0" >&2
+        exit 1
+        ;;
+esac

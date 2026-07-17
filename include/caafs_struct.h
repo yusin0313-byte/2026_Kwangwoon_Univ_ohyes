@@ -12,6 +12,7 @@
 /*=============================== BT ===============================*/
 
 #define MAX_BT_DEVICE 20
+#define BT_NAME_SIZE 248
 #define EXPIRE_SEC 60
 #define RSSI_THRESHOLD -80
 #define MAX_BT_SHOW 10
@@ -19,6 +20,7 @@
 typedef struct
 {
     gchar mac[18];
+    char name[BT_NAME_SIZE];
     gint16 rssi;
     time_t last_seen;
 } BTDevice;
@@ -44,6 +46,12 @@ typedef struct
     char subnet[64];
     int tun0;
 } Gateway;
+
+typedef struct
+{
+    Wifi Wifis[WIFI_SCAN_MAX];
+    Wifi connected_Wifi;
+} WifiContext;
 
 /*=============================== PROCESS ===============================*/
 
@@ -113,6 +121,7 @@ typedef struct
     {
         BTDevice bt[MAX_BT_DEVICE];
         Wifi Wifis[WIFI_SCAN_MAX];
+        WifiContext wifi_context;
         ProcessContext process;
         Gateway GW;
         DeviceTable Devices;

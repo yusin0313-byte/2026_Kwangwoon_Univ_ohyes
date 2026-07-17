@@ -6,7 +6,7 @@ SRCS := bt_detector_dbus.c
 
 OBJS := $(SRCS:.c=.o)
 
-TARGET := bt_detector_dbus wifi_detector gateway_detector dev_detector
+TARGET := bt_detector_dbus wifi_detector gateway_detector dev_detector process_detector
 
 all: $(TARGET)
 
@@ -21,6 +21,9 @@ gateway_detector: gateway_detector.o
 
 dev_detector: dev_detector.o
 	$(CC) $(CFLAGS) -o $@ dev_detector.o $(LDFLAGS)
+
+process_detector: process_detector.o
+	$(CC) $(CFLAGS) -o $@ process_detector.o $(LDFLAGS)
 
 %.o:%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
