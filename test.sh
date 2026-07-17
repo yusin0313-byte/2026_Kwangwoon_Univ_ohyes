@@ -1,7 +1,38 @@
 #!/bin/bash
 # 사전 조건: /etc/fuse.conf 에 "user_allow_other" 줄이 있어야 함
 # 없으면: sudo nano /etc/fuse.conf → "user_allow_other" 추가 후 저장
-# sulchi.sh 의 내용 설치 필요
+# 사전 설치: sudo apt install wmctrl   (창 배치용)
+cleanup() {
+    echo ""
+    echo "[cleanup] 종료 처리 중..."
+
+    # 1. FUSE 언마운트 (root로 마운트했으므로 sudo)
+    sudo umount "$MOUNT" 2>/dev/null
+
+    # 2. 감지기·aggregator 프로세스 종료
+    sudo pkill -f context_aggregator 2>/dev/null
+    sudo pkill -f fuse_caafs 2>/dev/null
+    sudo pkill -f wifi_detector 2>/dev/null
+    sudo pkill -f bt_detector_dbus 2>/dev/null
+    sudo pkill -f gateway_detector 2>/dev/null
+    sudo pkill -f dev_detector 2>/dev/null
+
+    # 3. 열린 gnome-terminal 창 종료
+    for pid in "${TERM_PIDS[@]}"; do
+        kill "$pid" 2>/dev/null
+    done
+
+    # 4. ens33 복구
+    echo "[cleanup] ens33 복구 중..."
+    sudo ip link set ens33 up
+    sudo nmcli con up "Wired connection 1" 2>/dev/null
+
+    echo "[cleanup] 완료."
+}
+trap 'cleanup; exit 0' INT     # Ctrl+C만 걸고, 안에서 exit
+# 테스트 종료시 정리해주는 명령어였음.
+
+
 MOUNT="/tmp/fuse_mount"
 mkdir -p $MOUNT
 export DISPLAY=:0
@@ -15,31 +46,49 @@ nmcli dev wifi connect "$HOTSPOT_SSID" password "$HOTSPOT_PASS" ifname "$DONGLE"
 sudo ip link set ens33 down   # 가짜 NAT GW route 차단 (복구: sudo ip link set ens33 up)
 ip route show default         # 동글만 남았는지 확인용 출력
 
-gnome-terminal --window --geometry=120x50 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; exec bash" &
+gnome-terminal --window --zoom=0.7 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; echo '[종료됨] Enter로 창 닫기'; read" &
 
 # gnome-terminal --window --title="helper"     -- bash -c "make -C external_module && ./external_module/ext_helper; exec bash" &
 
-gnome-terminal --window --title="fuse"       -- bash -c "make fuse_caafs && sudo ./fuse_caafs $MOUNT -f -s -d -o allow_other; exec bash" &
+gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make fuse_caafs && sudo ./fuse_caafs $MOUNT -f -s -d -o allow_other; echo '[종료됨] Enter로 창 닫기'; read" &
 read -p "fuse 비밀번호 입력 완료 후 Enter..."
 
 
-# === wpa_supplicant 수동 실행: nmcli connect가 NM 통해 이미 띄우므로 불필요. 직접 띄우면 인터페이스 점유→GW 충돌 ===
+# === wpa_supplicant 수동 실행 명령어들: nmcli connect가 NM 통해 이미 띄우므로 불필요. 직접 띄우면 인터페이스 점유→GW 충돌 ===
 # WIFI_IF=$(iw dev | awk '/Interface/{print $2}' | head -1)  # WiFi 인터페이스명 자동 탐지
 # echo "ctrl_interface=/var/run/wpa_supplicant" > /tmp/wpa_caafs.conf
 # sudo pkill wpa_supplicant 2>/dev/null; sleep 1 #이전에 켜둔거 있다면 종료시킴
 # sudo wpa_supplicant -B -i "$WIFI_IF" -c /tmp/wpa_caafs.conf
 # #sudo wpa_supplicant -B -i $WIFI_IF -c <(echo "ctrl_interface=/var/run/wpa_supplicant")  # wpa_supplicant 백그라운드 실행 (wpa_cli 동작에 필요) -> fd 63을 만드는데 sudo가 그걸 닫아서 에러가 있을거라함. 수정했음.
 # ===================================================================================================================
-gnome-terminal --window --title="wifi"       -- bash -c "make -C detector wifi_detector && sudo ./detector/wifi_detector; exec bash" &
+gnome-terminal --window --zoom=0.6 --title="wifi"       -- bash -c "make -C detector wifi_detector && sudo ./detector/wifi_detector; echo '[종료됨] Enter로 창 닫기'; read" &
 
 echo 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control
-gnome-terminal --window --title="bt"         -- bash -c "make -C detector bt_detector_dbus && ./detector/bt_detector_dbus; exec bash" &
+gnome-terminal --window --zoom=0.6 --title="bt"         -- bash -c "make -C detector bt_detector_dbus && ./detector/bt_detector_dbus; echo '[종료됨] Enter로 창 닫기'; read" &
 
-gnome-terminal --window --title="gateway"    -- bash -c "make -C detector gateway_detector && ./detector/gateway_detector; exec bash" &
+gnome-terminal --window --zoom=0.6 --title="gateway"    -- bash -c "make -C detector gateway_detector && ./detector/gateway_detector; echo '[종료됨] Enter로 창 닫기'; read" &
 
-gnome-terminal --window --title="device"     -- bash -c "make -C detector dev_detector && ./detector/dev_detector; exec bash" &
+gnome-terminal --window --zoom=0.6 --title="device"     -- bash -c "make -C detector dev_detector && ./detector/dev_detector; echo '[종료됨] Enter로 창 닫기'; read" &
 
+# === 창 배치 (wmctrl) ===
+sleep 5
+# 각 창 뜰 때까지 대기 (최대 10초씩)
+for title in aggregator fuse wifi bt gateway device; do
+    for i in $(seq 10); do
+        wmctrl -l | grep -q "$title" && break
+        sleep 1
+    done
+done
 
+# aggregator: 좌측 세로꽉(가로 좁게), fuse: 우상, 감지기 4개: 2x2
+wmctrl -r aggregator -e 0,0,0,480,880
+wmctrl -r fuse       -e 0,485,0,735,290
+wmctrl -r wifi       -e 0,485,290,365,290
+wmctrl -r bt         -e 0,855,290,365,300
+wmctrl -r gateway    -e 0,485,595,365,300
+wmctrl -r device     -e 0,855,595,365,285
+
+sleep infinity #대기
 # 인터넷이 안되면 다음을 수행:
 # sudo netplan apply
 # sudo systemctl restart systemd-networkd
