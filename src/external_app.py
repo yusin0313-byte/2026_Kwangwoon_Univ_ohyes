@@ -61,11 +61,11 @@ class ContextRegistry:
                 auto_close = False
                 if len(parts) >= 8:
                     action = parts[6].strip()
-                    auto_close = parts[7].strip() == "true"
+                    auto_close = parts[7].strip().lower() == "true"
                 elif len(parts) == 7:
-                    if parts[6].strip() in ("true", "false"):
+                    if parts[6].strip().lower() in ("true", "false"):
                         action = parts[5].strip()
-                        auto_close = parts[6].strip() == "true"
+                        auto_close = parts[6].strip().lower() == "true"
                     else:
                         action = parts[6].strip()
                 elif len(parts) == 6:

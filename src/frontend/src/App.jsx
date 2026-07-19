@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 
 const API_BASE_URL = "http://localhost:5000/api";
-const ACTIONS = ["hide", "deny", "read_only", "auto_run", "auto_close", "show"];
+const ACTIONS = ["hide", "deny", "read_only", "auto_run", "show"];
 const EMPTY_CONTEXT_VALUE = "X";
 
 const splitContextValue = (value) => {
@@ -74,7 +74,8 @@ function App() {
     wifi: EMPTY_CONTEXT_VALUE,
     bt: EMPTY_CONTEXT_VALUE,
     process: EMPTY_CONTEXT_VALUE,
-    action: "deny"
+    action: "deny",
+    auto_close: false
   });
 
   const showNotice = useCallback((type, message) => {
@@ -167,7 +168,8 @@ function App() {
       wifi: policy.wifi || EMPTY_CONTEXT_VALUE,
       bt: policy.bt || EMPTY_CONTEXT_VALUE,
       process: policy.process || EMPTY_CONTEXT_VALUE,
-      action: policy.action || "deny"
+      action: policy.action || "deny",
+      auto_close: Boolean(policy.auto_close)
     });
     showNotice("success", "선택한 정책을 수정 폼에 불러왔습니다.");
   };
@@ -456,11 +458,30 @@ function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHidde
           {showHiddenProcesses ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
           {showHiddenProcesses ? "프로세스 기본 목록만 보기" : `숨긴 프로세스 더보기 (${(context.hidden_processes || []).length})`}
         </button>
-        <SelectInput label="Action" value={form.action} onChange={(value) => update("action", value)}>
+        <SelectInput
+          label="Action"
+          value={form.action}
+          onChange={(value) => onChange((prev) => ({
+            ...prev,
+            action: value,
+            auto_close: value === "auto_run" ? prev.auto_close : false
+          }))}
+        >
           {ACTIONS.map((action) => (
             <option key={action} value={action}>{action}</option>
           ))}
         </SelectInput>
+        {form.action === "auto_run" && (
+          <label className="flex items-center gap-3 rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-3 text-sm text-slate-200">
+            <input
+              type="checkbox"
+              checked={form.auto_close}
+              onChange={(event) => update("auto_close", event.target.checked)}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-400 focus:ring-sky-400/30"
+            />
+            문맥 이탈 시 자동으로 닫기
+          </label>
+        )}
         <button
           type="submit"
           disabled={loading}

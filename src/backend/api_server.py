@@ -22,6 +22,7 @@ XATTR_KEY = "user.cafs.policy"
 POLICY_SEPARATOR = "\n"
 FILE_BROWSER_ROOT_ENV = "CAAFS_FILE_ROOT"
 DEFAULT_FILE_BROWSER_ROOT = "/tmp/fuse_mount"
+VALID_ACTIONS = {"hide", "deny", "read_only", "auto_run", "show"}
 
 IGNORE_KEYWORDS = [
     "/usr/lib/systemd",
@@ -334,6 +335,13 @@ def create_app():
         if not os.path.isfile(target_file):
             return jsonify({"error": "invalid_target_file", "message": "Target file does not exist."}), 400
 
+        action = str(payload["action"]).strip()
+        if action not in VALID_ACTIONS:
+            return jsonify({
+                "error": "invalid_action",
+                "message": f"Action must be one of: {', '.join(sorted(VALID_ACTIONS))}."
+            }), 400
+
         policy_string = format_policy_string(payload)
         try:
             existing_policy_blob = read_policy_blob(target_file)
@@ -566,11 +574,20 @@ def format_policy_blob(policies):
 
 def parse_policy_string(policy_string):
     parts = policy_string.split("|")
+    option_enabled = False
     if len(parts) == 6:
         rule_id, start, end, wifi, bt, action = parts
         process = "X"
     elif len(parts) == 7:
-        rule_id, start, end, wifi, bt, process, action = parts
+        if parts[6].strip().lower() in ("true", "false"):
+            rule_id, start, end, wifi, bt, action, option = parts
+            process = "X"
+            option_enabled = option.strip().lower() == "true"
+        else:
+            rule_id, start, end, wifi, bt, process, action = parts
+    elif len(parts) == 8:
+        rule_id, start, end, wifi, bt, process, action, option = parts
+        option_enabled = option.strip().lower() == "true"
     else:
         return None
 
@@ -581,15 +598,19 @@ def parse_policy_string(policy_string):
         "wifi": wifi,
         "bt": bt,
         "process": process,
-        "action": action
+        "action": action,
+        "auto_close": action.strip() == "auto_run" and option_enabled
     }
 
 
 def format_policy_string(payload):
-    return "|".join(
+    fields = [
         normalize_policy_value(payload[field])
         for field in ["rule_id", "start", "end", "wifi", "bt", "process", "action"]
-    )
+    ]
+    if fields[-1] == "auto_run":
+        fields.append("true" if payload.get("auto_close") is True else "false")
+    return "|".join(fields)
 
 
 def normalize_policy_value(value):
