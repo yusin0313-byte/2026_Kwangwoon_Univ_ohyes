@@ -286,6 +286,7 @@ static int evaluate_policy_line(const char *policy_line, int current_hour, char 
     char *bt_str = "X";
     char *process_str = "X";
     char *action_str = NULL;
+    char *option_str = NULL;
 
     if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str && seventh_str) {
         wifi_str = fourth_str;
@@ -293,8 +294,10 @@ static int evaluate_policy_line(const char *policy_line, int current_hour, char 
         if (eighth_str || (strcmp(seventh_str, "true") != 0 && strcmp(seventh_str, "false") != 0)) {
             process_str = sixth_str;
             action_str = seventh_str;
+            option_str = eighth_str;
         } else {
             action_str = sixth_str;
+            option_str = seventh_str;
         }
     } else if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str) {
         wifi_str = fourth_str;
@@ -315,11 +318,12 @@ static int evaluate_policy_line(const char *policy_line, int current_hour, char 
     if (!condition_matched) return 0;
 
     if (strstr(action_str, "hide")) {
-        strcpy(out_action, "hide");
-        return 1;
+        strcpy(out_action, "DENY_ACCESS_HIDE");
+        return 4;
     } else if (strstr(action_str, "deny")) {
-        strcpy(out_action, "DENY_ACCESS");
-        return 2;
+        int hide_enabled = option_str && strcmp(option_str, "true") == 0;
+        strcpy(out_action, hide_enabled ? "DENY_ACCESS_HIDE" : "DENY_ACCESS");
+        return hide_enabled ? 4 : 2;
     } else if (strstr(action_str, "read_only")) {
         strcpy(out_action, "READ_ONLY_MODE");
         return 3;
@@ -332,7 +336,7 @@ static int evaluate_policy_line(const char *policy_line, int current_hour, char 
 // ============================================================================
 // 3. CAAFS 핵심 정책 평가 엔진 (xattr 파싱)
 // ============================================================================
-// 반환값: 0 (허용), 1 (hide 처리), 2 (deny 처리), 3 (read_only 처리)
+// 반환값: 0 (허용), 1 (legacy hide), 2 (deny), 3 (read_only), 4 (deny + hide)
 static int evaluate_policy(const char *path, char *out_action) {
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
@@ -458,7 +462,8 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
 
         // [파이프라인 변조] 평가 결과가 '1 (hide)'이면 filler를 호출하지 않고 건너뜀 (목록에서 증발)
         char action[64] = {0};
-        if (evaluate_policy(childpath, action) == 1) {
+        int policy_status = evaluate_policy(childpath, action);
+        if (policy_status == 1 || policy_status == 4) {
             continue; 
         }
 
@@ -574,7 +579,7 @@ static int caf_open(const char *path, struct fuse_file_info *fi) {
     int policy_status = evaluate_policy(path, action);
     
     // 1. 완벽한 차단 (deny)
-    if (policy_status == 2) { 
+    if (policy_status == 2 || policy_status == 4) {
         write_log("[BLOCK] Access Denied to %s. Triggering popup.", path);
         notify_external("DENY_ACCESS", path); 
         return -EACCES; 
@@ -621,7 +626,7 @@ static int caf_write(const char *path, const char *buf, size_t size, off_t offse
     // ====================================================================
     char action[64] = {0};
     int policy_status = evaluate_policy(path, action);
-    if (policy_status == 2 || policy_status == 3) {
+    if (policy_status == 2 || policy_status == 3 || policy_status == 4) {
         return -EACCES; // 쓰기 금지
     }
     // ====================================================================

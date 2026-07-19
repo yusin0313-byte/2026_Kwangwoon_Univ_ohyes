@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 
 const API_BASE_URL = "http://localhost:5000/api";
-const ACTIONS = ["hide", "deny", "read_only", "auto_run", "show"];
+const ACTIONS = ["deny", "read_only", "auto_run", "show"];
 const EMPTY_CONTEXT_VALUE = "X";
 
 const splitContextValue = (value) => {
@@ -75,6 +75,7 @@ function App() {
     bt: EMPTY_CONTEXT_VALUE,
     process: EMPTY_CONTEXT_VALUE,
     action: "deny",
+    hide: false,
     auto_close: false
   });
 
@@ -137,8 +138,8 @@ function App() {
 
   const submitPolicy = async (event) => {
     event.preventDefault();
-    if (!policyForm.target_file.trim() || !policyForm.rule_id.trim()) {
-      showNotice("error", "대상 파일 경로와 정책 ID는 필수입니다.");
+    if (!policyForm.target_file.trim() || !policyForm.rule_id.trim() || !scanPath.trim()) {
+      showNotice("error", "대상 파일 경로, 정책 ID, 정책 루트(조회 경로)는 필수입니다.");
       return;
     }
 
@@ -146,7 +147,7 @@ function App() {
     try {
       await requestJson("/policy", {
         method: "POST",
-        body: JSON.stringify(policyForm)
+        body: JSON.stringify({ ...policyForm, policy_root: scanPath.trim() })
       });
       showNotice("success", "정책이 성공적으로 주입/수정되었습니다.");
       if (scanPath.trim()) {
@@ -169,6 +170,7 @@ function App() {
       bt: policy.bt || EMPTY_CONTEXT_VALUE,
       process: policy.process || EMPTY_CONTEXT_VALUE,
       action: policy.action || "deny",
+      hide: Boolean(policy.hide),
       auto_close: Boolean(policy.auto_close)
     });
     showNotice("success", "선택한 정책을 수정 폼에 불러왔습니다.");
@@ -464,6 +466,7 @@ function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHidde
           onChange={(value) => onChange((prev) => ({
             ...prev,
             action: value,
+            hide: value === "deny" ? prev.hide : false,
             auto_close: value === "auto_run" ? prev.auto_close : false
           }))}
         >
@@ -471,6 +474,17 @@ function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHidde
             <option key={action} value={action}>{action}</option>
           ))}
         </SelectInput>
+        {form.action === "deny" && (
+          <label className="flex items-center gap-3 rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-3 text-sm text-slate-200">
+            <input
+              type="checkbox"
+              checked={form.hide}
+              onChange={(event) => update("hide", event.target.checked)}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-400 focus:ring-sky-400/30"
+            />
+            접근 차단 시 파일 목록에서도 숨기기
+          </label>
+        )}
         {form.action === "auto_run" && (
           <label className="flex items-center gap-3 rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-3 text-sm text-slate-200">
             <input
@@ -756,7 +770,7 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
                       <td className="max-w-xs break-all px-4 py-3">{policy.process || "-"}</td>
                       <td className="px-4 py-3">
                         <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
-                          {policy.action || "-"}
+                          {policy.action === "deny" && policy.hide ? "deny + hide" : policy.action || "-"}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right">

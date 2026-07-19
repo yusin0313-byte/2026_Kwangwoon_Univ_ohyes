@@ -1,8 +1,11 @@
 import importlib.util
+import os
 from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -73,7 +76,7 @@ class AutoClosePolicyTests(unittest.TestCase):
         self.assertEqual("deny", parsed["action"])
         self.assertFalse(parsed["auto_close"])
 
-    def test_non_auto_run_does_not_serialize_auto_close(self):
+    def test_deny_serializes_hide_as_eighth_field(self):
         payload = {
             "rule_id": "rule-1",
             "start": "X",
@@ -82,13 +85,76 @@ class AutoClosePolicyTests(unittest.TestCase):
             "bt": "bt",
             "process": "process",
             "action": "deny",
+            "hide": True,
             "auto_close": True,
         }
 
+        policy = api_server.format_policy_string(payload)
         self.assertEqual(
-            "rule-1|X|X|wifi|bt|process|deny",
-            api_server.format_policy_string(payload),
+            "rule-1|X|X|wifi|bt|process|deny|true",
+            policy,
         )
+        self.assertTrue(api_server.parse_policy_string(policy)["hide"])
+
+    def test_hide_is_not_a_standalone_action(self):
+        self.assertNotIn("hide", api_server.VALID_ACTIONS)
+
+    def test_legacy_hide_reads_as_deny_with_hide(self):
+        parsed = api_server.parse_policy_string(
+            "rule-1|X|X|wifi|bt|hide"
+        )
+
+        self.assertEqual("deny", parsed["action"])
+        self.assertTrue(parsed["hide"])
+
+
+class RuleIdUniquenessTests(unittest.TestCase):
+    def test_same_target_update_keeps_existing_id(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "current"
+            target.touch()
+
+            self.assertIsNone(
+                api_server.find_rule_id_conflict(root, str(target), "same")
+            )
+
+    def test_different_target_duplicate_is_rejected_recursively(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "current"
+            target.touch()
+            nested = Path(root) / "nested"
+            nested.mkdir()
+            other = nested / "other"
+            other.touch()
+
+            def read_policy_blob(path):
+                if Path(path) == other:
+                    return (
+                        "first|X|X|X|X|X|deny\n"
+                        "same|X|X|X|X|X|auto_run|false"
+                    )
+                return ""
+
+            with mock.patch.object(
+                api_server,
+                "read_policy_blob",
+                side_effect=read_policy_blob,
+            ):
+                self.assertEqual(
+                    str(other.resolve()),
+                    api_server.find_rule_id_conflict(root, str(target), "same"),
+                )
+
+    def test_target_outside_policy_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as parent:
+            policy_root = os.path.realpath(os.path.join(parent, "policies"))
+            os.mkdir(policy_root)
+            outside = os.path.realpath(os.path.join(parent, "outside.txt"))
+            Path(outside).touch()
+
+            self.assertFalse(
+                api_server.is_path_within_root(policy_root, outside)
+            )
 
 
 if __name__ == "__main__":
