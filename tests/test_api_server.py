@@ -56,6 +56,8 @@ class AutoClosePolicyTests(unittest.TestCase):
             "wifi": "wifi",
             "bt": "bt",
             "process": "process",
+            "network": "network",
+            "device": "device",
             "action": "auto_run",
             "auto_close": True,
         }
@@ -63,7 +65,7 @@ class AutoClosePolicyTests(unittest.TestCase):
         policy = api_server.format_policy_string(payload)
 
         self.assertEqual(
-            "rule-1|9|18|wifi|bt|process|auto_run|true",
+            "rule-1|9|18|wifi|bt|process|network|device|auto_run|true",
             policy,
         )
         self.assertTrue(api_server.parse_policy_string(policy)["auto_close"])
@@ -84,6 +86,8 @@ class AutoClosePolicyTests(unittest.TestCase):
             "wifi": "wifi",
             "bt": "bt",
             "process": "process",
+            "network": "network",
+            "device": "device",
             "action": "deny",
             "hide": True,
             "auto_close": True,
@@ -91,10 +95,20 @@ class AutoClosePolicyTests(unittest.TestCase):
 
         policy = api_server.format_policy_string(payload)
         self.assertEqual(
-            "rule-1|X|X|wifi|bt|process|deny|true",
+            "rule-1|X|X|wifi|bt|process|network|device|deny|true",
             policy,
         )
         self.assertTrue(api_server.parse_policy_string(policy)["hide"])
+
+    def test_ten_field_policy_reads_network_and_device(self):
+        parsed = api_server.parse_policy_string(
+            "rule-1|X|X|wifi|bt|process|network|device|deny|true"
+        )
+
+        self.assertEqual("network", parsed["network"])
+        self.assertEqual("device", parsed["device"])
+        self.assertEqual("deny", parsed["action"])
+        self.assertTrue(parsed["hide"])
 
     def test_hide_is_not_a_standalone_action(self):
         self.assertNotIn("hide", api_server.VALID_ACTIONS)

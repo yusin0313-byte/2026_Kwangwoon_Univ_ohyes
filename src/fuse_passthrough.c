@@ -278,26 +278,96 @@ static int process_matches_context(const char *process_list) {
     return 0;
 }
 
+static int network_matches_context(const char *network_list) {
+    if (is_no_condition(network_list)) return 1;
+
+    Context *ctx = shm_read();
+    if (ctx == NULL) return 0;
+
+    char value[256];
+
+    if (ctx->GW.gw_mac[0] != '\0') {
+        snprintf(value, sizeof(value), "gw:%s", ctx->GW.gw_mac);
+        if (value_in_csv(network_list, value)) return 1;
+    }
+
+    if (ctx->GW.subnet[0] != '\0') {
+        snprintf(value, sizeof(value), "subnet:%s", ctx->GW.subnet);
+        if (value_in_csv(network_list, value)) return 1;
+    }
+
+    snprintf(value, sizeof(value), "vpn:%s", ctx->GW.tun0 ? "on" : "off");
+    if (value_in_csv(network_list, value)) return 1;
+
+    if (ctx->connected_Wifi.bssid[0] != '\0') {
+        snprintf(value, sizeof(value), "connected_wifi:%s", ctx->connected_Wifi.bssid);
+        if (value_in_csv(network_list, value)) return 1;
+    }
+
+    return 0;
+}
+
+static int device_matches_context(const char *device_list) {
+    if (is_no_condition(device_list)) return 1;
+
+    Context *ctx = shm_read();
+    if (ctx == NULL) return 0;
+
+    int count = ctx->Devices.count;
+    if (count > DEVICE_MAX) count = DEVICE_MAX;
+
+    for (int i = 0; i < count; i++) {
+        DeviceInfo *device = &ctx->Devices.list[i];
+        char value[512];
+        snprintf(value, sizeof(value), "device:%s:%s:%s:%s",
+                 device->subsystem,
+                 device->model,
+                 device->serial,
+                 device->name);
+        if (value_in_csv(device_list, value)) return 1;
+    }
+
+    return 0;
+}
+
 static int evaluate_policy_line(const char *policy_line, int current_hour, char *out_action) {
     char policy_buf[4096];
     snprintf(policy_buf, sizeof(policy_buf), "%s", policy_line);
 
     char *saveptr;
-    char *rule_id = strtok_r(policy_buf, "|", &saveptr);
-    char *start_str = strtok_r(NULL, "|", &saveptr);
-    char *end_str = strtok_r(NULL, "|", &saveptr);
-    char *fourth_str = strtok_r(NULL, "|", &saveptr);
-    char *fifth_str = strtok_r(NULL, "|", &saveptr);
-    char *sixth_str = strtok_r(NULL, "|", &saveptr);
-    char *seventh_str = strtok_r(NULL, "|", &saveptr);
-    char *eighth_str = strtok_r(NULL, "|", &saveptr);
+    char *parts[10] = {0};
+    int part_count = 0;
+    char *part = strtok_r(policy_buf, "|", &saveptr);
+    while (part != NULL && part_count < 10) {
+        parts[part_count++] = part;
+        part = strtok_r(NULL, "|", &saveptr);
+    }
+
+    char *rule_id = part_count > 0 ? parts[0] : NULL;
+    char *start_str = part_count > 1 ? parts[1] : NULL;
+    char *end_str = part_count > 2 ? parts[2] : NULL;
+    char *fourth_str = part_count > 3 ? parts[3] : NULL;
+    char *fifth_str = part_count > 4 ? parts[4] : NULL;
+    char *sixth_str = part_count > 5 ? parts[5] : NULL;
+    char *seventh_str = part_count > 6 ? parts[6] : NULL;
+    char *eighth_str = part_count > 7 ? parts[7] : NULL;
     char *wifi_str = "X";
     char *bt_str = "X";
     char *process_str = "X";
+    char *network_str = "X";
+    char *device_str = "X";
     char *action_str = NULL;
     char *option_str = NULL;
 
-    if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str && seventh_str) {
+    if (part_count >= 9 && rule_id && start_str && end_str) {
+        wifi_str = fourth_str;
+        bt_str = fifth_str;
+        process_str = sixth_str;
+        network_str = seventh_str;
+        device_str = eighth_str;
+        action_str = parts[8];
+        option_str = part_count >= 10 ? parts[9] : NULL;
+    } else if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str && seventh_str) {
         wifi_str = fourth_str;
         bt_str = fifth_str;
         if (eighth_str || (strcmp(seventh_str, "true") != 0 && strcmp(seventh_str, "false") != 0)) {
@@ -322,7 +392,9 @@ static int evaluate_policy_line(const char *policy_line, int current_hour, char 
         hour_matches_ranges(start_str, end_str, current_hour) &&
         wifi_matches_context(wifi_str) &&
         bt_matches_context(bt_str) &&
-        process_matches_context(process_str);
+        process_matches_context(process_str) &&
+        network_matches_context(network_str) &&
+        device_matches_context(device_str);
 
     if (!condition_matched) return 0;
 
@@ -364,7 +436,7 @@ static int evaluate_policy(const char *path, char *out_action) {
 
     // ====================================================================
     // 🛡️ [파이썬 포맷 파싱]
-    // 최신: rule_id | start_t[,start_t...] | end_t[,end_t...] | wifi[,wifi...] | bt[,bt...] | action | auto_close
+    // 최신: rule_id | start_t[,start_t...] | end_t[,end_t...] | wifi[,wifi...] | bt[,bt...] | process[,process...] | network[,network...] | device[,device...] | action | option
     // 구버전: rule_id | start_t | end_t | action
     // ====================================================================
     char policies_buf[4096];
