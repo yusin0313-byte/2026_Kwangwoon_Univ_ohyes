@@ -62,7 +62,7 @@ function App() {
     hidden_processes: []
   });
   const [policies, setPolicies] = useState([]);
-  const [scanPath, setScanPath] = useState("/tmp/fuse_mount");
+  const [scanPath, setScanPath] = useState("");
   const [showHiddenProcesses, setShowHiddenProcesses] = useState(false);
   const [loading, setLoading] = useState({ context: false, policies: false, submit: false, delete: "" });
   const [notice, setNotice] = useState(null);
@@ -221,6 +221,7 @@ function App() {
           <PolicyForm
             context={context}
             form={policyForm}
+            policyRoot={scanPath}
             loading={loading.submit}
             showHiddenProcesses={showHiddenProcesses}
             onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
@@ -374,7 +375,7 @@ function ContextList({ icon: Icon, title, items, emptyText, renderItem, action }
   );
 }
 
-function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onSubmit }) {
+function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onSubmit }) {
   const [isFileBrowserOpen, setIsFileBrowserOpen] = useState(false);
   const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
   const btOptions = useMemo(() => context.bt || [], [context.bt]);
@@ -393,23 +394,19 @@ function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHidde
       <SectionTitle icon={FileLock2} title="정책 주입/수정" subtitle="xattr user.cafs.policy 설정" />
       <form onSubmit={onSubmit} className="mt-5 space-y-4">
         <label className="block">
-          <span className="text-sm font-medium text-slate-300">대상 파일 경로</span>
-          <div className="mt-2 flex flex-col gap-2 sm:flex-row">
-            <input
-              value={form.target_file}
-              onChange={(event) => update("target_file", event.target.value)}
-              placeholder="/tmp/fuse_mount/secret.txt"
-              className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-            />
-            <button
-              type="button"
-              onClick={() => setIsFileBrowserOpen(true)}
-              className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-400/40 px-3 py-2.5 text-sm font-semibold text-sky-100 transition hover:bg-sky-400/10"
-            >
-              <FolderSearch className="h-4 w-4" />
-              서버 파일 선택
-            </button>
-          </div>
+          <span className="text-sm font-medium text-slate-300">대상 파일</span>
+          <button
+            type="button"
+            onClick={() => setIsFileBrowserOpen(true)}
+            disabled={!policyRoot}
+            className="mt-2 flex w-full items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-left text-sm text-white transition hover:border-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+            title={form.target_file || undefined}
+          >
+            <FolderSearch className="h-4 w-4 shrink-0 text-sky-300" />
+            <span className={form.target_file ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1 truncate text-slate-500"}>
+              {form.target_file || (policyRoot ? "서버에서 정책 대상 파일 선택" : "먼저 스캔 폴더를 선택하세요.")}
+            </span>
+          </button>
         </label>
         <TextInput label="정책 ID" value={form.rule_id} onChange={(value) => update("rule_id", value)} placeholder="night_hide" />
         <TimeRangeSelector
@@ -507,6 +504,9 @@ function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHidde
       </form>
       <ServerFileBrowserModal
         isOpen={isFileBrowserOpen}
+        mode="file"
+        initialPath={policyRoot}
+        lockToInitialPath
         onClose={() => setIsFileBrowserOpen(false)}
         onSelect={(file) => {
           update("target_file", file.absolute_path);
@@ -517,7 +517,14 @@ function PolicyForm({ context, form, loading, showHiddenProcesses, onToggleHidde
   );
 }
 
-function ServerFileBrowserModal({ isOpen, onClose, onSelect }) {
+function ServerFileBrowserModal({
+  isOpen,
+  mode = "file",
+  initialPath = "",
+  lockToInitialPath = false,
+  onClose,
+  onSelect
+}) {
   const [browserData, setBrowserData] = useState(null);
   const [currentBrowserPath, setCurrentBrowserPath] = useState("");
   const [selectedFile, setSelectedFile] = useState(null);
@@ -548,14 +555,14 @@ function ServerFileBrowserModal({ isOpen, onClose, onSelect }) {
 
   useEffect(() => {
     if (isOpen) {
-      loadPath("");
+      loadPath(initialPath || "");
     } else {
       setBrowserData(null);
       setCurrentBrowserPath("");
       setSelectedFile(null);
       setError("");
     }
-  }, [isOpen, loadPath]);
+  }, [initialPath, isOpen, loadPath]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -573,16 +580,29 @@ function ServerFileBrowserModal({ isOpen, onClose, onSelect }) {
   if (!isOpen) return null;
 
   const currentPath = browserData?.current_path || currentBrowserPath;
+  const currentAbsolutePath = browserData?.current_absolute_path || "";
   const parentPath = browserData?.parent_path;
   const items = browserData?.items || [];
+  const isDirectoryMode = mode === "directory";
+  const isAtSelectionRoot = Boolean(
+    lockToInitialPath &&
+    initialPath &&
+    currentAbsolutePath === initialPath
+  );
 
   const chooseFile = (file) => {
-    if (!file?.selectable) return;
+    if (isDirectoryMode || !file?.selectable) return;
     setSelectedFile(file);
   };
 
   const confirmSelection = () => {
-    if (selectedFile) {
+    if (isDirectoryMode && currentAbsolutePath) {
+      onSelect({
+        absolute_path: currentAbsolutePath,
+        path: currentPath,
+        type: "directory"
+      });
+    } else if (selectedFile) {
       onSelect(selectedFile);
     }
   };
@@ -598,7 +618,7 @@ function ServerFileBrowserModal({ isOpen, onClose, onSelect }) {
         <div className="flex items-center gap-3 border-b border-slate-700 px-5 py-4">
           <FolderSearch className="h-5 w-5 text-sky-200" />
           <div className="min-w-0">
-            <h2 className="font-bold text-white">서버 파일 선택</h2>
+            <h2 className="font-bold text-white">{isDirectoryMode ? "서버 폴더 선택" : "서버 파일 선택"}</h2>
             <p className="truncate text-sm text-slate-400">현재 위치: /{currentPath}</p>
           </div>
           <button
@@ -615,7 +635,7 @@ function ServerFileBrowserModal({ isOpen, onClose, onSelect }) {
             <button
               type="button"
               onClick={() => parentPath !== null && loadPath(parentPath || "")}
-              disabled={loading || parentPath === null || parentPath === undefined}
+              disabled={loading || parentPath === null || parentPath === undefined || isAtSelectionRoot}
               className="inline-flex items-center gap-2 rounded-md border border-slate-700 px-3 py-2 text-sm font-semibold text-slate-100 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <ChevronUp className="h-4 w-4" />
@@ -656,7 +676,13 @@ function ServerFileBrowserModal({ isOpen, onClose, onSelect }) {
                         type="button"
                         key={`${item.type}-${item.path}`}
                         onClick={() => (isDirectory ? setSelectedFile(null) : chooseFile(item))}
-                        onDoubleClick={() => (isDirectory ? loadPath(item.path) : onSelect(item))}
+                        onDoubleClick={() => {
+                          if (isDirectory) {
+                            loadPath(item.path);
+                          } else if (!isDirectoryMode) {
+                            onSelect(item);
+                          }
+                        }}
                         className={`grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 border-b border-slate-800 px-4 py-3 text-left text-sm transition last:border-b-0 hover:bg-slate-800/70 ${isSelected ? "bg-sky-500/15" : "bg-caafs-panel2/40"}`}
                       >
                         {isDirectory ? <Folder className="h-5 w-5 text-sky-200" /> : <File className="h-5 w-5 text-slate-300" />}
@@ -683,7 +709,10 @@ function ServerFileBrowserModal({ isOpen, onClose, onSelect }) {
           )}
 
           <div className="rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-2 text-sm text-slate-300">
-            선택한 파일: <span className="break-all text-sky-100">{selectedFile?.absolute_path || "-"}</span>
+            {isDirectoryMode ? "선택할 폴더" : "선택한 파일"}:{" "}
+            <span className="break-all text-sky-100">
+              {isDirectoryMode ? currentAbsolutePath || "-" : selectedFile?.absolute_path || "-"}
+            </span>
           </div>
         </div>
 
@@ -698,11 +727,11 @@ function ServerFileBrowserModal({ isOpen, onClose, onSelect }) {
           <button
             type="button"
             onClick={confirmSelection}
-            disabled={!selectedFile}
+            disabled={isDirectoryMode ? !currentAbsolutePath : !selectedFile}
             className="inline-flex items-center gap-2 rounded-lg bg-sky-400 px-4 py-2 text-sm font-bold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Check className="h-4 w-4" />
-            파일 선택
+            {isDirectoryMode ? "현재 폴더 선택" : "파일 선택"}
           </button>
         </div>
       </div>
@@ -711,20 +740,24 @@ function ServerFileBrowserModal({ isOpen, onClose, onSelect }) {
 }
 
 function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, onEdit, onDelete }) {
+  const [isFolderBrowserOpen, setIsFolderBrowserOpen] = useState(false);
+
   return (
     <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
         <SectionTitle icon={Database} title="정책 스캔 및 관리" subtitle="폴더 내 파일별 xattr 정책 조회" />
         <div className="flex w-full flex-col gap-2 sm:flex-row lg:max-w-2xl">
-          <input
-            value={scanPath}
-            onChange={(event) => onScanPathChange(event.target.value)}
-            className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-            placeholder="/tmp/fuse_mount"
-          />
+          <button
+            type="button"
+            onClick={() => setIsFolderBrowserOpen(true)}
+            className="min-w-0 flex-1 truncate rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-left text-sm text-white transition hover:border-sky-400"
+            title={scanPath || undefined}
+          >
+            {scanPath || <span className="text-slate-500">서버에서 스캔 폴더 선택</span>}
+          </button>
           <button
             onClick={onScan}
-            disabled={loading.policies}
+            disabled={loading.policies || !scanPath}
             className="inline-flex items-center justify-center gap-2 rounded-lg bg-sky-500 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {loading.policies ? <Loader2 className="h-4 w-4 animate-spin" /> : <FolderSearch className="h-4 w-4" />}
@@ -753,7 +786,7 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
               {policies.length === 0 ? (
                 <tr>
                   <td colSpan="9" className="px-4 py-10 text-center text-slate-400">
-                    표시할 정책이 없습니다. 폴더 경로를 입력하고 스캔하세요.
+                    표시할 정책이 없습니다. 서버 폴더를 선택하고 스캔하세요.
                   </td>
                 </tr>
               ) : (
@@ -800,6 +833,16 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
           </table>
         </div>
       </div>
+      <ServerFileBrowserModal
+        isOpen={isFolderBrowserOpen}
+        mode="directory"
+        initialPath={scanPath}
+        onClose={() => setIsFolderBrowserOpen(false)}
+        onSelect={(folder) => {
+          onScanPathChange(folder.absolute_path);
+          setIsFolderBrowserOpen(false);
+        }}
+      />
     </section>
   );
 }

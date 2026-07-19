@@ -157,5 +157,38 @@ class RuleIdUniquenessTests(unittest.TestCase):
             )
 
 
+class ServerFileBrowserTests(unittest.TestCase):
+    def test_configured_root_is_used(self):
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.dict(
+                os.environ,
+                {api_server.FILE_BROWSER_ROOT_ENV: root},
+            ):
+                self.assertEqual(
+                    str(Path(root).resolve()),
+                    api_server.get_file_browser_root(),
+                )
+
+    def test_path_outside_browser_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "root"
+            root.mkdir()
+            outside = Path(parent) / "outside"
+            outside.mkdir()
+
+            with self.assertRaises(ValueError):
+                api_server.resolve_safe_browser_path(outside, str(root))
+
+    def test_directory_entry_exposes_absolute_path_for_selection(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "folder"
+            folder.mkdir()
+
+            entry = api_server.serialize_file_entry(folder, str(Path(root).resolve()))
+
+            self.assertEqual("directory", entry["type"])
+            self.assertEqual(str(folder.resolve()), entry["absolute_path"])
+
+
 if __name__ == "__main__":
     unittest.main()
