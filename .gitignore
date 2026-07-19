@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 node_modules/
+src/frontend/dist/
 # Build outputs
 *.o
 caafs_daemon

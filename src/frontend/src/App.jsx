@@ -10,9 +10,11 @@ import {
   FileLock2,
   Folder,
   FolderSearch,
+  HardDrive,
   Eye,
   EyeOff,
   Loader2,
+  Network,
   Pencil,
   RefreshCw,
   ShieldCheck,
@@ -59,7 +61,11 @@ function App() {
     process: [],
     all_processes: [],
     visible_processes: [],
-    hidden_processes: []
+    hidden_processes: [],
+    connected_wifi: null,
+    connected_bt: [],
+    gateway: null,
+    devices: []
   });
   const [policies, setPolicies] = useState([]);
   const [scanPath, setScanPath] = useState("");
@@ -107,7 +113,11 @@ function App() {
         process: data.process || [],
         all_processes: data.all_processes || data.process || [],
         visible_processes: data.visible_processes || data.process || [],
-        hidden_processes: data.hidden_processes || []
+        hidden_processes: data.hidden_processes || [],
+        connected_wifi: data.connected_wifi || null,
+        connected_bt: data.connected_bt || [],
+        gateway: data.gateway || null,
+        devices: data.devices || []
       });
     } catch (error) {
       showNotice("error", `문맥 정보를 불러오지 못했습니다. Flask 서버와 CAAFS 데몬을 확인하세요. (${error.message})`);
@@ -280,6 +290,11 @@ function Notice({ type, message }) {
 function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHiddenProcesses }) {
   const wifiList = context.wifi || [];
   const btList = context.bt || [];
+  const connectedWifi = context.connected_wifi || null;
+  const gatewayList = context.gateway || connectedWifi
+    ? [{ ...(context.gateway || {}), connected_wifi: connectedWifi }]
+    : [];
+  const deviceList = context.devices || [];
   const visibleProcesses = context.visible_processes || context.process || [];
   const hiddenProcesses = context.hidden_processes || [];
   const processList = showHiddenProcesses
@@ -289,7 +304,7 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
   return (
     <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
       <SectionTitle icon={Activity} title="실시간 문맥 대시보드" subtitle="10초 간격 자동 갱신" loading={loading} />
-      <div className="mt-5 grid gap-4 xl:grid-cols-3">
+      <div className="mt-5 grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
         <ContextList
           icon={Wifi}
           title="Wi-Fi"
@@ -314,6 +329,36 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
               {item.name && <p className="mt-1 text-xs text-slate-400">{item.mac}</p>}
               <p className="mt-2 text-sm text-sky-200">RSSI {item.rssi}</p>
               <p className="mt-1 text-xs text-slate-400">Last seen {item.last_seen}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={Network}
+          title="Network"
+          emptyText="감지된 망 정보가 없습니다."
+          items={gatewayList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.connected_wifi?.ssid || "Gateway"}</p>
+              {item.connected_wifi?.bssid && <p className="mt-1 text-xs text-slate-400">Wi-Fi {item.connected_wifi.bssid}</p>}
+              <p className="mt-2 text-sm text-sky-200">Gateway MAC {item.gw_mac || "none"}</p>
+              <p className="mt-1 text-xs text-slate-400">Subnet {item.subnet || "none"}</p>
+              <p className="mt-1 text-xs text-slate-400">VPN {item.tun0 ? "on" : "off"}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={HardDrive}
+          title="Devices"
+          emptyText="감지된 장치가 없습니다."
+          items={deviceList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.name || item.model || "Unknown Device"}</p>
+              <p className="mt-1 text-xs text-slate-400">{item.subsystem || "unknown"}</p>
+              <p className="mt-2 text-sm text-sky-200">{item.model || "No model"}</p>
+              <p className="mt-1 break-all text-xs text-slate-400">Serial {item.serial || "none"}</p>
+              {item.connected_at ? <p className="mt-1 text-xs text-slate-400">Connected {formatModifiedAt(item.connected_at)}</p> : null}
             </>
           )}
         />
