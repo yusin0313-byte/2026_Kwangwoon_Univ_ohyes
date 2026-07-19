@@ -11,6 +11,8 @@
 /*=============================== BT ===============================*/
 
 #define MAX_BT_DEVICE 20
+#define MAX_CONNECTED_BT 8
+#define MAX_BT_SHOW 10
 #define BT_NAME_SIZE 248
 #define EXPIRE_SEC 60
 #define RSSI_THRESHOLD -80
@@ -42,6 +44,35 @@ typedef struct
     Wifi connected_Wifi;
 } WifiContext;
 
+/*=============================== GATEWAY ===============================*/
+
+typedef struct
+{
+    char gw_mac[24];
+    char subnet[64];
+    int tun0;
+} Gateway;
+
+/*=============================== DEVICE ===============================*/
+
+#define DEVICE_MAX 64
+#define MAX_DEV_SHOW 12
+
+typedef struct
+{
+    char subsystem[16];
+    char name[64];
+    char model[64];
+    char serial[64];
+    time_t connected_at;
+} DeviceInfo;
+
+typedef struct
+{
+    DeviceInfo list[DEVICE_MAX];
+    int count;
+} DeviceTable;
+
 /*=============================== PROCESS ===============================*/
 
 #define MAX_PROCESS_CONTEXT 256
@@ -71,9 +102,18 @@ typedef struct
     ProcessInfo list[MAX_PROCESS_CONTEXT];
 } ProcessSharedContext;
 
-/*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
+/*=============================== SOCKET CONTEXT ===============================*/
 
-typedef enum { BT, WIFI, PROCESS } DetectorType;
+typedef enum
+{
+    BT,
+    CONNECTED_BT,
+    WIFI,
+    CONNECTED_WIFI,
+    GATEWAY,
+    DEVICE,
+    PROCESS
+} DetectorType;
 
 typedef struct
 {
@@ -81,8 +121,12 @@ typedef struct
     union
     {
         BTDevice bt[MAX_BT_DEVICE];
+        BTDevice connected_bt[MAX_CONNECTED_BT];
         Wifi Wifis[WIFI_SCAN_MAX];
         WifiContext wifi_context;
+        Wifi connected_Wifi;
+        Gateway GW;
+        DeviceTable Devices;
         ProcessContext process;
     } data;
 } DGRAM_Event;
@@ -91,9 +135,11 @@ typedef struct
 typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
+    BTDevice connected_bt[MAX_CONNECTED_BT];
     Wifi Wifis[WIFI_CONTEXT_NEEDED];
     Wifi connected_Wifi;
-
+    Gateway GW;
+    DeviceTable Devices;
     ProcessSharedContext process;
 } Context;
 

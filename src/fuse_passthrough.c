@@ -37,10 +37,19 @@ void print_context(Context* ctx) {
         if (ctx->bt[i].rssi == 0) break;
         printf("[BT] MAC: %s, RSSI: %d\n", ctx->bt[i].mac, ctx->bt[i].rssi);
     }
-    for (int i = 0; i < WIFI_SCAN_MAX; i++) {
+    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
         if (ctx->Wifis[i].signal == 0) break;
         printf("[WIFI] BSSID: %s, Signal: %d, SSID: %s\n",
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
+    }
+    if (ctx->connected_Wifi.bssid[0] != '\0') {
+        printf("[CONN WIFI] BSSID: %s, SSID: %s\n",
+               ctx->connected_Wifi.bssid, ctx->connected_Wifi.ssid);
+    }
+    for (int i = 0; i < MAX_CONNECTED_BT; i++) {
+        if (ctx->connected_bt[i].mac[0] == '\0') break;
+        printf("[CONN BT] %s [%s]\n",
+               ctx->connected_bt[i].name, ctx->connected_bt[i].mac);
     }
 }
 

@@ -10,9 +10,11 @@ from flask_cors import CORS
 
 # --- C header-compatible constants ---
 MAX_BT_DEVICE = 20
+MAX_CONNECTED_BT = 8
 BT_NAME_SIZE = 248
 WIFI_SCAN_MAX = 32
 WIFI_CONTEXT_NEEDED = 5
+DEVICE_MAX = 64
 MAX_PROCESS_CONTEXT = 256
 PROCESS_NAME_SIZE = 128
 PROCESS_PATH_SIZE = 256
@@ -99,6 +101,31 @@ class Wifi(ctypes.Structure):
     ]
 
 
+class Gateway(ctypes.Structure):
+    _fields_ = [
+        ("gw_mac", ctypes.c_char * 24),
+        ("subnet", ctypes.c_char * 64),
+        ("tun0", ctypes.c_int)
+    ]
+
+
+class DeviceInfo(ctypes.Structure):
+    _fields_ = [
+        ("subsystem", ctypes.c_char * 16),
+        ("name", ctypes.c_char * 64),
+        ("model", ctypes.c_char * 64),
+        ("serial", ctypes.c_char * 64),
+        ("connected_at", ctypes.c_long)
+    ]
+
+
+class DeviceTable(ctypes.Structure):
+    _fields_ = [
+        ("list", DeviceInfo * DEVICE_MAX),
+        ("count", ctypes.c_int)
+    ]
+
+
 class ProcessInfo(ctypes.Structure):
     _fields_ = [
         ("pid", ctypes.c_int),
@@ -117,8 +144,11 @@ class ProcessSharedContext(ctypes.Structure):
 class Context(ctypes.Structure):
     _fields_ = [
         ("bt", BTDevice * MAX_BT_DEVICE),
+        ("connected_bt", BTDevice * MAX_CONNECTED_BT),
         ("Wifis", Wifi * WIFI_CONTEXT_NEEDED),
         ("connected_Wifi", Wifi),
+        ("GW", Gateway),
+        ("Devices", DeviceTable),
         ("process", ProcessSharedContext)
     ]
 
@@ -145,7 +175,10 @@ def get_current_context():
                 "all_processes": [],
                 "visible_processes": [],
                 "hidden_processes": [],
-                "connected_wifi": None
+                "connected_wifi": None,
+                "connected_bt": [],
+                "gateway": None,
+                "devices": []
             }
 
             for w in ctx.Wifis:
@@ -167,12 +200,43 @@ def get_current_context():
                     "last_seen": b.last_seen
                 })
 
+            for b in ctx.connected_bt:
+                mac = decode_c_string(b.mac)
+                if not mac:
+                    continue
+                result["connected_bt"].append({
+                    "mac": mac,
+                    "name": decode_c_string(b.name),
+                    "rssi": b.rssi,
+                    "last_seen": b.last_seen
+                })
+
             if ctx.connected_Wifi.signal != 0:
                 result["connected_wifi"] = {
                     "bssid": decode_c_string(ctx.connected_Wifi.bssid),
                     "ssid": decode_c_string(ctx.connected_Wifi.ssid),
                     "signal": ctx.connected_Wifi.signal
                 }
+
+            gateway_mac = decode_c_string(ctx.GW.gw_mac)
+            gateway_subnet = decode_c_string(ctx.GW.subnet)
+            if gateway_mac or gateway_subnet or ctx.GW.tun0:
+                result["gateway"] = {
+                    "gw_mac": gateway_mac,
+                    "subnet": gateway_subnet,
+                    "tun0": ctx.GW.tun0
+                }
+
+            device_count = min(ctx.Devices.count, DEVICE_MAX)
+            for index in range(device_count):
+                device = ctx.Devices.list[index]
+                result["devices"].append({
+                    "subsystem": decode_c_string(device.subsystem),
+                    "name": decode_c_string(device.name),
+                    "model": decode_c_string(device.model),
+                    "serial": decode_c_string(device.serial),
+                    "connected_at": device.connected_at
+                })
 
             process_count = min(ctx.process.count, MAX_PROCESS_CONTEXT)
             for index in range(process_count):
