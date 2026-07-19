@@ -1,0 +1,44 @@
+./test.sh
+
+?�당 경로 만들?�서
+caafs_refresh.py ?�고
+?�틸?�스 껏다 ?�기
+마운???�치 ?�어가???�로고침 ?�나 ?�인?�기
+
+user@user-virtual-machine:~/.local/share/nautilus-python/extensions$ nautilus -q
+user@user-virtual-machine:~/.local/share/nautilus-python/extensions$ nautilus
+[caafs] get_widget: file:///home/user
+Nautilus-Share-Message: 19:33:21.394: Called "net usershare info" but it failed: ?�위 ?�로?�스 ?�net?�을(�? ?�행?�기 ?�패 (No such file or directory)
+[caafs] get_widget: other-locations:///
+[caafs] get_widget: file:///
+[caafs] get_widget: file:///tmp
+[caafs] get_widget: file:///tmp/fuse_mount
+[caafs] get_widget: file:///tmp/fuse_mount
+[caafs] get_widget: file:///tmp/fuse_mount
+[caafs] get_widget: file:///tmp/fuse_mount
+[caafs] get_widget: file:///tmp/fuse_mount
+[caafs] get_widget: file:///tmp/fuse_mount
+[caafs] get_widget: file:///tmp/fuse_mount
+
+
+�?줘서 ?�로고침?�나 ?�인?�기
+user@user-virtual-machine:~$ echo -n r | nc -uU /tmp/caafs.sock
+^C
+user@user-virtual-machine:~$ nautilus -q
+user@user-virtual-machine:~$ echo -n r | nc -uU /tmp/caafs.sock
+^C
+user@user-virtual-machine:~$ nautilus -q
+user@user-virtual-machine:~$ echo -n r | nc -uU /tmp/caafs.sock
+^[[A^[[A^[[B^C
+user@user-virtual-machine:~$ echo -n r | nc -uU /tmp/caafs.sock
+^C
+user@user-virtual-machine:~$ echo -n r | nc -uU /tmp/caafs.sock
+^C
+user@user-virtual-machine:~$ echo -n r | nc -uU /tmp/caafs.sock
+^C
+user@user-virtual-machine:~$ echo -n r | nc -uU /tmp/caafs.sock
+^C
+user@user-virtual-machine:~$ echo -n r | nc -uU /tmp/caafs.sock
+^C
+user@user-virtual-machine:~$ nautilus -q
+user@user-virtual-machine:~$
