@@ -19,6 +19,9 @@ PROCESS_BATCH_SIZE = 32
 PROCESS_NAME_SIZE = 128
 PROCESS_PATH_SIZE = 256
 
+DEVICE_MAX = 64
+MAX_DEV_SHOW = 12
+
 SHM_NAME = "/caafs_context"
 SEM_NAME = "/caafs_sema"
 
@@ -42,6 +45,12 @@ class Wifi(ctypes.Structure):
         ("ssid", ctypes.c_char * 33)
     ]
 
+class Gateway(ctypes.Structure):
+    _fields_ = [
+        ("gw_mac", ctypes.c_char * 24),
+        ("subnet", ctypes.c_char * 64),
+        ("tun0", ctypes.c_int)
+    ]
 
 class ProcessInfo(ctypes.Structure):
     _fields_ = [
@@ -58,12 +67,32 @@ class ProcessSharedContext(ctypes.Structure):
     ]
 
 
+
+class DeviceInfo(ctypes.Structure):
+    _fields_ = [
+        ("subsystem", ctypes.c_char * 16),
+        ("name", ctypes.c_char * 64),
+        ("model", ctypes.c_char * 64),
+        ("serial", ctypes.c_char * 64),
+        ("connected_at", ctypes.c_long)
+    ]
+
+
+class DeviceTable(ctypes.Structure):
+    _fields_ = [
+        ("list", DeviceInfo * DEVICE_MAX),
+        ("count", ctypes.c_int)
+    ]
+
+
 class Context(ctypes.Structure):
     _fields_ = [
         ("bt", BTDevice * MAX_BT_DEVICE),
         ("Wifis", Wifi * WIFI_CONTEXT_NEEDED),
         ("connected_Wifi", Wifi),
-        ("process", ProcessSharedContext)
+        ("process", ProcessSharedContext),
+        ("GW", Gateway),
+        ("Devices", DeviceTable)
     ]
 
 
@@ -172,7 +201,12 @@ def get_current_context():
                 {"pid": 1201, "name": "firefox", "path": "/usr/lib/firefox/firefox"},
                 {"pid": 1550, "name": "code", "path": "/usr/share/code/code"},
                 {"pid": 1888, "name": "gedit", "path": "/usr/bin/gedit"}
-            ]
+            ],
+        "gateway": {
+        "gw_mac": "00:50:56:e0:9d:f7",
+        "subnet": "192.168.28.129/24",
+        "tun0": 0
+        }
         }
 
     sem = None
@@ -198,7 +232,9 @@ def get_current_context():
                 "wifi": [],
                 "bt": [],
                 "connected_wifi": None,
-                "process": []
+                "process": [],
+                "gateway": None,
+                "devices": []
             }
 
             # 1. 주변 Wi-Fi 데이터 추출
@@ -232,7 +268,7 @@ def get_current_context():
                 }
 
             # 4. 실행 중인 프로그램 데이터 추출
-            process_count = min(ctx.process.count, MAX_PROCESS_CONTEXT)
+            process_count = max(0, min(ctx.process.count, MAX_PROCESS_CONTEXT))
 
             for i in range(process_count):
                 p = ctx.process.list[i]
@@ -247,6 +283,35 @@ def get_current_context():
                     "pid": p.pid,
                     "name": name,
                     "path": path
+                })
+
+            # 5. Gateway 데이터 추출
+            result["gateway"] = {
+                "gw_mac": decode_c_string(ctx.GW.gw_mac),
+                "subnet": decode_c_string(ctx.GW.subnet),
+                "tun0": ctx.GW.tun0
+            }
+
+            # 6. 연결 장치 데이터 추출
+            device_count = max(0, min(ctx.Devices.count, DEVICE_MAX))
+
+            for i in range(device_count):
+                d = ctx.Devices.list[i]
+
+                subsystem = decode_c_string(d.subsystem)
+                name = decode_c_string(d.name)
+                model = decode_c_string(d.model)
+                serial = decode_c_string(d.serial)
+
+                if not subsystem and not name and not model and not serial:
+                    continue
+
+                result["devices"].append({
+                    "subsystem": subsystem,
+                    "name": name,
+                    "model": model,
+                    "serial": serial,
+                    "connected_at": d.connected_at
                 })
 
             return result
@@ -278,7 +343,7 @@ class LightweightMVPConfigurator:
         self.xattr_key = "user.cafs.policy"
 
     def apply_policy_to_file(self):
-        """지정한 단일 파일에 시간/Wi-Fi/BT/실행 프로그램 정책 주입"""
+        """지정한 단일 파일에 시간/Wi-Fi/BT/Process/Gateway/Device 정책 주입"""
 
         self.console.print(
             Panel.fit(
@@ -333,7 +398,7 @@ class LightweightMVPConfigurator:
         )
 
         self.console.print(
-            "[dim]C 데몬의 공유 메모리에서 Wi-Fi, BT, 실행 프로그램 정보를 읽어옵니다...[/dim]"
+            "[dim]C 데몬의 공유 메모리에서 Wi-Fi, BT, 실행 프로그램, 망, 장치 정보를 읽어옵니다...[/dim]"
         )
 
         context_data = get_current_context()
@@ -431,9 +496,133 @@ class LightweightMVPConfigurator:
 
             break
 
-        # 5. 액션 설정
+        # 5. Gateway / Network 선택
         self.console.print(
-            "\n[bold red]--- 4. 집행 액션(Action) 설정 ---[/bold red]"
+            "\n[bold cyan]--- 3. 망 문맥(Gateway Context) 설정 ---[/bold cyan]"
+        )
+
+        gateway_val = "X"
+        subnet_val = "X"
+        tun_val = "X"
+
+        if "error" not in context_data:
+            gateway = context_data.get("gateway")
+
+            if gateway:
+                gateway_choices = [
+                    Choice(
+                        value="X",
+                        name="조건 없음 (적용 안 함)"
+                    ),
+                    Choice(
+                        value="gateway",
+                        name=(
+                            f"현재 게이트웨이 MAC 사용: "
+                            f"{gateway['gw_mac']}"
+                        )
+                    ),
+                    Choice(
+                        value="subnet",
+                        name=(
+                            f"현재 IP/프리픽스 사용: "
+                            f"{gateway['subnet']}"
+                        )
+                    ),
+                    Choice(
+                        value="tun",
+                        name=(
+                            f"현재 VPN 상태 사용: "
+                            f"{gateway['tun0']}"
+                        )
+                    ),
+                    Choice(
+                        value="all",
+                        name=(
+                            f"현재 망 정보 전체 사용 "
+                            f"(GW: {gateway['gw_mac']}, "
+                            f"Subnet: {gateway['subnet']}, "
+                            f"VPN: {gateway['tun0']})"
+                        )
+                    )
+                ]
+
+                network_choice = inquirer.select(
+                    message="정책 조건으로 사용할 망 문맥을 선택하세요:",
+                    choices=gateway_choices
+                ).execute()
+
+                if network_choice == "gateway":
+                    gateway_val = gateway["gw_mac"]
+
+                elif network_choice == "subnet":
+                    subnet_val = gateway["subnet"]
+
+                elif network_choice == "tun":
+                    tun_val = str(gateway["tun0"])
+
+                elif network_choice == "all":
+                    gateway_val = gateway["gw_mac"]
+                    subnet_val = gateway["subnet"]
+                    tun_val = str(gateway["tun0"])
+
+            else:
+                self.console.print(
+                    "[yellow]현재 Gateway 정보가 없습니다.[/yellow]"
+                )
+
+        # 6. 연결 장치 선택
+        self.console.print(
+            "\n[bold green]--- 5. 장치 문맥(Device Context) 설정 ---[/bold green]"
+        )
+
+        device_val = "X"
+        device_choices = [
+            Choice(value="X", name="조건 없음 (적용 안 함)")
+        ]
+
+        if "error" not in context_data:
+            seen_devices = set()
+
+            for d in context_data.get("devices", []):
+                serial = d["serial"]
+                subsystem = d["subsystem"]
+                name = d["name"]
+                model = d["model"]
+
+                if serial and serial.upper() != "NULL":
+                    value = f"serial={serial}"
+                else:
+                    value = (
+                        f"subsystem={subsystem};"
+                        f"name={name};"
+                        f"model={model}"
+                    )
+
+                if value in seen_devices:
+                    continue
+
+                seen_devices.add(value)
+
+                device_choices.append(
+                    Choice(
+                        value=value,
+                        name=(
+                            f"[Device] {name or '(이름 없음)'} "
+                            f"/ subsystem: {subsystem or '-'} "
+                            f"/ model: {model or '-'} "
+                            f"/ serial: {serial or '-'}"
+                        )
+                    )
+                )
+
+        device_val = inquirer.select(
+            message="정책 조건으로 사용할 연결 장치를 선택하세요:",
+            choices=device_choices
+        ).execute()
+
+        # 7. 액션 설정
+        self.console.print(
+            "\n[bold red]--- 6. 집행 액션(Action) 설정 ---[/bold red]"
         )
 
         action_val = inquirer.select(
@@ -462,14 +651,18 @@ class LightweightMVPConfigurator:
             ]
         ).execute()
 
-        # 7단계 정책 형식
-        # rule_id|start|end|wifi|bt|process_path|action
+        # 11단계 정책 형식
+        # rule_id|start|end|wifi|bt|gateway|subnet|tun|device|process_path|action
         policy_string = (
             f"{rule_id}|"
             f"{start_t}|"
             f"{end_t}|"
             f"{wifi_val}|"
             f"{bt_val}|"
+            f"{gateway_val}|"
+            f"{subnet_val}|"
+            f"{tun_val}|"
+            f"{device_val}|"
             f"{process_val}|"
             f"{action_val}"
         )
@@ -523,6 +716,10 @@ class LightweightMVPConfigurator:
         table.add_column("Time", style="green")
         table.add_column("Wi-Fi BSSID", style="blue")
         table.add_column("BT MAC", style="yellow")
+        table.add_column("Gateway MAC", style="cyan")
+        table.add_column("Subnet", style="blue")
+        table.add_column("VPN", style="yellow")
+        table.add_column("Device", style="green")
         table.add_column("Process Path", style="magenta")
         table.add_column("Action", style="red")
 
@@ -543,8 +740,79 @@ class LightweightMVPConfigurator:
                 policy_string = xattr_bytes.decode("utf-8")
                 parts = policy_string.split("|")
 
-                # 최신 7단계 규격
-                if len(parts) == 7:
+                # 최신 11단계 정책 형식
+                if len(parts) == 11:
+                    (
+                        rule_id,
+                        start_t,
+                        end_t,
+                        wifi,
+                        bt,
+                        gateway,
+                        subnet,
+                        tun,
+                        device,
+                        process_path,
+                        action
+                    ) = parts
+
+                    time_str = (
+                        f"{start_t}시 ~ {end_t}시"
+                        if start_t != "X"
+                        else "조건 없음"
+                    )
+
+                    table.add_row(
+                        item,
+                        rule_id,
+                        time_str,
+                        wifi if wifi != "X" else "-",
+                        bt if bt != "X" else "-",
+                        gateway if gateway != "X" else "-",
+                        subnet if subnet != "X" else "-",
+                        tun if tun != "X" else "-",
+                        device if device != "X" else "-",
+                        process_path if process_path != "X" else "-",
+                        action
+                    )
+
+                # 기존 10단계 정책 형식
+                elif len(parts) == 10:
+                    (
+                        rule_id,
+                        start_t,
+                        end_t,
+                        wifi,
+                        bt,
+                        gateway,
+                        subnet,
+                        tun,
+                        process_path,
+                        action
+                    ) = parts
+
+                    time_str = (
+                        f"{start_t}시 ~ {end_t}시"
+                        if start_t != "X"
+                        else "조건 없음"
+                    )
+
+                    table.add_row(
+                        item,
+                        rule_id,
+                        time_str,
+                        wifi if wifi != "X" else "-",
+                        bt if bt != "X" else "-",
+                        gateway if gateway != "X" else "-",
+                        subnet if subnet != "X" else "-",
+                        tun if tun != "X" else "-",
+                        "[dim]old format[/dim]",
+                        process_path if process_path != "X" else "-",
+                        action
+                    )
+
+                # 기존 7단계 정책 형식
+                elif len(parts) == 7:
                     (
                         rule_id,
                         start_t,
@@ -561,34 +829,22 @@ class LightweightMVPConfigurator:
                         else "조건 없음"
                     )
 
-                    wifi_str = wifi if wifi != "X" else "-"
-                    bt_str = bt if bt != "X" else "-"
-                    process_str = (
-                        process_path
-                        if process_path != "X"
-                        else "-"
-                    )
-
                     table.add_row(
                         item,
                         rule_id,
                         time_str,
-                        wifi_str,
-                        bt_str,
-                        process_str,
+                        wifi if wifi != "X" else "-",
+                        bt if bt != "X" else "-",
+                        "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
+                        process_path if process_path != "X" else "-",
                         action
                     )
 
-                # 이전 6단계 규격 호환
                 elif len(parts) == 6:
-                    (
-                        rule_id,
-                        start_t,
-                        end_t,
-                        wifi,
-                        bt,
-                        action
-                    ) = parts
+                    rule_id, start_t, end_t, wifi, bt, action = parts
 
                     time_str = (
                         f"{start_t}시 ~ {end_t}시"
@@ -603,10 +859,13 @@ class LightweightMVPConfigurator:
                         wifi if wifi != "X" else "-",
                         bt if bt != "X" else "-",
                         "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
                         action
                     )
 
-                # 더 이전 4단계 규격 호환
                 elif len(parts) == 4:
                     rule_id, start_t, end_t, action = parts
 
@@ -623,6 +882,10 @@ class LightweightMVPConfigurator:
                         "[dim]old format[/dim]",
                         "[dim]old format[/dim]",
                         "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
+                        "[dim]old format[/dim]",
                         action
                     )
 
@@ -631,6 +894,10 @@ class LightweightMVPConfigurator:
                         item,
                         "[red]형식 오류[/red]",
                         policy_string,
+                        "-",
+                        "-",
+                        "-",
+                        "-",
                         "-",
                         "-",
                         "-",
@@ -695,7 +962,7 @@ class LightweightMVPConfigurator:
             choice = inquirer.select(
                 message="CAAFS Policy Configurator",
                 choices=[
-                    "1. 개별 파일 정책 주입 (Wi-Fi/BT/Process 통합)",
+                    "1. 개별 파일 정책 주입 (Wi-Fi/BT/Process/Gateway/Device 통합)",
                     "2. 폴더 내 파일 현황 스캔",
                     "3. 개별 파일 정책 삭제",
                     "4. 종료"

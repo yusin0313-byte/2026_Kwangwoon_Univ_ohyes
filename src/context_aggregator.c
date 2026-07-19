@@ -79,6 +79,27 @@ void shm_update_bt(BTDevice* new_context_bt)
     refresh();
 }
 
+void shm_update_connected_bt(BTDevice* new_connected_bt)
+{
+    sem_wait(shm_sema);
+
+    memset(curr_context->connected_bt, 0, sizeof(curr_context->connected_bt));
+    memcpy(curr_context->connected_bt, new_connected_bt, sizeof(BTDevice) * MAX_CONNECTED_BT);
+
+    mvprintw(2 + MAX_BT_DEVICE, 0, "=============== CONNECTED BT ===============");
+    for (int i = 0; i < MAX_CONNECTED_BT; i++)
+    {
+        if (curr_context->connected_bt[i].mac[0] == '\0') break;
+        mvprintw(3 + MAX_BT_DEVICE + i, 0,
+                 "MAC: %s, NAME: %s",
+                 curr_context->connected_bt[i].mac,
+                 curr_context->connected_bt[i].name);
+    }
+
+    sem_post(shm_sema);
+    refresh();
+}
+
 void shm_update_wifi(Wifi* new_context_wifi, Wifi* connected_wifi)
 {
     sem_wait(shm_sema);
@@ -103,6 +124,71 @@ void shm_update_wifi(Wifi* new_context_wifi, Wifi* connected_wifi)
     }
 
     mvprintw(3 + MAX_BT_DEVICE * 2, 0, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
+
+    sem_post(shm_sema);
+    refresh();
+}
+
+void shm_update_connected_wifi(Wifi* connected_wifi)
+{
+    sem_wait(shm_sema);
+
+    memset(&curr_context->connected_Wifi, 0, sizeof(curr_context->connected_Wifi));
+    if (connected_wifi != NULL)
+    {
+        memcpy(&curr_context->connected_Wifi, connected_wifi, sizeof(Wifi));
+    }
+
+    mvprintw(3 + MAX_BT_DEVICE * 2 + 1, 0, "=============== CONNECTED WIFI ===============");
+    if (curr_context->connected_Wifi.bssid[0] == '\0')
+    {
+        mvprintw(3 + MAX_BT_DEVICE * 2 + 2, 0, "(not connected)");
+    }
+    else
+    {
+        mvprintw(3 + MAX_BT_DEVICE * 2 + 2, 0,
+                 "BSSID: %s, SSID: %s",
+                 curr_context->connected_Wifi.bssid,
+                 curr_context->connected_Wifi.ssid);
+    }
+
+    sem_post(shm_sema);
+    refresh();
+}
+
+void shm_update_gateway(Gateway* gateway)
+{
+    sem_wait(shm_sema);
+
+    memcpy(&curr_context->GW, gateway, sizeof(Gateway));
+    mvprintw(3 + MAX_BT_DEVICE * 2 + 4, 0,
+             "Gateway MAC: %s, subnet: %s, vpn: %d",
+             curr_context->GW.gw_mac,
+             curr_context->GW.subnet,
+             curr_context->GW.tun0);
+
+    sem_post(shm_sema);
+    refresh();
+}
+
+void shm_update_device(DeviceTable* devices)
+{
+    sem_wait(shm_sema);
+
+    memcpy(&curr_context->Devices, devices, sizeof(DeviceTable));
+    mvprintw(3 + MAX_BT_DEVICE * 2 + 6, 0,
+             "=============== DEVICE (%d) ===============",
+             curr_context->Devices.count);
+
+    for (int i = 0; i < curr_context->Devices.count && i < MAX_DEV_SHOW; i++)
+    {
+        mvprintw(3 + MAX_BT_DEVICE * 2 + 7 + i, 0,
+                 "[%s] %s | %s | %s",
+                 curr_context->Devices.list[i].subsystem,
+                 curr_context->Devices.list[i].name,
+                 curr_context->Devices.list[i].model,
+                 curr_context->Devices.list[i].serial);
+    }
 
     sem_post(shm_sema);
     refresh();
@@ -277,10 +363,26 @@ int main()
                 {
                     shm_update_bt(recv_data.data.bt);
                 }
+                else if (recv_data.type == CONNECTED_BT)
+                {
+                    shm_update_connected_bt(recv_data.data.connected_bt);
+                }
                 else if (recv_data.type == WIFI)
                 {
                     shm_update_wifi(recv_data.data.wifi_context.Wifis,
                                     &recv_data.data.wifi_context.connected_Wifi);
+                }
+                else if (recv_data.type == CONNECTED_WIFI)
+                {
+                    shm_update_connected_wifi(&recv_data.data.connected_Wifi);
+                }
+                else if (recv_data.type == GATEWAY)
+                {
+                    shm_update_gateway(&recv_data.data.GW);
+                }
+                else if (recv_data.type == DEVICE)
+                {
+                    shm_update_device(&recv_data.data.Devices);
                 }
                 else if (recv_data.type == PROCESS)
                 {

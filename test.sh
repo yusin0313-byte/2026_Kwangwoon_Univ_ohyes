@@ -44,7 +44,7 @@ build_all() {
     run_step make context_aggregator
     run_step make caafs_daemon
     run_step make -C external_module
-    run_step make -C detector wifi_detector bt_detector_dbus process_detector
+    run_step make -C detector wifi_detector bt_detector_dbus process_detector gateway_detector dev_detector
     run_step python3 -m py_compile src/backend/api_server.py
 
     if [ -f src/frontend/package.json ]; then
@@ -116,6 +116,12 @@ run_all() {
     sleep 1
 
     terminal_cmd "process" "cd '$ROOT_DIR' && ./detector/process_detector" &
+    sleep 1
+
+    terminal_cmd "gateway" "cd '$ROOT_DIR' && ./detector/gateway_detector" &
+    sleep 1
+
+    terminal_cmd "device" "cd '$ROOT_DIR' && ./detector/dev_detector" &
 
     log "Started. API: http://127.0.0.1:${API_PORT}/api/context"
     log "Frontend: http://127.0.0.1:${FRONTEND_PORT}"

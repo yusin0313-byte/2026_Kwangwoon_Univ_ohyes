@@ -1,6 +1,7 @@
 import ctypes
 import mmap
 import os
+import threading
 
 import posix_ipc
 from flask import Flask, jsonify, request
@@ -9,9 +10,11 @@ from flask_cors import CORS
 
 # --- C header-compatible constants ---
 MAX_BT_DEVICE = 20
+MAX_CONNECTED_BT = 8
 BT_NAME_SIZE = 248
 WIFI_SCAN_MAX = 32
 WIFI_CONTEXT_NEEDED = 5
+DEVICE_MAX = 64
 MAX_PROCESS_CONTEXT = 256
 PROCESS_NAME_SIZE = 128
 PROCESS_PATH_SIZE = 256
@@ -22,6 +25,8 @@ XATTR_KEY = "user.cafs.policy"
 POLICY_SEPARATOR = "\n"
 FILE_BROWSER_ROOT_ENV = "CAAFS_FILE_ROOT"
 DEFAULT_FILE_BROWSER_ROOT = "/tmp/fuse_mount"
+VALID_ACTIONS = {"deny", "read_only", "auto_run", "show"}
+POLICY_WRITE_LOCK = threading.Lock()
 
 IGNORE_KEYWORDS = [
     "/usr/lib/systemd",
@@ -96,6 +101,31 @@ class Wifi(ctypes.Structure):
     ]
 
 
+class Gateway(ctypes.Structure):
+    _fields_ = [
+        ("gw_mac", ctypes.c_char * 24),
+        ("subnet", ctypes.c_char * 64),
+        ("tun0", ctypes.c_int)
+    ]
+
+
+class DeviceInfo(ctypes.Structure):
+    _fields_ = [
+        ("subsystem", ctypes.c_char * 16),
+        ("name", ctypes.c_char * 64),
+        ("model", ctypes.c_char * 64),
+        ("serial", ctypes.c_char * 64),
+        ("connected_at", ctypes.c_long)
+    ]
+
+
+class DeviceTable(ctypes.Structure):
+    _fields_ = [
+        ("list", DeviceInfo * DEVICE_MAX),
+        ("count", ctypes.c_int)
+    ]
+
+
 class ProcessInfo(ctypes.Structure):
     _fields_ = [
         ("pid", ctypes.c_int),
@@ -114,8 +144,11 @@ class ProcessSharedContext(ctypes.Structure):
 class Context(ctypes.Structure):
     _fields_ = [
         ("bt", BTDevice * MAX_BT_DEVICE),
+        ("connected_bt", BTDevice * MAX_CONNECTED_BT),
         ("Wifis", Wifi * WIFI_CONTEXT_NEEDED),
         ("connected_Wifi", Wifi),
+        ("GW", Gateway),
+        ("Devices", DeviceTable),
         ("process", ProcessSharedContext)
     ]
 
@@ -142,7 +175,10 @@ def get_current_context():
                 "all_processes": [],
                 "visible_processes": [],
                 "hidden_processes": [],
-                "connected_wifi": None
+                "connected_wifi": None,
+                "connected_bt": [],
+                "gateway": None,
+                "devices": []
             }
 
             for w in ctx.Wifis:
@@ -164,12 +200,43 @@ def get_current_context():
                     "last_seen": b.last_seen
                 })
 
+            for b in ctx.connected_bt:
+                mac = decode_c_string(b.mac)
+                if not mac:
+                    continue
+                result["connected_bt"].append({
+                    "mac": mac,
+                    "name": decode_c_string(b.name),
+                    "rssi": b.rssi,
+                    "last_seen": b.last_seen
+                })
+
             if ctx.connected_Wifi.signal != 0:
                 result["connected_wifi"] = {
                     "bssid": decode_c_string(ctx.connected_Wifi.bssid),
                     "ssid": decode_c_string(ctx.connected_Wifi.ssid),
                     "signal": ctx.connected_Wifi.signal
                 }
+
+            gateway_mac = decode_c_string(ctx.GW.gw_mac)
+            gateway_subnet = decode_c_string(ctx.GW.subnet)
+            if gateway_mac or gateway_subnet or ctx.GW.tun0:
+                result["gateway"] = {
+                    "gw_mac": gateway_mac,
+                    "subnet": gateway_subnet,
+                    "tun0": ctx.GW.tun0
+                }
+
+            device_count = min(ctx.Devices.count, DEVICE_MAX)
+            for index in range(device_count):
+                device = ctx.Devices.list[index]
+                result["devices"].append({
+                    "subsystem": decode_c_string(device.subsystem),
+                    "name": decode_c_string(device.name),
+                    "model": decode_c_string(device.model),
+                    "serial": decode_c_string(device.serial),
+                    "connected_at": device.connected_at
+                })
 
             process_count = min(ctx.process.count, MAX_PROCESS_CONTEXT)
             for index in range(process_count):
@@ -304,7 +371,7 @@ def create_app():
                     "file_name": entry_name,
                     "target_file": file_path,
                     "raw_policy": raw_policy,
-                    "parse_error": "Expected 6 or 7 fields: rule_id|start|end|wifi|bt|process|action"
+                    "parse_error": "Expected 4, 6, 7, or 8 policy fields."
                 })
                 continue
 
@@ -321,7 +388,7 @@ def create_app():
     def api_set_policy():
         payload = request.get_json(silent=True) or {}
         payload.setdefault("process", "X")
-        required_fields = ["target_file", "rule_id", "start", "end", "wifi", "bt", "process", "action"]
+        required_fields = ["target_file", "policy_root", "rule_id", "start", "end", "wifi", "bt", "process", "action"]
         missing_fields = [field for field in required_fields if field not in payload]
         if missing_fields:
             return jsonify({
@@ -334,19 +401,51 @@ def create_app():
         if not os.path.isfile(target_file):
             return jsonify({"error": "invalid_target_file", "message": "Target file does not exist."}), 400
 
+        policy_root_raw = str(payload["policy_root"]).strip()
+        if not policy_root_raw:
+            return jsonify({"error": "invalid_policy_root", "message": "Policy root is required."}), 400
+        policy_root = os.path.realpath(policy_root_raw)
+        target_realpath = os.path.realpath(target_file)
+        if not os.path.isdir(policy_root):
+            return jsonify({"error": "invalid_policy_root", "message": "Policy root is not a valid directory."}), 400
+        if not is_path_within_root(policy_root, target_realpath):
+            return jsonify({
+                "error": "target_outside_policy_root",
+                "message": "Target file must be inside policy_root."
+            }), 400
+
+        action = str(payload["action"]).strip()
+        if action not in VALID_ACTIONS:
+            return jsonify({
+                "error": "invalid_action",
+                "message": f"Action must be one of: {', '.join(sorted(VALID_ACTIONS))}."
+            }), 400
+
+        rule_id = str(payload["rule_id"]).strip()
+        if not rule_id:
+            return jsonify({"error": "invalid_rule_id", "message": "Rule ID must not be empty."}), 400
+
         policy_string = format_policy_string(payload)
-        try:
-            existing_policy_blob = read_policy_blob(target_file)
-            existing_policies = [
-                policy
-                for policy in parse_policy_blob(existing_policy_blob)
-                if policy["rule_id"] != str(payload["rule_id"]).strip()
-            ]
-            existing_policies.append(parse_policy_string(policy_string))
-            next_policy_blob = format_policy_blob(existing_policies)
-            os.setxattr(target_file, XATTR_KEY, next_policy_blob.encode("utf-8"))
-        except OSError as e:
-            return jsonify({"error": "setxattr_failed", "message": str(e)}), 500
+        with POLICY_WRITE_LOCK:
+            conflicting_target = find_rule_id_conflict(policy_root, target_realpath, rule_id)
+            if conflicting_target:
+                return jsonify({
+                    "error": "duplicate_rule_id",
+                    "message": f"Rule ID '{rule_id}' is already used by another policy under policy_root.",
+                    "conflicting_target_file": conflicting_target
+                }), 409
+            try:
+                existing_policy_blob = read_policy_blob(target_file)
+                existing_policies = [
+                    policy
+                    for policy in parse_policy_blob(existing_policy_blob)
+                    if policy["rule_id"] != rule_id
+                ]
+                existing_policies.append(parse_policy_string(policy_string))
+                next_policy_blob = format_policy_blob(existing_policies)
+                os.setxattr(target_file, XATTR_KEY, next_policy_blob.encode("utf-8"))
+            except OSError as e:
+                return jsonify({"error": "setxattr_failed", "message": str(e)}), 500
 
         return jsonify({
             "message": "Policy applied successfully.",
@@ -544,7 +643,7 @@ def classify_process(process):
 def read_policy_blob(target_file):
     try:
         return os.getxattr(target_file, XATTR_KEY).decode("utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return ""
 
 
@@ -566,14 +665,31 @@ def format_policy_blob(policies):
 
 def parse_policy_string(policy_string):
     parts = policy_string.split("|")
-    if len(parts) == 6:
+    option_enabled = False
+    if len(parts) == 4:
+        rule_id, start, end, action = parts
+        wifi = bt = process = "X"
+    elif len(parts) == 6:
         rule_id, start, end, wifi, bt, action = parts
         process = "X"
     elif len(parts) == 7:
-        rule_id, start, end, wifi, bt, process, action = parts
+        if parts[6].strip().lower() in ("true", "false"):
+            rule_id, start, end, wifi, bt, action, option = parts
+            process = "X"
+            option_enabled = option.strip().lower() == "true"
+        else:
+            rule_id, start, end, wifi, bt, process, action = parts
+    elif len(parts) == 8:
+        rule_id, start, end, wifi, bt, process, action, option = parts
+        option_enabled = option.strip().lower() == "true"
     else:
         return None
 
+    rule_id, start, end, wifi, bt, process, raw_action = (
+        value.strip()
+        for value in (rule_id, start, end, wifi, bt, process, action)
+    )
+    action = "deny" if raw_action == "hide" else raw_action
     return {
         "rule_id": rule_id,
         "start": start,
@@ -581,15 +697,36 @@ def parse_policy_string(policy_string):
         "wifi": wifi,
         "bt": bt,
         "process": process,
-        "action": action
+        "action": action,
+        "hide": raw_action == "hide" or (action == "deny" and option_enabled),
+        "auto_close": action.strip() == "auto_run" and option_enabled
     }
 
 
 def format_policy_string(payload):
-    return "|".join(
+    fields = [
         normalize_policy_value(payload[field])
         for field in ["rule_id", "start", "end", "wifi", "bt", "process", "action"]
-    )
+    ]
+    if fields[-1] == "deny":
+        fields.append("true" if payload.get("hide") is True else "false")
+    elif fields[-1] == "auto_run":
+        fields.append("true" if payload.get("auto_close") is True else "false")
+    return "|".join(fields)
+
+
+def find_rule_id_conflict(policy_root, target_file, rule_id):
+    """Return another file below policy_root that already uses rule_id."""
+    target_file = os.path.realpath(target_file)
+    for root, _dirs, files in os.walk(policy_root):
+        for file_name in files:
+            candidate = os.path.realpath(os.path.join(root, file_name))
+            if candidate == target_file:
+                continue
+            for policy in parse_policy_blob(read_policy_blob(candidate)):
+                if policy["rule_id"].strip() == rule_id:
+                    return candidate
+    return None
 
 
 def normalize_policy_value(value):

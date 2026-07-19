@@ -1,36 +1,46 @@
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h> /*strrchr(자르기), snprintf(스트링 만들기)*/
+#include <string.h> /*strrchr(?�르�?, snprintf(?�트�?만들�?*/
 #include <errno.h>
 
-#include <ctype.h> /* isalpha (ANSI제거용)*/
+#include <ctype.h> /* isalpha (ANSI?�거??*/
 
-/*소켓용*/
-#include <sys/socket.h> /*소켓 통신*/
-#include <sys/un.h> /*Unix Domain socket(host 내부 프로세스 간 통신용) 주소 구조체 정의용*/
-#include <unistd.h> /*fd 해제, 소켓 파일 삭제 close,unlink*/
+/*?�켓??/
+#include <sys/socket.h> /*?�켓 ?�신*/
+#include <sys/un.h> /*Unix Domain socket(host ?��? ?�로?�스 �??�신?? 주소 구조�??�의??/
+#include <unistd.h> /*fd ?�제, ?�켓 ?�일 ??�� close,unlink*/
 
-#include <libgen.h> /*path 조작이 쉬움, dirname*/
+#include <libgen.h> /*path 조작???��?, dirname*/
 #include <sys/stat.h> /*mkdir */
 
 #include "caafs_socket.h" /*socket headers and name*/
 #include "caafs_struct.h" /*Wifi*/
 
-/*블루투스 용 */
-#include <glib.h> /*확장 버전 libc*/
-#include <gio/gio.h> /*io 관련*/
+/*블루?�스 ??*/
+#include <glib.h> /*?�장 버전 libc*/
+#include <gio/gio.h> /*io 관??/
 
-/* 화면 출력 */
+/* ?�면 출력 */
 #include <ncurses.h>
 
-/*탐색 및 저장용*/
+/*?�색 �??�?�용*/
 
 #define MAX_DEVICE 256
-#define EXPIRE_SEC 60
+#define EXPIRE_SEC 30
 #define RSSI_THRESHOLD -80
 
+
+
+//주�? bt ?�치??관??변??
 BTDevice table[256] = {0,};
 int table_size = 0;
+
+//?�결??bt ?�치??관??변??
+BTDevice connected[MAX_CONNECTED_BT];
+int connected_size = 0;
+
+
+GDBusConnection *conn = NULL;
 
 static int tick = 0;
 
@@ -42,52 +52,52 @@ int set_socket()
 {
     fprintf(stdout,"BT detector's set_socket()\n");
 
-    /* 경로 생성*/
+    /* 경로 ?�성*/
     fprintf(stdout,"BT sock_path: %s\n",AGGREGATOR_SOCKET);
 
-    /*소켓 만들기*/
+    /*?�켓 만들�?/
     /*sock_fd setting*/
-    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0); 
-    
-    /*목적지 설정*/
-    addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
+    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0);
+
+    /*목적지 ?�정*/
+    addr.sun_family = AF_UNIX; /*Unix domain socket?�을 명시*/
     strcpy(addr.sun_path,AGGREGATOR_SOCKET); /*set socket path*/
     return 0;
 }
 
-int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
+int send_top20() /*MAX_BT_DEVICE 값이 20 ?�면 20�?/
 {
-    /*set sock 안되있으면 취소*/
+    /*set sock ?�되?�으�?취소*/
     if(aggregator_sock_fd == -1)
     {
         return -1;
     }
 
-    /*전달 할 구조체 생성,  값 세팅*/
+    /*?�달 ??구조�??�성,  �??�팅*/
     DGRAM_Event dgram;
-    memset(&dgram, 0, sizeof(DGRAM_Event));
+    memset(&dgram, 0, sizeof(dgram));
     dgram.type = BT;
-    memcpy(dgram.data.bt,table,sizeof(BTDevice)*MAX_BT_DEVICE); /*목록에서 MAX_BT_DEVICE 개 복사해감*/
+    memcpy(&dgram.data,table,sizeof(BTDevice)*MAX_BT_DEVICE); /*목록?�서 MAX_BT_DEVICE �?복사?�감*/
 
 
-    /*전송 메세지 작성 및 전송*/
+    /*?�송 메세지 ?�성 �??�송*/
     int sock_send_ret = sendto(aggregator_sock_fd, &dgram,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr,sizeof(addr));
 
-    if (sock_send_ret < 0) 
+    if (sock_send_ret < 0)
     {
-        switch (errno) 
+        switch (errno)
         {
-            case ENOENT:      // 소켓 파일 없음 (모니터 아직 안 뜸)
-                fprintf(stderr, "sendto: 모니터 소켓 없음\n");
+            case ENOENT:      // ?�켓 ?�일 ?�음 (모니???�직 ????
+                fprintf(stderr, "sendto: 모니???�켓 ?�음\n");
                 break;
-            case ECONNREFUSED: // 모니터 죽어있음
-                fprintf(stderr, "sendto: 모니터 연결 거부\n");
+            case ECONNREFUSED: // 모니??죽어?�음
+                fprintf(stderr, "sendto: 모니???�결 거�?\n");
                 break;
-            case EMSGSIZE:    // 메시지 너무 큼
-                fprintf(stderr, "sendto: 메시지 크기 초과\n");
+            case EMSGSIZE:    // 메시지 ?�무 ??
+                fprintf(stderr, "sendto: 메시지 ?�기 초과\n");
                 break;
             default:
-                fprintf(stderr, "sendto 실패: %s\n", strerror(errno));
+                fprintf(stderr, "sendto ?�패: %s\n", strerror(errno));
                 break;
         }
 
@@ -96,58 +106,56 @@ int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
 
     return 0;
 }
-/*============================================================================ */
 
-static void copy_device_name(BTDevice *device, const gchar *name)
+int send_connected()
 {
-    if (name != NULL && name[0] != '\0')
-    {
-        g_strlcpy(device->name, name, sizeof(device->name));
-    }
+    if(aggregator_sock_fd == -1) return -1;
+
+    /* �??�롯 명확??(Aggregator가 mac[0]=='\0'�????�단) */
+    for(int i=connected_size;i<MAX_CONNECTED_BT;i++)
+        connected[i].mac[0] = '\0';
+
+    DGRAM_Event dgram;
+    memset(&dgram, 0, sizeof(dgram));
+    dgram.type = CONNECTED_BT;
+    memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice)*MAX_CONNECTED_BT);
+
+    int ret = sendto(aggregator_sock_fd, &dgram, sizeof(DGRAM_Event), 0,(struct sockaddr*)&addr, sizeof(addr));
+    if(ret < 0){ fprintf(stderr,"send_connected ?�패: %s\n", strerror(errno)); return -1; }
+
+    return 0;
 }
+
+/*============================================================================ */
 
 void update_device(const gchar * mac, gint16 rssi, const gchar *name)
 {
-    /* RSSI 임계값 미만이면 무시 */
+    /* RSSI ?�계�?미만?�면 무시 */
     if (rssi == 0 || rssi == 127) return;
     if (rssi < RSSI_THRESHOLD) return;
 
-    /*기존 탐색*/
+    /*기존 ?�색*/
     for (size_t i = 0; i < table_size; i++)
     {
         if(strcmp(table[i].mac,mac)==0)
         {
             table[i].rssi = rssi;
             table[i].last_seen = time(NULL);
-            copy_device_name(&table[i], name);
+            if(name) snprintf(table[i].name, sizeof(table[i].name), "%s", name);  // 갱신
             return;
         }
     }
-    
-    /*신규 장치라면 */
+
+    /*?�규 ?�치?�면 */
 
     if(table_size<MAX_DEVICE)
     {
         snprintf(table[table_size].mac,sizeof(table[0].mac),"%s",mac);
-        table[table_size].name[0] = '\0';
-        copy_device_name(&table[table_size], name);
         table[table_size].rssi = rssi;
         table[table_size].last_seen = time(NULL);
+        if(name) snprintf(table[table_size].name, sizeof(table[0].name), "%s", name);  // 추�?
+        else table[table_size].name[0] = '\0';
         table_size++;
-    }
-}
-
-void update_device_name(const gchar *mac, const gchar *name)
-{
-    if (name == NULL || name[0] == '\0') return;
-
-    for (size_t i = 0; i < table_size; i++)
-    {
-        if(strcmp(table[i].mac,mac)==0)
-        {
-            copy_device_name(&table[i], name);
-            return;
-        }
     }
 }
 
@@ -155,7 +163,7 @@ void remove_device(const gchar *mac)
 {
     for (int i = 0; i < table_size; i++) {
         if (strcmp(table[i].mac, mac) == 0) {
-            /* 마지막 원소로 덮어쓰고 size 감소 */
+            /* 마�?�??�소�???��?�고 size 감소 */
             table[i] = table[table_size - 1];
             table_size--;
             return;
@@ -167,7 +175,7 @@ int compare_rssi(const void *a, const void *b)
 {
     BTDevice *da = (BTDevice *)a;
     BTDevice *db = (BTDevice *)b;
-    return db->rssi - da->rssi; /* 내림차순 */
+    return db->rssi - da->rssi; /* ?�림차순 */
 }
 
 /*============================== TIMER =========================*/
@@ -176,7 +184,7 @@ gboolean on_timer(gpointer user_data)
 {
     time_t now = time(NULL);
 
-    /* 1. 만료 제거 */
+    /* 1. 만료 ?�거 */
     for (int i = 0; i < table_size; ) {
         if (now - table[i].last_seen > EXPIRE_SEC) {
             table[i] = table[table_size - 1];
@@ -186,18 +194,36 @@ gboolean on_timer(gpointer user_data)
         }
     }
 
-    /* 2. RSSI 내림차순 정렬 */
+    /* 2. RSSI ?�림차순 ?�렬 */
     qsort(table, table_size, sizeof(BTDevice), compare_rssi);
 
+    erase(); /*모니?�링 ?�면 비우�?/
+
+    /* 기�? 출력*/
+    struct tm *t = localtime(&(time_t){time(NULL)});
+    mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec);
+
     /* 3. top 20 출력 */
+
     int top = table_size < 20 ? table_size : 20;
     mvprintw(1,0,"==================== top %d ====================\n", top);
-    for (int i = 0; i < top; i++) {
-        mvprintw(i+2,0, "%d. MAC: %s, RSSI: %d dBm",i + 1, table[i].mac, table[i].rssi);
+    for (int i = 0; i < top; i++)
+    {
+        mvprintw(i+2,0, "%d. [%s] MAC: %s, RSSI: %d dBm, last seen: %lld",i + 1, table[i].name, table[i].mac, table[i].rssi,table[i].last_seen);
     }
     mvprintw(top+2,0,"================================================\n", top);
 
-    refresh();/*모니터링 화면 새로고침*/
+
+    /* 4. ?�결??bt ?�치 출력 (8�?*/
+    scan_connected();   /* connected[] 갱신 */
+
+    mvprintw(top+4,0,"============ CONNECTED BT (%d) ============", connected_size);
+    for(int i=0;i<connected_size;i++)
+    {
+        mvprintw(top+5+i,0,"CONN. [%s] MAC: %s, last seen: %lld", connected[i].name, connected[i].mac, connected[i].last_seen);
+    }
+
+    refresh();/*모니?�링 ?�면 ?�로고침*/
 
     /*sending data to aggregator*/
     int send_top20_ret = send_top20();
@@ -208,60 +234,109 @@ gboolean on_timer(gpointer user_data)
         exit(1);
     }
 
+    send_connected(); //connected devices list sending
+
     return G_SOURCE_CONTINUE;
 }
 
 /*===============================BT==============================*/
-// /org/bluez/hci1/dev_54_44_A3_EB_CF_75 → 54:44:A3:EB:CF:75
+// /org/bluez/hci1/dev_54_44_A3_EB_CF_75 ??54:44:A3:EB:CF:75
 void extract_mac(const gchar *object_path, gchar *mac, gsize mac_size)
 {
     const gchar *dev = strrchr(object_path, '/');
-    /*없다면, 못찾았다면*/
+    /*?�다�? 못찾?�다�?/
     if (!dev || strncmp(dev + 1, "dev_", 4) != 0) {
         snprintf(mac, mac_size, "unknown");
         return;
     }
-    const gchar *p = dev + 5; // "dev_" 건너뜀
+    const gchar *p = dev + 5; // "dev_" 건너?�
     snprintf(mac, mac_size,
         "%c%c:%c%c:%c%c:%c%c:%c%c:%c%c",
         p[0],p[1], p[3],p[4], p[6],p[7],
         p[9],p[10], p[12],p[13], p[15],p[16]);
 }
 
-void extract_device_name(GVariant *properties, gchar *name, gsize name_size)
+/* ?�결??BT ?�치 조회 */
+/* Discovery(주�? ?�캔)?� 별개 경로.
+   ?��? BlueZ???�록·?�결???�치�?GetManagedObjects�?직접 질의?�다.
+   반환 구조 a{oa{sa{sv}}}:
+     o        ??객체 경로 (/org/bluez/hci1/dev_XX_XX...)
+     a{sv}    ???�터?�이?�별 ?�로?�티 (org.bluez.Device1: {Connected, Name...})
+   ??�?Device1 ?�터?�이?��? ?�고 Connected==true??것만 connected[]???�는?? */
+void scan_connected()
 {
-    name[0] = '\0';
+    GError *err = NULL;
 
-    GVariant *name_v = g_variant_lookup_value(properties, "Name", G_VARIANT_TYPE_STRING);
-    if (name_v)
+    /* 1. BlueZ???�록???�체 객체 목록 ?�청.
+       반환 ?�?�을 명시(a{oa{sa{sv}}})?�야 ?�싱???�전?�다. */
+    GVariant *reply = g_dbus_connection_call_sync(conn,
+        "org.bluez", "/",                              /* ?�비?? root 경로 */
+        "org.freedesktop.DBus.ObjectManager",          /* ?�터?�이??*/
+        "GetManagedObjects",                           /* 메서??*/
+        NULL, G_VARIANT_TYPE("(a{oa{sa{sv}}})"),       /* ?�력 ?�음, 반환 ?�??*/
+        G_DBUS_CALL_FLAGS_NONE, -1, NULL, &err);
+
+    if(err){ g_error_free(err); return; }              /* ?�패 ???�전 목록 ?��??�고 종료 */
+
+    connected_size = 0;                                /* 매번 ?�로 채운??*/
+
+    /* 2. ?�플 껍데�?벗겨 객체 배열�?꺼내�?*/
+    GVariant *objs;
+    g_variant_get(reply, "(@a{oa{sa{sv}}})", &objs);
+
+    GVariantIter it;
+    const gchar *path;                                 /* 객체 경로 */
+    GVariant *ifaces;                                  /* �?객체???�터?�이???�셔?�리 */
+    g_variant_iter_init(&it, objs);
+
+    /* 3. 객체마다 ?�회 */
+    while(g_variant_iter_next(&it, "{&o@a{sa{sv}}}", &path, &ifaces))
     {
-        const gchar *value = g_variant_get_string(name_v, NULL);
-        if (value != NULL && value[0] != '\0')
+        /* ??객체가 org.bluez.Device1 ?�터?�이?��? 갖는가? (?�니�??�댑??????건너?�) */
+        GVariant *dev = g_variant_lookup_value(ifaces, "org.bluez.Device1", NULL);
+
+        if(dev)
         {
-            g_strlcpy(name, value, name_size);
-            g_variant_unref(name_v);
-            return;
+            /* Connected ?�로?�티 == true ?��? ?�인 */
+            gboolean c = FALSE;
+            GVariant *cv = g_variant_lookup_value(dev, "Connected", NULL);
+            if(cv){ c = g_variant_get_boolean(cv); g_variant_unref(cv); }
+
+            /* ?�결???�치�?배열???�기 (최�? MAX_CONNECTED_BT�? */
+            if(c && connected_size < MAX_CONNECTED_BT)
+            {
+                extract_mac(path, connected[connected_size].mac,sizeof(connected[0].mac));  /* 경로 ??MAC 변??(기존 ?�수 ?�사?? */
+
+                /*get name*/
+                GVariant *nv = g_variant_lookup_value(dev, "Alias", NULL);
+                if(nv)
+                {
+                    snprintf(connected[connected_size].name, sizeof(connected[0].name),
+                            "%s", g_variant_get_string(nv, NULL));
+
+                    g_variant_unref(nv);
+                }
+                else connected[connected_size].name[0] = '\0';
+
+                connected[connected_size].last_seen = time(NULL);
+                connected[connected_size].rssi = 0;     /* ?�결?�치??RSSI ?��? ?�음 */
+                connected_size++;
+            }
+            g_variant_unref(dev);
         }
-        g_variant_unref(name_v);
+        g_variant_unref(ifaces);                        /* 객체마다 ?�제 (메모�??�수 방�?) */
     }
 
-    GVariant *alias_v = g_variant_lookup_value(properties, "Alias", G_VARIANT_TYPE_STRING);
-    if (alias_v)
-    {
-        const gchar *value = g_variant_get_string(alias_v, NULL);
-        if (value != NULL && value[0] != '\0')
-        {
-            g_strlcpy(name, value, name_size);
-        }
-        g_variant_unref(alias_v);
-    }
+    /* 4. ?�리 */
+    g_variant_unref(objs);
+    g_variant_unref(reply);
 }
 
 
-void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *object_path, 
+void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *object_path,
     const gchar *iface, const gchar *sig_name,GVariant *params,gpointer user_data)
-    /*DBUS 연결 객체, signal 송신측("org.bluez"), 기기 경로("/org/bluez/hci1/dev_AA_BB..."), 
-    인터페이스 명 , signal이름("interfacesAdded"), 실제 데이터(Mac,Rssi 등), 사용자 데이터*/
+    /*DBUS ?�결 객체, signal ?�신�?"org.bluez"), 기기 경로("/org/bluez/hci1/dev_AA_BB..."),
+    ?�터?�이??�?, signal?�름("interfacesAdded"), ?�제 ?�이??Mac,Rssi ??, ?�용???�이??/
 {
     struct tm *t = localtime(&(time_t){time(NULL)});
     mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec);
@@ -273,10 +348,10 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
     const gchar *path;
     GVariant *iface_dict;
 
-    /*1. object path, interface 딕셔너리 분리*/
+    /*1. object path, interface ?�셔?�리 분리*/
     g_variant_get(params,"(o@a{sa{sv}})",&path,&iface_dict);
 
-    /*2. org.bluez.Device1 꺼내기*/
+    /*2. org.bluez.Device1 꺼내�?/
     GVariant *device = g_variant_lookup_value(iface_dict, "org.bluez.Device1",NULL);
     if(!device)
     {
@@ -297,11 +372,16 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
         rssi =g_variant_get_int16(rssi_v);
     }
 
-    gchar name[BT_NAME_SIZE] = {0};
-    extract_device_name(device, name, sizeof(name));
+    /* Alias 추출 (Name�??�리 ??�� �??�음) */
+    gchar name[64] = {0};
+    GVariant *name_v = g_variant_lookup_value(device, "Alias", NULL);
+    if(name_v)
+    {
+        snprintf(name, sizeof(name), "%s", g_variant_get_string(name_v, NULL));
+        g_variant_unref(name_v);
+    }
 
-    // fprintf(stdout,"[NEW] MAC : %s RSSI: %d dBm\n",mac,rssi);
-    update_device(mac,rssi,name);
+    update_device(mac, rssi, name);   // name 추�?
 
     /*Mem free*/
     if(rssi_v)g_variant_unref(rssi_v);
@@ -312,7 +392,7 @@ void on_interfaces_added(GDBusConnection*conn,const gchar *sender, const gchar *
 }
 
 
-void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar *object_path, 
+void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar *object_path,
     const gchar *iface, const gchar *sig_name,GVariant *params,gpointer user_data)
 {
     struct tm *t = localtime(&(time_t){time(NULL)});
@@ -325,31 +405,35 @@ void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar
     GVariant *changed;
 
     /* params 구조: (s, a{sv}, as)
-       s     → 변경된 인터페이스명 ("org.bluez.Device1" 등)
-       a{sv} → 변경된 프로퍼티 딕셔너리 {"RSSI": <int16 -62>, ...}
-       as    → 무효화된 프로퍼티 목록 (사용 안 함) */
-    g_variant_get(params, "(&s@a{sv}@as)", &iface_name, &changed, NULL); /*s,@, a{sv} ,@,as를 각 세 변수에 저장 */
+       s     ??변경된 ?�터?�이?�명 ("org.bluez.Device1" ??
+       a{sv} ??변경된 ?�로?�티 ?�셔?�리 {"RSSI": <int16 -62>, ...}
+       as    ??무효?�된 ?�로?�티 목록 (?�용 ???? */
+    g_variant_get(params, "(&s@a{sv}@as)", &iface_name, &changed, NULL); /*s,@, a{sv} ,@,as�?�???변?�에 ?�??*/
 
-    /* org.bluez.Device1 이 아니면 블루투스 기기 변경 아님 → 무시 */
+    /* org.bluez.Device1 ???�니�?블루?�스 기기 변�??�님 ??무시 */
     if (g_strcmp0(iface_name, "org.bluez.Device1") != 0) {
         g_variant_unref(changed);
         return;
     }
 
-    gchar mac[18] = {0};
-    extract_mac(object_path, mac, sizeof(mac));
-
-    gchar name[BT_NAME_SIZE] = {0};
-    extract_device_name(changed, name, sizeof(name));
-    update_device_name(mac, name);
-
-    /* RSSI 키가 변경됐는지 확인 */
+    /* RSSI ?��? 변경됐?��? ?�인 */
     GVariant *rssi_v = g_variant_lookup_value(changed, "RSSI", NULL);
     if (rssi_v) {
-        gint16 rssi = g_variant_get_int16(rssi_v);
-        // fprintf(stdout, "[CHG] MAC: %s  RSSI: %d dBm\n", mac, rssi);
-        update_device(mac,rssi,name);
+        /* object_path?�서 MAC 추출 */
+        gchar mac[18] = {0};
+        extract_mac(object_path, mac, sizeof(mac));
 
+        gint16 rssi = g_variant_get_int16(rssi_v);
+
+        gchar name[64] = {0};
+        GVariant *name_v = g_variant_lookup_value(changed, "Alias", NULL);
+        if(name_v)
+        {
+            snprintf(name, sizeof(name), "%s", g_variant_get_string(name_v, NULL));
+            g_variant_unref(name_v);
+        }
+
+        update_device(mac, rssi, name[0] ? name : NULL);  // ?�으�?NULL(기존�??��?)
 
         g_variant_unref(rssi_v);
     }
@@ -361,7 +445,7 @@ void on_properties_changed(GDBusConnection*conn,const gchar *sender, const gchar
 }
 
 
-void on_interfaces_removed(GDBusConnection*conn,const gchar *sender, const gchar *object_path, 
+void on_interfaces_removed(GDBusConnection*conn,const gchar *sender, const gchar *object_path,
     const gchar *iface, const gchar *sig_name,GVariant *params,gpointer user_data)
 {
 
@@ -370,18 +454,18 @@ void on_interfaces_removed(GDBusConnection*conn,const gchar *sender, const gchar
 
     g_variant_get(params, "(&o@as)", &path, &ifaces);
 
-    /*객체의 여러 인터페이스들 중 org.bluez.Device1 포함 여부 확인*/
+    /*객체???�러 ?�터?�이?�들 �?org.bluez.Device1 ?�함 ?��? ?�인*/
     gsize len = g_variant_n_children(ifaces);
-    for (gsize i = 0; i < len; i++) 
+    for (gsize i = 0; i < len; i++)
     {
-        /* 배열에서 GVariant 하나 꺼내기*/
+        /* 배열?�서 GVariant ?�나 꺼내�?/
         GVariant *item = g_variant_get_child_value(ifaces, i);
-        /*GV 에서 문자열 꺼내기*/
+        /*GV ?�서 문자??꺼내�?/
         const gchar *name = g_variant_get_string(item, NULL);
-    
-        if (g_strcmp0(name, "org.bluez.Device1") == 0) 
+
+        if (g_strcmp0(name, "org.bluez.Device1") == 0)
         {
-            /*get MAC addr*/            
+            /*get MAC addr*/
             gchar mac[18] = {0};
             extract_mac(path,mac,sizeof(mac));
             // fprintf(stdout,"[DEL] MAC : %s\n",mac);
@@ -397,87 +481,32 @@ void on_interfaces_removed(GDBusConnection*conn,const gchar *sender, const gchar
     return;
 }
 
-gchar *find_adapter_path(GDBusConnection *conn)
-{
-    GError *err = NULL;
-    GVariant *objects = g_dbus_connection_call_sync(
-        conn,
-        "org.bluez",
-        "/",
-        "org.freedesktop.DBus.ObjectManager",
-        "GetManagedObjects",
-        NULL,
-        G_VARIANT_TYPE("(a{oa{sa{sv}}})"),
-        G_DBUS_CALL_FLAGS_NONE,
-        -1,
-        NULL,
-        &err);
 
-    if (objects == NULL) {
-        fprintf(stderr, "GetManagedObjects failed: %s\n", err ? err->message : "unknown error");
-        if (err) g_error_free(err);
-        return NULL;
-    }
-
-    GVariantIter *object_iter;
-    const gchar *object_path;
-    GVariant *interfaces;
-    gchar *adapter_path = NULL;
-
-    g_variant_get(objects, "(a{oa{sa{sv}}})", &object_iter);
-    while (g_variant_iter_next(object_iter, "{&o@a{sa{sv}}}", &object_path, &interfaces)) {
-        GVariant *adapter = g_variant_lookup_value(interfaces, "org.bluez.Adapter1", NULL);
-        if (adapter != NULL) {
-            adapter_path = g_strdup(object_path);
-            g_variant_unref(adapter);
-            g_variant_unref(interfaces);
-            break;
-        }
-        g_variant_unref(interfaces);
-    }
-    g_variant_iter_free(object_iter);
-    g_variant_unref(objects);
-
-    return adapter_path;
-}
-
-
-/*sudo ./실행명 으로 실행*/
-/*동글 자동으로 절전모드됨 -> echo 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control 설정*/
+/*sudo ./?�행�??�로 ?�행*/
+/*?��? ?�동?�로 ?�전모드??-> echo 'on' | sudo tee /sys/bus/usb/devices/usb1/power/control ?�정*/
 int main()
-{  
+{
+    setlocale(LC_ALL,"");
+
     set_socket();
 
     GError *err = NULL; /*save err when occured*/
 
     /*1. system bus connect*/
-    GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SYSTEM,NULL,&err);
-    if (conn == NULL) {
-        fprintf(stderr, "System bus connection failed: %s\n", err ? err->message : "unknown error");
-        if (err) g_error_free(err);
-        return 1;
-    }
+    conn = g_bus_get_sync(G_BUS_TYPE_SYSTEM,NULL,&err);
 
-    gchar *adapter_path = find_adapter_path(conn);
-    if (adapter_path == NULL) {
-        fprintf(stderr, "Bluetooth adapter not found. Check USB passthrough, bluetooth service, and rfkill.\n");
-        g_object_unref(conn);
-        return 1;
-    }
-    fprintf(stdout, "BT adapter path: %s\n", adapter_path);
-
-    /*2. signal 수신 등록 (StartDiscovery 전에 등록해야 signal 놓치지 않음)*/
-    g_dbus_connection_signal_subscribe(conn,"org.bluez",                         /*Bluez의 signal 만 받음*/
-                                        "org.freedesktop.DBus.ObjectManager",   /*Obj manager 인터페이스*/
-                                        "InterfacesAdded",                      /*signal 이름*/
-                                        "/",                                    /*root 하위 경로 전부*/
+    /*2. signal ?�신 ?�록 (StartDiscovery ?�에 ?�록?�야 signal ?�치지 ?�음)*/
+    g_dbus_connection_signal_subscribe(conn,"org.bluez",                         /*Bluez??signal �?받음*/
+                                        "org.freedesktop.DBus.ObjectManager",   /*Obj manager ?�터?�이??/
+                                        "InterfacesAdded",                      /*signal ?�름*/
+                                        "/",                                    /*root ?�위 경로 ?��?*/
                                         NULL,
-                                        G_DBUS_SIGNAL_FLAGS_NONE, 
+                                        G_DBUS_SIGNAL_FLAGS_NONE,
                                         on_interfaces_added,NULL,NULL);         /*callback function*/
     g_dbus_connection_signal_subscribe(conn,"org.bluez",
-                                        "org.freedesktop.DBus.Properties",      /*properties 인터페이스*/
+                                        "org.freedesktop.DBus.Properties",      /*properties ?�터?�이??/
                                         "PropertiesChanged",
-                                        NULL,                                   /*모든 경로 (기기마다 경로 다름)*/
+                                        NULL,                                   /*모든 경로 (기기마다 경로 ?�름)*/
                                         NULL,
                                         G_DBUS_SIGNAL_FLAGS_NONE,
                                         on_properties_changed,NULL,NULL);
@@ -490,12 +519,12 @@ int main()
                                         on_interfaces_removed,NULL,NULL);
 
 
-    /* rssi 변화 없어도 advertising 패킷 올  때마다 CHG 전송*/
+    /* rssi 변???�어??advertising ?�킷 ?? ?�마??CHG ?�송*/
     GVariant *filter = g_variant_new_parsed(
     "{'Transport': <'auto'>, 'DuplicateData': <true>}");
 
     g_dbus_connection_call_sync(conn,
-        "org.bluez", adapter_path,
+        "org.bluez", "/org/bluez/hci1",
         "org.bluez.Adapter1",
         "SetDiscoveryFilter",
         g_variant_new_tuple(&filter, 1),
@@ -503,50 +532,51 @@ int main()
         G_DBUS_CALL_FLAGS_NONE,
         -1, NULL, &err);
 
-    if(err) {
-        fprintf(stderr, "SetDiscoveryFilter failed: %s\n", err->message);
-        g_clear_error(&err);
-    }
 
-    /*캐싱 목록은 RSSI 0 으로 떠서 의미 x*/
+    /*캐싱 목록?� RSSI 0 ?�로 ?�서 ?��? x*/
 
-    /*3. StartDiscovery 호출*/
+    /*3. StartDiscovery ?�출*/
     g_dbus_connection_call_sync(conn,"org.bluez",               /*service name*/
-                                        adapter_path,           /*adapter path*/
+                                        "/org/bluez/hci1",      /*adapter path*/
                                         "org.bluez.Adapter1",   /*interface*/
                                         "StartDiscovery",       /*method*/
-                                        NULL,                   /*입력 인자 없음*/
-                                        NULL,                   /*반환 값 타입 없음*/
+                                        NULL,                   /*?�력 ?�자 ?�음*/
+                                        NULL,                   /*반환 �??�???�음*/
                                         G_DBUS_CALL_FLAGS_NONE,
-                                        -1,                     /*타임아웃 (-1==default)*/
-                                        NULL,                   /*취소 기능 불필요*/
-                                        &err);                  /*에러 담는*/
+                                        -1,                     /*?�?�아??(-1==default)*/
+                                        NULL,                   /*취소 기능 불필??/
+                                        &err);                  /*?�러 ?�는*/
 
-                            
+
     if(err) /*when StartDiscovery failed*/
     {
         fprintf(stdout,"StartDiscovery failed : %s\n",err->message);
-        g_error_free(err);
-        g_free(adapter_path);
-        g_object_unref(conn);
         return 1;
-    }                                        
+    }
 
 
-        /* 모니터링 설정 */
+        /* 모니?�링 ?�정 */
     initscr(); noecho();
 
     /*timer settings*/
     g_timeout_add_seconds(10,on_timer,NULL);
 
-   /*4. 대기*/
-   g_main_loop_run(g_main_loop_new(NULL,FALSE));
+   /*4. ?��?/
+   g_main_loop_run(g_main_loop_new(NULL,FALSE)); /*구독 ?�둔 ?�정??기반?�로 ?�아??loop??*/
    endwin();
 
-   g_free(adapter_path);
-   g_object_unref(conn);
 
-    
    return 0;
 
 }
+// 루프 코드 ?�체????줄도 ??짰습?�다. �?�?"?�스 ?�록"�?
+//
+// **구조**: `GMainLoop`?� 범용 ?�진 ??뭐�? ?�록?�는지 모르�?그냥 "context ?�에 ?�는 ?�스??prepare/poll/check/dispatch" 반복�??? ??4?�계 로직?� GLib ?�이브러�?코드, ?�용 무�??�게 ??�� ?�일.
+//
+// **?��? ????*: `g_dbus_connection_signal_subscribe()`, `g_timeout_add_seconds()` ?�출 ?????�수?�이 ?��??�으�?**GSource 객체**�?만들?�서 default `GMainContext`???�록(add)??
+// - signal_subscribe ??"D-Bus ?�결 fd 감시, ?�이???�면 ??콜백 ?�출"?�라??GSource 추�?
+// - timeout_add_seconds ??"10초마??만료, 만료?�면 ??콜백 ?�출"?�라??GSource 추�?
+//
+// �?`g_main_loop_run()` ?�출 ?�점???��? context ?�에 GSource 2종류(fd 감시?? ?�?�머??가 ?�어?�는 ?�태. 루프????리스?��? �?iteration마다 ?�회?�면??"준비됐??" ?�인?�고 준비된 ?�만 dispatch.
+//
+// **비유**: 루프 = poll() ?�는 �??�진. ?�록 ?�수??= ?�진??"??조건?�면 ?�거 ?�행?? ?�러�?꽂는 �? ?�러�???꽂으�?루프??그냥 ?�원??깨어?????�이 블로?�만 ???�무 fd??timer???�으�?deadlock ?�태).

@@ -40,12 +40,15 @@ class ContextRegistry:
 
     def build_initial_registry(self):
         print(f"\n[*] 시스템 부팅: '{self.mount_point}' 하위 폴더 전수 스캔 시작...")
-        for root, dirs, files in os.walk(self.mount_point):
-            dirs[:] = [d for d in dirs if not d.startswith('.')] 
-            for file in files:
-                self._scan_single_file(os.path.join(root, file))
+        self.refresh_registry()
         print(f"[*] 초기화 완료: 총 {len(self.registry)}개의 자동 실행(auto_run) 대기 중\n")
 
+    def refresh_registry(self):
+        """Discover auto_run policies added after the initial mount scan."""
+        for root, dirs, files in os.walk(self.mount_point):
+            dirs[:] = [d for d in dirs if not d.startswith('.')]
+            for file in files:
+                self._scan_single_file(os.path.join(root, file))
     def _scan_single_file(self, file_path):
         try:
             xattr_bytes = os.getxattr(file_path, self.xattr_key)
@@ -58,11 +61,11 @@ class ContextRegistry:
                 auto_close = False
                 if len(parts) >= 8:
                     action = parts[6].strip()
-                    auto_close = parts[7].strip() == "true"
+                    auto_close = parts[7].strip().lower() == "true"
                 elif len(parts) == 7:
-                    if parts[6].strip() in ("true", "false"):
+                    if parts[6].strip().lower() in ("true", "false"):
                         action = parts[5].strip()
-                        auto_close = parts[6].strip() == "true"
+                        auto_close = parts[6].strip().lower() == "true"
                     else:
                         action = parts[6].strip()
                 elif len(parts) == 6:
@@ -158,9 +161,10 @@ def legacy_context_monitor_thread(registry_obj):
 def context_monitor_thread(registry_obj):
     """Run auto_run policies when their time context becomes active."""
     while True:
+        registry_obj.refresh_registry()
         current_hour = datetime.now().hour
 
-        for registry_key, policy in registry_obj.registry.items():
+        for registry_key, policy in list(registry_obj.registry.items()):
             file_path = policy["file_path"]
             is_active_context = False
 
