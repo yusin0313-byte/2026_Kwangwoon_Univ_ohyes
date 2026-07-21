@@ -478,8 +478,7 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
           <button
             type="button"
             onClick={() => setIsFileBrowserOpen(true)}
-            disabled={!policyRoot}
-            className="mt-2 flex w-full items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-left text-sm text-white transition hover:border-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+            className="mt-2 flex w-full items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-left text-sm text-white transition hover:border-sky-400"
             title={form.target_file || undefined}
           >
             <FolderSearch className="h-4 w-4 shrink-0 text-sky-300" />
@@ -600,7 +599,7 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
         isOpen={isFileBrowserOpen}
         mode="file"
         initialPath={policyRoot}
-        lockToInitialPath
+        lockToInitialPath={Boolean(policyRoot)}
         onClose={() => setIsFileBrowserOpen(false)}
         onSelect={(file) => {
           update("target_file", file.absolute_path);
