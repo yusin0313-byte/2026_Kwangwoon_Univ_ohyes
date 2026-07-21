@@ -80,6 +80,8 @@ function App() {
     wifi: EMPTY_CONTEXT_VALUE,
     bt: EMPTY_CONTEXT_VALUE,
     process: EMPTY_CONTEXT_VALUE,
+    network: EMPTY_CONTEXT_VALUE,
+    device: EMPTY_CONTEXT_VALUE,
     action: "deny",
     hide: false,
     auto_close: false
@@ -179,6 +181,8 @@ function App() {
       wifi: policy.wifi || EMPTY_CONTEXT_VALUE,
       bt: policy.bt || EMPTY_CONTEXT_VALUE,
       process: policy.process || EMPTY_CONTEXT_VALUE,
+      network: policy.network || EMPTY_CONTEXT_VALUE,
+      device: policy.device || EMPTY_CONTEXT_VALUE,
       action: policy.action || "deny",
       hide: Boolean(policy.hide),
       auto_close: Boolean(policy.auto_close)
@@ -291,7 +295,7 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
   const wifiList = context.wifi || [];
   const btList = context.bt || [];
   const connectedWifi = context.connected_wifi || null;
-  const gatewayList = context.gateway || connectedWifi
+  const gatewayList = (context.gateway || connectedWifi)
     ? [{ ...(context.gateway || {}), connected_wifi: connectedWifi }]
     : [];
   const deviceList = context.devices || [];
@@ -304,7 +308,7 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
   return (
     <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
       <SectionTitle icon={Activity} title="실시간 문맥 대시보드" subtitle="10초 간격 자동 갱신" loading={loading} />
-      <div className="mt-5 grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
+      <div className="mt-5 grid items-stretch gap-4 md:grid-cols-2 xl:grid-cols-5">
         <ContextList
           icon={Wifi}
           title="Wi-Fi"
@@ -398,14 +402,14 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
 
 function ContextList({ icon: Icon, title, items, emptyText, renderItem, action }) {
   return (
-    <div className="rounded-lg border border-slate-700/80 bg-caafs-panel2/80 p-4">
+    <div className="flex h-full min-h-44 flex-col rounded-lg border border-slate-700/80 bg-caafs-panel2/80 p-4">
       <div className="flex items-center gap-2 text-sky-200">
         <Icon className="h-5 w-5" />
         <h2 className="font-semibold">{title}</h2>
         {action}
         <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">{items.length}</span>
       </div>
-      <div className="mt-4 space-y-3">
+      <div className="mt-4 min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
         {items.length === 0 ? (
           <p className="rounded-lg border border-dashed border-slate-700 px-3 py-5 text-center text-sm text-slate-400">{emptyText}</p>
         ) : (
@@ -424,6 +428,37 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
   const [isFileBrowserOpen, setIsFileBrowserOpen] = useState(false);
   const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
   const btOptions = useMemo(() => context.bt || [], [context.bt]);
+  const networkOptions = useMemo(() => {
+    const gateway = context.gateway || {};
+    const connectedWifi = context.connected_wifi || null;
+    const options = [];
+
+    if (gateway.gw_mac) {
+      options.push({ key: "gateway-mac", value: `gw:${gateway.gw_mac}`, label: `Gateway MAC / ${gateway.gw_mac}` });
+    }
+    if (gateway.subnet) {
+      options.push({ key: "gateway-subnet", value: `subnet:${gateway.subnet}`, label: `Subnet / ${gateway.subnet}` });
+    }
+    if (gateway.gw_mac || gateway.subnet || gateway.tun0 !== undefined) {
+      options.push({ key: "gateway-vpn", value: `vpn:${gateway.tun0 ? "on" : "off"}`, label: `VPN / ${gateway.tun0 ? "on" : "off"}` });
+    }
+    if (connectedWifi?.bssid) {
+      options.push({
+        key: "connected-wifi",
+        value: `connected_wifi:${connectedWifi.bssid}`,
+        label: `Connected Wi-Fi / ${connectedWifi.ssid || "Unknown SSID"} (${connectedWifi.bssid})`
+      });
+    }
+
+    return options;
+  }, [context.gateway, context.connected_wifi]);
+  const deviceOptions = useMemo(() => (
+    (context.devices || []).map((item, index) => ({
+      key: `${item.subsystem}-${item.model}-${item.serial}-${item.name}-${index}`,
+      value: `device:${item.subsystem || "unknown"}:${item.model || "NULL"}:${item.serial || "NULL"}:${item.name || "unknown"}`,
+      label: `${item.name || item.model || "Unknown Device"} / ${item.subsystem || "unknown"} / ${item.model || "NULL"} / ${item.serial || "NULL"}`
+    }))
+  ), [context.devices]);
   const processOptions = useMemo(() => {
     const visibleProcesses = context.visible_processes || context.process || [];
     const hiddenProcesses = context.hidden_processes || [];
@@ -493,6 +528,20 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
             value: item.path,
             label: `${item.name || "Unknown Process"} / PID ${item.pid}${item.process_count > 1 ? ` 외 ${item.process_count - 1}개` : ""} / ${item.path}`
           }))}
+        />
+        <MultiContextSelector
+          label="Network 문맥"
+          value={form.network}
+          onChange={(value) => update("network", value)}
+          emptyText="감지된 망 정보가 없습니다."
+          options={networkOptions}
+        />
+        <MultiContextSelector
+          label="Device 문맥"
+          value={form.device}
+          onChange={(value) => update("device", value)}
+          emptyText="감지된 장치가 없습니다."
+          options={deviceOptions}
         />
         <button
           type="button"
@@ -823,6 +872,8 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
                 <th className="px-4 py-3">Wi-Fi</th>
                 <th className="px-4 py-3">BT</th>
                 <th className="px-4 py-3">Process</th>
+                <th className="px-4 py-3">Network</th>
+                <th className="px-4 py-3">Device</th>
                 <th className="px-4 py-3">Action</th>
                 <th className="px-4 py-3 text-right">관리</th>
               </tr>
@@ -830,7 +881,7 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
             <tbody className="divide-y divide-slate-800 bg-caafs-panel2/40">
               {policies.length === 0 ? (
                 <tr>
-                  <td colSpan="9" className="px-4 py-10 text-center text-slate-400">
+                  <td colSpan="11" className="px-4 py-10 text-center text-slate-400">
                     표시할 정책이 없습니다. 서버 폴더를 선택하고 스캔하세요.
                   </td>
                 </tr>
@@ -846,6 +897,8 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
                       <td className="px-4 py-3">{policy.wifi || "-"}</td>
                       <td className="px-4 py-3">{policy.bt || "-"}</td>
                       <td className="max-w-xs break-all px-4 py-3">{policy.process || "-"}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{policy.network || "-"}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{policy.device || "-"}</td>
                       <td className="px-4 py-3">
                         <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
                           {policy.action === "deny" && policy.hide ? "deny + hide" : policy.action || "-"}

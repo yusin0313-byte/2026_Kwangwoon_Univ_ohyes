@@ -371,7 +371,7 @@ def create_app():
                     "file_name": entry_name,
                     "target_file": file_path,
                     "raw_policy": raw_policy,
-                    "parse_error": "Expected 4, 6, 7, or 8 policy fields."
+                    "parse_error": "Expected 4, 6, 7, 8, 9, or 10 policy fields."
                 })
                 continue
 
@@ -388,7 +388,9 @@ def create_app():
     def api_set_policy():
         payload = request.get_json(silent=True) or {}
         payload.setdefault("process", "X")
-        required_fields = ["target_file", "policy_root", "rule_id", "start", "end", "wifi", "bt", "process", "action"]
+        payload.setdefault("network", "X")
+        payload.setdefault("device", "X")
+        required_fields = ["target_file", "policy_root", "rule_id", "start", "end", "wifi", "bt", "process", "network", "device", "action"]
         missing_fields = [field for field in required_fields if field not in payload]
         if missing_fields:
             return jsonify({
@@ -666,6 +668,7 @@ def format_policy_blob(policies):
 def parse_policy_string(policy_string):
     parts = policy_string.split("|")
     option_enabled = False
+    network = device = "X"
     if len(parts) == 4:
         rule_id, start, end, action = parts
         wifi = bt = process = "X"
@@ -682,12 +685,17 @@ def parse_policy_string(policy_string):
     elif len(parts) == 8:
         rule_id, start, end, wifi, bt, process, action, option = parts
         option_enabled = option.strip().lower() == "true"
+    elif len(parts) == 9:
+        rule_id, start, end, wifi, bt, process, network, device, action = parts
+    elif len(parts) == 10:
+        rule_id, start, end, wifi, bt, process, network, device, action, option = parts
+        option_enabled = option.strip().lower() == "true"
     else:
         return None
 
-    rule_id, start, end, wifi, bt, process, raw_action = (
+    rule_id, start, end, wifi, bt, process, network, device, raw_action = (
         value.strip()
-        for value in (rule_id, start, end, wifi, bt, process, action)
+        for value in (rule_id, start, end, wifi, bt, process, network, device, action)
     )
     action = "deny" if raw_action == "hide" else raw_action
     return {
@@ -697,6 +705,8 @@ def parse_policy_string(policy_string):
         "wifi": wifi,
         "bt": bt,
         "process": process,
+        "network": network,
+        "device": device,
         "action": action,
         "hide": raw_action == "hide" or (action == "deny" and option_enabled),
         "auto_close": action.strip() == "auto_run" and option_enabled
@@ -706,7 +716,7 @@ def parse_policy_string(policy_string):
 def format_policy_string(payload):
     fields = [
         normalize_policy_value(payload[field])
-        for field in ["rule_id", "start", "end", "wifi", "bt", "process", "action"]
+        for field in ["rule_id", "start", "end", "wifi", "bt", "process", "network", "device", "action"]
     ]
     if fields[-1] == "deny":
         fields.append("true" if payload.get("hide") is True else "false")
