@@ -130,5 +130,53 @@ class ContextMatchingTests(unittest.TestCase):
         self.assertTrue(external_app.policy_matches_context(policy, {}, 3))
 
 
+class AutoCloseWindowTests(unittest.TestCase):
+    @mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/wmctrl")
+    def test_open_session_tracks_new_window(self, _which):
+        launcher = mock.Mock(pid=1234)
+        before = {"0x01": {"window_id": "0x01"}}
+        after = {
+            **before,
+            "0x02": {
+                "window_id": "0x02",
+                "pid": 4321,
+                "window_class": "evince.Evince",
+                "title": "report.pdf — Document Viewer",
+            },
+        }
+
+        with mock.patch.object(external_app, "list_open_windows", side_effect=[before, after]), \
+                mock.patch.object(external_app.subprocess, "Popen", return_value=launcher):
+            session = external_app.open_auto_run_session("/tmp/report.pdf", track_window=True)
+
+        self.assertEqual("0x02", session["window_id"])
+        self.assertEqual("evince.Evince", session["window_class"])
+
+    @mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/wmctrl")
+    def test_close_prefers_tracked_window_without_pkill(self, _which):
+        launcher = mock.Mock()
+        launcher.poll.return_value = 0
+        registry_key = "/tmp/report.pdf#rule"
+        registry = mock.Mock()
+        registry.registry = {registry_key: {"file_path": "/tmp/report.pdf"}}
+        registry.processes = {
+            registry_key: {
+                "launcher_process": launcher,
+                "window_id": "0x02",
+            }
+        }
+
+        wmctrl_result = mock.Mock(returncode=0)
+        with mock.patch.object(external_app.subprocess, "run", return_value=wmctrl_result) as run:
+            external_app.close_auto_run_process(registry, registry_key)
+
+        run.assert_called_once_with(
+            ["wmctrl", "-ic", "0x02"],
+            stdout=external_app.subprocess.DEVNULL,
+            stderr=external_app.subprocess.DEVNULL,
+            check=False,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

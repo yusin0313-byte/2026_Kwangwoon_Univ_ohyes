@@ -7,6 +7,7 @@ import re
 import subprocess
 import time
 import json
+import shutil
 from urllib import request as urllib_request
 from urllib.error import URLError
 from datetime import datetime
@@ -58,9 +59,8 @@ class ContextRegistry:
 
         removed_keys = set(self.registry) - set(next_registry)
         for registry_key in removed_keys:
-            process = self.processes.pop(registry_key, None)
-            if process and process.poll() is None:
-                process.terminate()
+            if registry_key in self.processes:
+                close_auto_run_process(self, registry_key)
             self.triggered.discard(registry_key)
 
         self.registry = next_registry
@@ -148,10 +148,105 @@ class ContextRegistry:
         return ranges or [(-1, -1)]
 
 
+def list_open_windows():
+    """Return X11 window metadata keyed by window ID."""
+    if not shutil.which("wmctrl"):
+        return {}
+
+    try:
+        result = subprocess.run(
+            ["wmctrl", "-lpx"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+    windows = {}
+    for line in result.stdout.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 5:
+            continue
+        window_id, _desktop, pid, window_class, host = parts[:5]
+        windows[window_id] = {
+            "window_id": window_id,
+            "pid": int(pid) if pid.isdigit() else None,
+            "window_class": window_class,
+            "host": host,
+            "title": parts[5] if len(parts) > 5 else "",
+        }
+    return windows
+
+
+def find_opened_window(previous_windows, file_path, launcher_pid, timeout=4):
+    """Find the new X11 window most likely created for file_path."""
+    if not shutil.which("wmctrl"):
+        return None
+
+    deadline = time.monotonic() + timeout
+    file_name = os.path.basename(file_path).casefold()
+    file_stem = os.path.splitext(file_name)[0]
+
+    while time.monotonic() < deadline:
+        current_windows = list_open_windows()
+        candidates = [
+            window for window_id, window in current_windows.items()
+            if window_id not in previous_windows
+        ]
+        title_matches = [
+            window for window in candidates
+            if file_name in window["title"].casefold()
+            or (file_stem and file_stem in window["title"].casefold())
+        ]
+        pid_matches = [window for window in candidates if window["pid"] == launcher_pid]
+
+        if len(title_matches) == 1:
+            return title_matches[0]
+        if len(pid_matches) == 1:
+            return pid_matches[0]
+        if len(candidates) == 1:
+            return candidates[0]
+        time.sleep(0.25)
+
+    return None
+
+
+def open_auto_run_session(file_path, track_window=False):
+    previous_windows = list_open_windows() if track_window else {}
+    process = subprocess.Popen(["xdg-open", file_path])
+    window = find_opened_window(previous_windows, file_path, process.pid) if track_window else None
+    return {
+        "launcher_process": process,
+        "window_id": window["window_id"] if window else None,
+        "window_class": window["window_class"] if window else None,
+        "window_title": window["title"] if window else None,
+        "file_path": file_path,
+    }
+
+
 def close_auto_run_process(registry_obj, registry_key):
     policy = registry_obj.registry.get(registry_key, {})
     file_path = policy.get("file_path", registry_key)
-    process = registry_obj.processes.pop(registry_key, None)
+    session = registry_obj.processes.pop(registry_key, None)
+    if isinstance(session, dict):
+        process = session.get("launcher_process")
+        window_id = session.get("window_id")
+    else:
+        process = session
+        window_id = None
+
+    window_closed = False
+    if window_id and shutil.which("wmctrl"):
+        result = subprocess.run(
+            ["wmctrl", "-ic", window_id],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        window_closed = result.returncode == 0
+
     if process and process.poll() is None:
         process.terminate()
         try:
@@ -159,10 +254,12 @@ def close_auto_run_process(registry_obj, registry_key):
         except subprocess.TimeoutExpired:
             process.kill()
 
-    # xdg-open often exits after delegating to the real desktop app. Best-effort cleanup
-    # for viewers/editors that keep the opened file path in their command line.
-    subprocess.run(["pkill", "-f", file_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    print(f"[자동 종료] 문맥 이탈로 자동 실행 대상을 종료 시도했습니다: {file_path}")
+    if not window_closed:
+        # Fallback for Wayland, reused application windows, or apps without a trackable X11 window.
+        subprocess.run(["pkill", "-f", file_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    close_method = f"window {window_id}" if window_closed else "process fallback"
+    print(f"[auto_close] closed via {close_method}: {file_path}")
 
 
 def fetch_current_context():
@@ -293,9 +390,12 @@ def context_monitor_thread(registry_obj):
             if is_active_context and registry_key not in registry_obj.triggered:
                 print(f"[auto_run] context matched, opening: {file_path}")
                 try:
-                    process = subprocess.Popen(["xdg-open", file_path])
+                    session = open_auto_run_session(
+                        file_path,
+                        track_window=policy.get("auto_close", False),
+                    )
                     if policy.get("auto_close"):
-                        registry_obj.processes[registry_key] = process
+                        registry_obj.processes[registry_key] = session
                     registry_obj.triggered.add(registry_key)
                 except Exception as e:
                     print(f"[auto_run failed] {file_path}: {e}")
