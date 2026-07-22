@@ -69,6 +69,66 @@ class ContextRegistryRefreshTests(unittest.TestCase):
             registry_key = f"{target_file}#rule-2"
             self.assertTrue(registry.registry[registry_key]["auto_close"])
 
+    def test_latest_policy_format_registers_all_context_dimensions(self):
+        with tempfile.TemporaryDirectory() as mount_point:
+            target_file = os.path.join(mount_point, "report.txt")
+            Path(target_file).touch()
+            registry = external_app.ContextRegistry(mount_point)
+            raw_policy = (
+                b"rule-3|9|18|aa:bb|11:22|/usr/bin/firefox|"
+                b"vpn:on|device:usb:disk:123:drive|auto_run|true"
+            )
+
+            with mock.patch.object(external_app.os, "getxattr", return_value=raw_policy, create=True):
+                registry.refresh_registry()
+
+            policy = registry.registry[f"{target_file}#rule-3"]
+            self.assertEqual(["aa:bb"], policy["wifi"])
+            self.assertEqual(["11:22"], policy["bt"])
+            self.assertEqual(["/usr/bin/firefox"], policy["process"])
+            self.assertEqual(["vpn:on"], policy["network"])
+            self.assertEqual(["device:usb:disk:123:drive"], policy["device"])
+            self.assertTrue(policy["auto_close"])
+
+
+class ContextMatchingTests(unittest.TestCase):
+    def test_all_configured_dimensions_must_match(self):
+        policy = {
+            "time_ranges": [(9, 18)],
+            "wifi": ["aa:bb"],
+            "bt": ["11:22"],
+            "process": ["/usr/bin/firefox"],
+            "network": ["vpn:on"],
+            "device": ["device:usb:disk:123:drive"],
+        }
+        context = {
+            "wifi": [{"bssid": "aa:bb"}],
+            "bt": [{"mac": "11:22"}],
+            "all_processes": [{"path": "/usr/bin/firefox"}],
+            "gateway": {"tun0": 1},
+            "devices": [{
+                "subsystem": "usb",
+                "model": "disk",
+                "serial": "123",
+                "name": "drive",
+            }],
+        }
+
+        self.assertTrue(external_app.policy_matches_context(policy, context, 12))
+        context["bt"] = []
+        self.assertFalse(external_app.policy_matches_context(policy, context, 12))
+
+    def test_x_means_no_condition(self):
+        policy = {
+            "time_ranges": [(-1, -1)],
+            "wifi": [],
+            "bt": [],
+            "process": [],
+            "network": [],
+            "device": [],
+        }
+        self.assertTrue(external_app.policy_matches_context(policy, {}, 3))
+
 
 if __name__ == "__main__":
     unittest.main()
