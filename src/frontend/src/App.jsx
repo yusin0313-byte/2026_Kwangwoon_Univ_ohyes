@@ -221,11 +221,13 @@ function App() {
   return (
     <main className="min-h-screen bg-caafs-ink text-slate-100">
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_top_right,rgba(56,189,248,0.16),transparent_32%),linear-gradient(180deg,rgba(15,23,42,0),rgba(7,17,31,0.92))]" />
-      <div className="relative mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8">
+      <div className="relative mx-auto flex w-full max-w-[1680px] flex-col gap-6 px-4 py-5 sm:px-6 lg:px-8 xl:px-10">
         <Header onRefresh={fetchContext} refreshing={loading.context} />
         {notice && <Notice type={notice.type} message={notice.message} />}
 
-        <section className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_420px]">
+        <SystemOverview context={context} policyCount={policies.length} />
+
+        <section className="grid items-start gap-6 2xl:grid-cols-[minmax(0,1.7fr)_minmax(460px,0.8fr)]">
           <ContextDashboard
             context={context}
             loading={loading.context}
@@ -260,13 +262,13 @@ function App() {
 
 function Header({ onRefresh, refreshing }) {
   return (
-    <header className="flex flex-col gap-4 border-b border-caafs-line/80 pb-5 lg:flex-row lg:items-center lg:justify-between">
+    <header className="flex flex-col gap-4 rounded-2xl border border-slate-700/70 bg-caafs-panel/95 px-5 py-5 shadow-xl shadow-slate-950/20 sm:px-7 lg:flex-row lg:items-center lg:justify-between">
       <div>
         <div className="flex items-center gap-3 text-caafs-cyan">
           <ShieldCheck className="h-7 w-7" />
           <span className="text-sm font-semibold uppercase tracking-[0.28em]">CAAFS Control Plane</span>
         </div>
-        <h1 className="mt-3 text-3xl font-bold tracking-tight text-white sm:text-4xl">CAAFS Policy Manager</h1>
+        <h1 className="mt-2 text-2xl font-bold tracking-tight text-white sm:text-3xl">CAAFS Policy Manager</h1>
       </div>
       <button
         onClick={onRefresh}
@@ -276,6 +278,35 @@ function Header({ onRefresh, refreshing }) {
         문맥 새로고침
       </button>
     </header>
+  );
+}
+
+function SystemOverview({ context, policyCount }) {
+  const summaries = [
+    { icon: Wifi, label: "Wi-Fi", value: (context.wifi || []).length, detail: "감지된 네트워크" },
+    { icon: Bluetooth, label: "Bluetooth", value: (context.bt || []).length, detail: "주변 장치" },
+    { icon: HardDrive, label: "Devices", value: (context.devices || []).length, detail: "연결 장치" },
+    { icon: Cpu, label: "Processes", value: (context.visible_processes || context.process || []).length, detail: "실행 중" },
+    { icon: FileLock2, label: "Policies", value: policyCount, detail: "조회된 정책" }
+  ];
+
+  return (
+    <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      {summaries.map(({ icon: Icon, label, value, detail }) => (
+        <div key={label} className="flex items-center gap-4 rounded-xl border border-slate-700/70 bg-caafs-panel/80 px-4 py-3.5 shadow-lg shadow-slate-950/10">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-sky-400/10 text-sky-200 ring-1 ring-inset ring-sky-400/25">
+            <Icon className="h-5 w-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-baseline gap-2">
+              <span className="text-xl font-bold text-white">{value}</span>
+              <span className="truncate text-sm font-semibold text-slate-200">{label}</span>
+            </div>
+            <p className="truncate text-xs text-slate-500">{detail}</p>
+          </div>
+        </div>
+      ))}
+    </section>
   );
 }
 
@@ -306,9 +337,9 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
     : visibleProcesses;
 
   return (
-    <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
+    <section className="rounded-2xl border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30 sm:p-6">
       <SectionTitle icon={Activity} title="실시간 문맥 대시보드" subtitle="10초 간격 자동 갱신" loading={loading} />
-      <div className="mt-5 grid items-stretch gap-4 md:grid-cols-2 xl:grid-cols-5">
+      <div className="mt-5 grid items-stretch gap-4 md:grid-cols-2">
         <ContextList
           icon={Wifi}
           title="Wi-Fi"
@@ -371,6 +402,7 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
           title="Process"
           emptyText="감지된 실행 프로그램이 없습니다."
           items={processList}
+          className="md:col-span-2"
           action={(
             <button
               type="button"
@@ -400,21 +432,21 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
   );
 }
 
-function ContextList({ icon: Icon, title, items, emptyText, renderItem, action }) {
+function ContextList({ icon: Icon, title, items, emptyText, renderItem, action, className = "" }) {
   return (
-    <div className="flex h-full min-h-44 flex-col rounded-lg border border-slate-700/80 bg-caafs-panel2/80 p-4">
+    <div className={`flex h-full min-h-52 flex-col rounded-xl border border-slate-700/70 bg-caafs-panel2/70 p-4 shadow-inner shadow-slate-950/10 ${className}`}>
       <div className="flex items-center gap-2 text-sky-200">
         <Icon className="h-5 w-5" />
         <h2 className="font-semibold">{title}</h2>
         {action}
         <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">{items.length}</span>
       </div>
-      <div className="mt-4 min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+      <div className="mt-4 max-h-64 min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
         {items.length === 0 ? (
           <p className="rounded-lg border border-dashed border-slate-700 px-3 py-5 text-center text-sm text-slate-400">{emptyText}</p>
         ) : (
           items.map((item, index) => (
-            <div key={`${title}-${index}`} className="rounded-lg border border-slate-700 bg-slate-950/30 p-3">
+            <div key={`${title}-${index}`} className="rounded-lg border border-slate-700/80 bg-slate-950/35 p-3 transition hover:border-sky-400/30 hover:bg-slate-900/60">
               {renderItem(item)}
             </div>
           ))
@@ -470,7 +502,7 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
   const update = (field, value) => onChange((prev) => ({ ...prev, [field]: value }));
 
   return (
-    <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
+    <section className="rounded-2xl border border-caafs-line bg-caafs-panel/95 p-5 shadow-2xl shadow-slate-950/30 sm:p-6">
       <SectionTitle icon={FileLock2} title="정책 주입/수정" subtitle="xattr user.cafs.policy 설정" />
       <form onSubmit={onSubmit} className="mt-5 space-y-4">
         <label className="block">
@@ -836,7 +868,7 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
   const [isFolderBrowserOpen, setIsFolderBrowserOpen] = useState(false);
 
   return (
-    <section className="rounded-lg border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30">
+    <section className="rounded-2xl border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30 sm:p-6">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
         <SectionTitle icon={Database} title="정책 스캔 및 관리" subtitle="폴더 내 파일별 xattr 정책 조회" />
         <div className="flex w-full flex-col gap-2 sm:flex-row lg:max-w-2xl">
@@ -862,7 +894,7 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
       <div className="mt-5 overflow-hidden rounded-lg border border-slate-700">
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-700 text-left text-sm">
-            <thead className="bg-slate-950/70 text-xs uppercase tracking-wider text-slate-400">
+            <thead className="sticky top-0 z-10 bg-slate-950 text-xs uppercase tracking-wider text-slate-400">
               <tr>
                 <th className="px-4 py-3">파일</th>
                 <th className="px-4 py-3">Rule ID</th>
