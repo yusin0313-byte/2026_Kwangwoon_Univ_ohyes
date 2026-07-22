@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOUNT_DIR="${CAAFS_MOUNT_DIR:-/tmp/fuse_mount}"
+DATA_DIR="/tmp/fuse_root"
 API_PORT="${PORT:-5000}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 RUN_MODE="${1:-check}"
@@ -45,7 +46,7 @@ build_all() {
     run_step make caafs_daemon
     run_step make -C external_module
     run_step make -C detector wifi_detector bt_detector_dbus process_detector gateway_detector dev_detector
-    run_step python3 -m py_compile src/backend/api_server.py
+    run_step python3 -m py_compile src/backend/api_server.py src/external_app.py
 
     if [ -f src/frontend/package.json ]; then
         need_cmd npm
@@ -85,19 +86,20 @@ run_all() {
     build_all
 
     mkdir -p "$MOUNT_DIR"
+    mkdir -p -m 0755 "$DATA_DIR"
     export DISPLAY="${DISPLAY:-:0}"
 
     log "Launching CAAFS services in separate terminals."
     terminal_cmd "aggregator" "cd '$ROOT_DIR' && ./context_aggregator" &
     sleep 1
 
-    terminal_cmd "helper" "cd '$ROOT_DIR' && ./external_module/ext_helper" &
-    sleep 1
-
     terminal_cmd "fuse" "cd '$ROOT_DIR' && sudo ./caafs_daemon '$MOUNT_DIR' -f -s -d -o allow_other" &
     sleep 1
 
     terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' python3 src/backend/api_server.py" &
+    sleep 1
+
+    terminal_cmd "external-app" "cd '$ROOT_DIR' && CAAFS_DATA_ROOT='$DATA_DIR' CAAFS_CONTEXT_API='http://127.0.0.1:$API_PORT/api/context' python3 src/external_app.py" &
     sleep 1
 
     if [ -f src/frontend/package.json ]; then

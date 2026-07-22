@@ -69,6 +69,114 @@ class ContextRegistryRefreshTests(unittest.TestCase):
             registry_key = f"{target_file}#rule-2"
             self.assertTrue(registry.registry[registry_key]["auto_close"])
 
+    def test_latest_policy_format_registers_all_context_dimensions(self):
+        with tempfile.TemporaryDirectory() as mount_point:
+            target_file = os.path.join(mount_point, "report.txt")
+            Path(target_file).touch()
+            registry = external_app.ContextRegistry(mount_point)
+            raw_policy = (
+                b"rule-3|9|18|aa:bb|11:22|/usr/bin/firefox|"
+                b"vpn:on|device:usb:disk:123:drive|auto_run|true"
+            )
+
+            with mock.patch.object(external_app.os, "getxattr", return_value=raw_policy, create=True):
+                registry.refresh_registry()
+
+            policy = registry.registry[f"{target_file}#rule-3"]
+            self.assertEqual(["aa:bb"], policy["wifi"])
+            self.assertEqual(["11:22"], policy["bt"])
+            self.assertEqual(["/usr/bin/firefox"], policy["process"])
+            self.assertEqual(["vpn:on"], policy["network"])
+            self.assertEqual(["device:usb:disk:123:drive"], policy["device"])
+            self.assertTrue(policy["auto_close"])
+
+
+class ContextMatchingTests(unittest.TestCase):
+    def test_all_configured_dimensions_must_match(self):
+        policy = {
+            "time_ranges": [(9, 18)],
+            "wifi": ["aa:bb"],
+            "bt": ["11:22"],
+            "process": ["/usr/bin/firefox"],
+            "network": ["vpn:on"],
+            "device": ["device:usb:disk:123:drive"],
+        }
+        context = {
+            "wifi": [{"bssid": "aa:bb"}],
+            "bt": [{"mac": "11:22"}],
+            "all_processes": [{"path": "/usr/bin/firefox"}],
+            "gateway": {"tun0": 1},
+            "devices": [{
+                "subsystem": "usb",
+                "model": "disk",
+                "serial": "123",
+                "name": "drive",
+            }],
+        }
+
+        self.assertTrue(external_app.policy_matches_context(policy, context, 12))
+        context["bt"] = []
+        self.assertFalse(external_app.policy_matches_context(policy, context, 12))
+
+    def test_x_means_no_condition(self):
+        policy = {
+            "time_ranges": [(-1, -1)],
+            "wifi": [],
+            "bt": [],
+            "process": [],
+            "network": [],
+            "device": [],
+        }
+        self.assertTrue(external_app.policy_matches_context(policy, {}, 3))
+
+
+class AutoCloseWindowTests(unittest.TestCase):
+    @mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/wmctrl")
+    def test_open_session_tracks_new_window(self, _which):
+        launcher = mock.Mock(pid=1234)
+        before = {"0x01": {"window_id": "0x01"}}
+        after = {
+            **before,
+            "0x02": {
+                "window_id": "0x02",
+                "pid": 4321,
+                "window_class": "evince.Evince",
+                "title": "report.pdf — Document Viewer",
+            },
+        }
+
+        with mock.patch.object(external_app, "list_open_windows", side_effect=[before, after]), \
+                mock.patch.object(external_app.subprocess, "Popen", return_value=launcher):
+            session = external_app.open_auto_run_session("/tmp/report.pdf", track_window=True)
+
+        self.assertEqual("0x02", session["window_id"])
+        self.assertEqual("evince.Evince", session["window_class"])
+
+    @mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/wmctrl")
+    def test_close_prefers_tracked_window_without_pkill(self, _which):
+        launcher = mock.Mock()
+        launcher.poll.return_value = 0
+        registry_key = "/tmp/report.pdf#rule"
+        registry = mock.Mock()
+        registry.registry = {registry_key: {"file_path": "/tmp/report.pdf"}}
+        registry.processes = {
+            registry_key: {
+                "launcher_process": launcher,
+                "window_id": "0x02",
+            }
+        }
+
+        wmctrl_result = mock.Mock(returncode=0)
+        with mock.patch.object(external_app.subprocess, "run", return_value=wmctrl_result) as run:
+            external_app.close_auto_run_process(registry, registry_key)
+
+        run.assert_called_once_with(
+            ["wmctrl", "-ic", "0x02"],
+            stdout=external_app.subprocess.DEVNULL,
+            stderr=external_app.subprocess.DEVNULL,
+            check=False,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

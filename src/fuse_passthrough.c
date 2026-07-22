@@ -467,7 +467,12 @@ static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
     cfg->attr_timeout = 0;
     cfg->negative_timeout = 0;
 
-    mkdir(rootdir, 0666);
+    if (mkdir(rootdir, 0755) == -1 && errno != EEXIST) {
+        fprintf(stderr, "Failed to create FUSE data directory %s: %s\n",
+                rootdir, strerror(errno));
+        write_log("op=init path=%s result=-1 error=%s", rootdir, strerror(errno));
+        return NULL;
+    }
 
     // 외부 파이썬 팝업용 소켓 셋업 (논블로킹)
     external_fd = socket(AF_UNIX, SOCK_DGRAM, 0);

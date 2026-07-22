@@ -6,10 +6,16 @@ import tkinter as tk
 import re
 import subprocess
 import time
+import json
+import shutil
+from urllib import request as urllib_request
+from urllib.error import URLError
 from datetime import datetime
 
-HEADER_FILE_PATH = "../include/caafs_socket.h"
-MOUNT_POINT = "/tmp/fuse_root"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+HEADER_FILE_PATH = os.path.join(BASE_DIR, "..", "include", "caafs_socket.h")
+MOUNT_POINT = os.environ.get("CAAFS_DATA_ROOT", "/tmp/fuse_root")
+CONTEXT_API_URL = os.environ.get("CAAFS_CONTEXT_API", "http://127.0.0.1:5000/api/context")
 
 def get_socket_path_from_header(header_path, define_macro):
     """C 헤더 파일에서 소켓 경로 동적 추출"""
@@ -45,45 +51,89 @@ class ContextRegistry:
 
     def refresh_registry(self):
         """Discover auto_run policies added after the initial mount scan."""
+        next_registry = {}
         for root, dirs, files in os.walk(self.mount_point):
             dirs[:] = [d for d in dirs if not d.startswith('.')]
             for file in files:
-                self._scan_single_file(os.path.join(root, file))
-    def _scan_single_file(self, file_path):
+                self._scan_single_file(os.path.join(root, file), next_registry)
+
+        removed_keys = set(self.registry) - set(next_registry)
+        for registry_key in removed_keys:
+            if registry_key in self.processes:
+                close_auto_run_process(self, registry_key)
+            self.triggered.discard(registry_key)
+
+        self.registry = next_registry
+
+    def _scan_single_file(self, file_path, target_registry=None):
+        target_registry = self.registry if target_registry is None else target_registry
         try:
             xattr_bytes = os.getxattr(file_path, self.xattr_key)
             for raw_policy in xattr_bytes.decode('utf-8').splitlines():
-                parts = raw_policy.split('|')
-                if len(parts) < 4:
+                policy = self._parse_policy(raw_policy)
+                if not policy or policy["action"] != "auto_run":
                     continue
 
-                action = None
-                auto_close = False
-                if len(parts) >= 8:
-                    action = parts[6].strip()
-                    auto_close = parts[7].strip().lower() == "true"
-                elif len(parts) == 7:
-                    if parts[6].strip().lower() in ("true", "false"):
-                        action = parts[5].strip()
-                        auto_close = parts[6].strip().lower() == "true"
-                    else:
-                        action = parts[6].strip()
-                elif len(parts) == 6:
-                    action = parts[5].strip()
-                elif len(parts) == 4:
-                    action = parts[3].strip()
-
-                if action == "auto_run":
-                    rule_id = parts[0].strip()
-                    registry_key = f"{file_path}#{rule_id}"
-                    self.registry[registry_key] = {
-                        "file_path": file_path,
-                        "rule_id": rule_id,
-                        "time_ranges": self._parse_time_ranges(parts[1], parts[2]),
-                        "auto_close": auto_close,
-                    }
+                registry_key = f"{file_path}#{policy['rule_id']}"
+                target_registry[registry_key] = {
+                    "file_path": file_path,
+                    "rule_id": policy["rule_id"],
+                    "time_ranges": self._parse_time_ranges(policy["start"], policy["end"]),
+                    "wifi": self._parse_values(policy["wifi"]),
+                    "bt": self._parse_values(policy["bt"]),
+                    "process": self._parse_values(policy["process"]),
+                    "network": self._parse_values(policy["network"]),
+                    "device": self._parse_values(policy["device"]),
+                    "auto_close": policy["auto_close"],
+                }
         except OSError:
             pass
+
+    @staticmethod
+    def _parse_policy(raw_policy):
+        parts = [part.strip() for part in raw_policy.split('|')]
+        option = "false"
+        network = device = "X"
+
+        if len(parts) == 4:
+            rule_id, start, end, action = parts
+            wifi = bt = process = "X"
+        elif len(parts) == 6:
+            rule_id, start, end, wifi, bt, action = parts
+            process = "X"
+        elif len(parts) == 7:
+            if parts[6].lower() in ("true", "false"):
+                rule_id, start, end, wifi, bt, action, option = parts
+                process = "X"
+            else:
+                rule_id, start, end, wifi, bt, process, action = parts
+        elif len(parts) == 8:
+            rule_id, start, end, wifi, bt, process, action, option = parts
+        elif len(parts) == 9:
+            rule_id, start, end, wifi, bt, process, network, device, action = parts
+        elif len(parts) == 10:
+            rule_id, start, end, wifi, bt, process, network, device, action, option = parts
+        else:
+            return None
+
+        return {
+            "rule_id": rule_id,
+            "start": start,
+            "end": end,
+            "wifi": wifi,
+            "bt": bt,
+            "process": process,
+            "network": network,
+            "device": device,
+            "action": action,
+            "auto_close": action == "auto_run" and option.lower() == "true",
+        }
+
+    @staticmethod
+    def _parse_values(raw_value):
+        if not raw_value or raw_value.strip().upper() == "X":
+            return []
+        return [value.strip() for value in raw_value.split(',') if value.strip()]
 
     def _parse_time_ranges(self, start_raw, end_raw):
         if start_raw.strip() == "X":
@@ -98,10 +148,105 @@ class ContextRegistry:
         return ranges or [(-1, -1)]
 
 
+def list_open_windows():
+    """Return X11 window metadata keyed by window ID."""
+    if not shutil.which("wmctrl"):
+        return {}
+
+    try:
+        result = subprocess.run(
+            ["wmctrl", "-lpx"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+    windows = {}
+    for line in result.stdout.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 5:
+            continue
+        window_id, _desktop, pid, window_class, host = parts[:5]
+        windows[window_id] = {
+            "window_id": window_id,
+            "pid": int(pid) if pid.isdigit() else None,
+            "window_class": window_class,
+            "host": host,
+            "title": parts[5] if len(parts) > 5 else "",
+        }
+    return windows
+
+
+def find_opened_window(previous_windows, file_path, launcher_pid, timeout=4):
+    """Find the new X11 window most likely created for file_path."""
+    if not shutil.which("wmctrl"):
+        return None
+
+    deadline = time.monotonic() + timeout
+    file_name = os.path.basename(file_path).casefold()
+    file_stem = os.path.splitext(file_name)[0]
+
+    while time.monotonic() < deadline:
+        current_windows = list_open_windows()
+        candidates = [
+            window for window_id, window in current_windows.items()
+            if window_id not in previous_windows
+        ]
+        title_matches = [
+            window for window in candidates
+            if file_name in window["title"].casefold()
+            or (file_stem and file_stem in window["title"].casefold())
+        ]
+        pid_matches = [window for window in candidates if window["pid"] == launcher_pid]
+
+        if len(title_matches) == 1:
+            return title_matches[0]
+        if len(pid_matches) == 1:
+            return pid_matches[0]
+        if len(candidates) == 1:
+            return candidates[0]
+        time.sleep(0.25)
+
+    return None
+
+
+def open_auto_run_session(file_path, track_window=False):
+    previous_windows = list_open_windows() if track_window else {}
+    process = subprocess.Popen(["xdg-open", file_path])
+    window = find_opened_window(previous_windows, file_path, process.pid) if track_window else None
+    return {
+        "launcher_process": process,
+        "window_id": window["window_id"] if window else None,
+        "window_class": window["window_class"] if window else None,
+        "window_title": window["title"] if window else None,
+        "file_path": file_path,
+    }
+
+
 def close_auto_run_process(registry_obj, registry_key):
     policy = registry_obj.registry.get(registry_key, {})
     file_path = policy.get("file_path", registry_key)
-    process = registry_obj.processes.pop(registry_key, None)
+    session = registry_obj.processes.pop(registry_key, None)
+    if isinstance(session, dict):
+        process = session.get("launcher_process")
+        window_id = session.get("window_id")
+    else:
+        process = session
+        window_id = None
+
+    window_closed = False
+    if window_id and shutil.which("wmctrl"):
+        result = subprocess.run(
+            ["wmctrl", "-ic", window_id],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        window_closed = result.returncode == 0
+
     if process and process.poll() is None:
         process.terminate()
         try:
@@ -109,10 +254,79 @@ def close_auto_run_process(registry_obj, registry_key):
         except subprocess.TimeoutExpired:
             process.kill()
 
-    # xdg-open often exits after delegating to the real desktop app. Best-effort cleanup
-    # for viewers/editors that keep the opened file path in their command line.
-    subprocess.run(["pkill", "-f", file_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    print(f"[자동 종료] 문맥 이탈로 자동 실행 대상을 종료 시도했습니다: {file_path}")
+    if not window_closed:
+        # Fallback for Wayland, reused application windows, or apps without a trackable X11 window.
+        subprocess.run(["pkill", "-f", file_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    close_method = f"window {window_id}" if window_closed else "process fallback"
+    print(f"[auto_close] closed via {close_method}: {file_path}")
+
+
+def fetch_current_context():
+    """Read the detector context exposed by the local Flask backend."""
+    try:
+        with urllib_request.urlopen(CONTEXT_API_URL, timeout=3) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (URLError, TimeoutError, OSError, ValueError) as error:
+        print(f"[context unavailable] {error}")
+        return None
+
+
+def _matches_any(required, available):
+    return not required or bool(set(required) & set(available))
+
+
+def policy_matches_context(policy, context, current_hour):
+    """Evaluate every policy dimension using the same AND semantics as FUSE."""
+    time_matches = any(
+        start_t == -1
+        or (start_t <= end_t and start_t <= current_hour <= end_t)
+        or (start_t > end_t and (current_hour >= start_t or current_hour <= end_t))
+        for start_t, end_t in policy["time_ranges"]
+    )
+    if not time_matches:
+        return False
+
+    wifi_values = [item.get("bssid", "") for item in context.get("wifi", [])]
+    connected_wifi = context.get("connected_wifi") or {}
+    if connected_wifi.get("bssid"):
+        wifi_values.append(connected_wifi["bssid"])
+
+    bt_values = [item.get("mac", "") for item in context.get("bt", [])]
+    bt_values.extend(item.get("mac", "") for item in context.get("connected_bt", []))
+
+    process_values = [
+        item.get("path", "")
+        for item in context.get("all_processes", context.get("process", []))
+    ]
+
+    network_values = []
+    gateway = context.get("gateway") or {}
+    if gateway.get("gw_mac"):
+        network_values.append(f"gw:{gateway['gw_mac']}")
+    if gateway.get("subnet"):
+        network_values.append(f"subnet:{gateway['subnet']}")
+    network_values.append(f"vpn:{'on' if gateway.get('tun0') else 'off'}")
+    if connected_wifi.get("bssid"):
+        network_values.append(f"connected_wifi:{connected_wifi['bssid']}")
+
+    device_values = [
+        "device:{subsystem}:{model}:{serial}:{name}".format(
+            subsystem=item.get("subsystem") or "unknown",
+            model=item.get("model") or "NULL",
+            serial=item.get("serial") or "NULL",
+            name=item.get("name") or "unknown",
+        )
+        for item in context.get("devices", [])
+    ]
+
+    return all((
+        _matches_any(policy["wifi"], wifi_values),
+        _matches_any(policy["bt"], bt_values),
+        _matches_any(policy["process"], process_values),
+        _matches_any(policy["network"], network_values),
+        _matches_any(policy["device"], device_values),
+    ))
 # ====================================================================
 # ⏰ [모듈 2] 문맥 모니터링 및 자동 실행 스레드
 # ====================================================================
@@ -159,32 +373,29 @@ def legacy_context_monitor_thread(registry_obj):
 # 🛡️ [모듈 3] 소켓 통신 및 방어 팝업 스레드 (렌더링 안정화)
 # ====================================================================
 def context_monitor_thread(registry_obj):
-    """Run auto_run policies when their time context becomes active."""
+    """Run auto_run policies when all configured context dimensions match."""
     while True:
         registry_obj.refresh_registry()
         current_hour = datetime.now().hour
+        context = fetch_current_context()
+
+        if context is None or "error" in context:
+            time.sleep(10)
+            continue
 
         for registry_key, policy in list(registry_obj.registry.items()):
             file_path = policy["file_path"]
-            is_active_context = False
-
-            for start_t, end_t in policy["time_ranges"]:
-                if start_t == -1:
-                    is_active_context = True
-                elif start_t <= end_t:
-                    is_active_context = start_t <= current_hour <= end_t
-                else:
-                    is_active_context = current_hour >= start_t or current_hour <= end_t
-
-                if is_active_context:
-                    break
+            is_active_context = policy_matches_context(policy, context, current_hour)
 
             if is_active_context and registry_key not in registry_obj.triggered:
                 print(f"[auto_run] context matched, opening: {file_path}")
                 try:
-                    process = subprocess.Popen(["xdg-open", file_path])
+                    session = open_auto_run_session(
+                        file_path,
+                        track_window=policy.get("auto_close", False),
+                    )
                     if policy.get("auto_close"):
-                        registry_obj.processes[registry_key] = process
+                        registry_obj.processes[registry_key] = session
                     registry_obj.triggered.add(registry_key)
                 except Exception as e:
                     print(f"[auto_run failed] {file_path}: {e}")
