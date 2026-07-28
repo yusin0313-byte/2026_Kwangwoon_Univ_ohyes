@@ -25,6 +25,17 @@ def load_external_app():
 external_app = load_external_app()
 
 
+def _fake_getxattr(policies):
+    """os.getxattr raises OSError (ENODATA) when a path has no xattr set --
+    mirror that instead of letting an unregistered path KeyError."""
+    def _get(path, _key):
+        if path not in policies:
+            raise OSError(61, "No data available")
+        return policies[path]
+
+    return _get
+
+
 class ContextRegistryRefreshTests(unittest.TestCase):
     def test_refresh_discovers_file_created_after_initial_scan(self):
         policies = {}
@@ -33,7 +44,7 @@ class ContextRegistryRefreshTests(unittest.TestCase):
             with mock.patch.object(
                 external_app.os,
                 "getxattr",
-                side_effect=lambda path, _key: policies[path],
+                side_effect=_fake_getxattr(policies),
                 create=True,
             ):
                 registry.build_initial_registry()
@@ -50,6 +61,31 @@ class ContextRegistryRefreshTests(unittest.TestCase):
             self.assertEqual(
                 [(-1, -1)],
                 registry.registry[registry_key]["time_ranges"],
+            )
+
+    def test_refresh_discovers_folder_level_auto_run_policy(self):
+        # A folder can carry its own auto_run policy (e.g. "open a file
+        # manager here on context entry") separately from any file inside it.
+        policies = {}
+        with tempfile.TemporaryDirectory() as mount_point:
+            restricted_folder = os.path.join(mount_point, "restricted")
+            os.mkdir(restricted_folder)
+            policies[restricted_folder] = b"folder-rule|X|X|wifi|bt|auto_run"
+
+            registry = external_app.ContextRegistry(mount_point)
+            with mock.patch.object(
+                external_app.os,
+                "getxattr",
+                side_effect=_fake_getxattr(policies),
+                create=True,
+            ):
+                registry.build_initial_registry()
+
+            registry_key = f"{restricted_folder}#folder-rule"
+            self.assertIn(registry_key, registry.registry)
+            self.assertEqual(
+                restricted_folder,
+                registry.registry[registry_key]["file_path"],
             )
 
     def test_auto_close_is_an_option_on_auto_run_policy(self):
