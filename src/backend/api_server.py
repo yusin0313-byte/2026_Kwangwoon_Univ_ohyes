@@ -359,7 +359,9 @@ def create_app():
         def collect_policies(path, file_name, target_type, is_scan_root=False):
             try:
                 raw_policy = os.getxattr(path, XATTR_KEY).decode("utf-8")
-            except OSError:
+            except (OSError, AttributeError):
+                # AttributeError: os.getxattr doesn't exist on non-Linux platforms
+                # (e.g. running the test suite on Windows) -- treat as "no policy".
                 return
 
             parsed_policies = parse_policy_blob(raw_policy)
