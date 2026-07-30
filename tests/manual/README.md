@@ -3,6 +3,9 @@
 `tests/*.py`(자동, 실제 통과), `tests/c/*.c`(명세서용, 아직 컴파일 안 됨)와 달리
 이 폴더는 **실제 데스크톱 화면을 봐야 확인되는 것들**을 모아둡니다.
 
+- **`webui_manual_checklist.md`** — 담당 영역(정책 설정기 웹 UI, external_app.py,
+  파일 단위 deny/read_only) 전체를 순서대로 훑는 체크리스트. 여기부터 시작하면 됨.
+
 - **`check_auto_run_scope.sh`** — auto_run 적용 범위 확인. `xdg-open`은 파일
   경로만 받고 어떤 프로그램을 열지는 OS의 MIME 기본 프로그램 설정에 맡기기
   때문에, "어떤 프로그램까지 되는가"는 실제로는 "어떤 파일 타입까지 되는가"를
