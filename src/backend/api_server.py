@@ -9,12 +9,14 @@ from flask_cors import CORS
 
 # --- C header-compatible constants ---
 MAX_BT_DEVICE = 20
+MAX_CONNECTED_BT = 8          # caafs_struct.h 와 동일 (connected_bt 배열 크기)
 BT_NAME_SIZE = 248
 WIFI_SCAN_MAX = 32
 WIFI_CONTEXT_NEEDED = 5
 MAX_PROCESS_CONTEXT = 256
 PROCESS_NAME_SIZE = 128
 PROCESS_PATH_SIZE = 256
+DEVICE_MAX = 64               # caafs_struct.h DeviceTable list 크기
 
 SHM_NAME = "/caafs_context"
 SEM_NAME = "/caafs_sema"
@@ -111,12 +113,42 @@ class ProcessSharedContext(ctypes.Structure):
     ]
 
 
+class Gateway(ctypes.Structure):
+    _fields_ = [
+        ("gw_mac", ctypes.c_char * 24),
+        ("subnet", ctypes.c_char * 64),
+        ("tun0", ctypes.c_int)
+    ]
+
+
+class DeviceInfo(ctypes.Structure):
+    _fields_ = [
+        ("subsystem", ctypes.c_char * 16),
+        ("name", ctypes.c_char * 64),
+        ("model", ctypes.c_char * 64),
+        ("serial", ctypes.c_char * 64),
+        ("connected_at", ctypes.c_long)   # time_t
+    ]
+
+
+class DeviceTable(ctypes.Structure):
+    _fields_ = [
+        ("list", DeviceInfo * DEVICE_MAX),
+        ("count", ctypes.c_int)
+    ]
+
+
+# C 의 caafs_struct.h `Context` 와 필드 순서·구성이 반드시 1:1 로 일치해야 함.
+# (순서가 어긋나면 bt 뒤 필드들의 읽기 오프셋이 밀려 wifi/process 가 빈 값이 됨)
 class Context(ctypes.Structure):
     _fields_ = [
         ("bt", BTDevice * MAX_BT_DEVICE),
+        ("connected_bt", BTDevice * MAX_CONNECTED_BT),   # 누락되어 있던 필드
         ("Wifis", Wifi * WIFI_CONTEXT_NEEDED),
-        ("connected_Wifi", Wifi),
-        ("process", ProcessSharedContext)
+        ("process", ProcessSharedContext),               # C 는 connected_Wifi 보다 먼저
+        ("connected_Wifi", Wifi),                        # C 는 process 뒤
+        ("GW", Gateway),
+        ("Devices", DeviceTable)
     ]
 
 
