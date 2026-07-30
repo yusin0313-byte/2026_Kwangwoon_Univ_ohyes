@@ -26,8 +26,8 @@ int set_socket()
 
     /*소켓 만들기*/
     /*sock_fd setting*/
-    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0);
-
+    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0); 
+    
     /*목적지 설정*/
     addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
     strcpy(addr.sun_path,AGGREGATOR_SOCKET); /*set socket path*/
@@ -45,10 +45,10 @@ int scan_wifi(Wifi* Wifis)
 {
     system("wpa_cli scan > /dev/null 2>&1");  // 스캔 직접 트리거, 출력 결과는 날리기
     sleep(5);                // 완료 대기
-
+    
     FILE* fp = popen("wpa_cli scan_results","r");/* 스캔 결과 얻기*/
     if(!fp){printf("popen failure.\n"); return -1;}
-
+        
     char line[ WIFI_SCAN_LINE_LEN ] = {0};
 
         /*첫 두 줄 skip*/
@@ -74,9 +74,9 @@ int scan_wifi(Wifi* Wifis)
         mvprintw(i+2,0,"[WIFI] BSSID: %s, %d dBm, SSID: %s\n", Wifis[i].bssid,Wifis[i].signal,Wifis[i].ssid);
     }
     mvprintw(printcounter+2,0,"====================================================================");
-
+    
     refresh();
-
+    
     return n; /* 스캔 한 수 만큼 리턴*/
 }
 
@@ -97,7 +97,7 @@ int get_connected_wifi(Wifi* out)
         else if(!strncmp(line,"wpa_state=COMPLETED",19)) connected=1;
     }
     pclose(fp);
-
+    
     if(!connected) return -1;
     *out = w;
     return 0;
@@ -105,46 +105,6 @@ int get_connected_wifi(Wifi* out)
 }
 
 /* sudo ./wifi_detector로 실행*/
-int scan_connected_wifi(Wifi* connected_wifi, Wifi* scanned_wifis, int scanned_count)
-{
-    memset(connected_wifi, 0, sizeof(Wifi));
-
-    FILE* fp = popen("wpa_cli status 2>/dev/null", "r");
-    if (!fp) return -1;
-
-    char line[WIFI_SCAN_LINE_LEN] = {0};
-    char bssid[sizeof(connected_wifi->bssid)] = {0};
-    char ssid[sizeof(connected_wifi->ssid)] = {0};
-
-    while (fgets(line, sizeof(line), fp)) {
-        if (strncmp(line, "bssid=", 6) == 0) {
-            sscanf(line + 6, "%17s", bssid);
-        } else if (strncmp(line, "ssid=", 5) == 0) {
-            sscanf(line + 5, "%32[^\n]", ssid);
-        }
-    }
-
-    pclose(fp);
-
-    if (bssid[0] == '\0') return 0;
-
-    snprintf(connected_wifi->bssid, sizeof(connected_wifi->bssid), "%s", bssid);
-    snprintf(connected_wifi->ssid, sizeof(connected_wifi->ssid), "%s", ssid);
-
-    for (int i = 0; i < scanned_count; i++) {
-        if (strcmp(scanned_wifis[i].bssid, bssid) == 0) {
-            connected_wifi->signal = scanned_wifis[i].signal;
-            if (connected_wifi->ssid[0] == '\0') {
-                snprintf(connected_wifi->ssid, sizeof(connected_wifi->ssid), "%s", scanned_wifis[i].ssid);
-            }
-            return 1;
-        }
-    }
-
-    connected_wifi->signal = 1;
-    return 1;
-}
-
 int main ()
 {
     int sock_create_ret = set_socket();
@@ -183,11 +143,9 @@ int main ()
         }
 
         /*전송*/
-        DGRAM_Event sent_data = {0};
+        DGRAM_Event sent_data;
         sent_data.type = WIFI;
-        int copy_count = n > WIFI_SCAN_MAX ? WIFI_SCAN_MAX : n;
-        memcpy(sent_data.data.wifi_context.Wifis, Wifis, sizeof(Wifi) * copy_count);
-        scan_connected_wifi(&sent_data.data.wifi_context.connected_Wifi, Wifis, copy_count);
+        memcpy(sent_data.data.Wifis,Wifis,sizeof(Wifi)*n);
 
         sendto(aggregator_sock_fd,&sent_data,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr, sizeof(addr));
 
@@ -196,10 +154,10 @@ int main ()
         connected_wifi.type = CONNECTED_WIFI;
 
         if(get_connected_wifi(&connected_wifi.data.connected_Wifi) !=0) //연결된 WIFI 얻기
-        {
+        { 
             memset(&connected_wifi.data.connected_Wifi,0,sizeof(Wifi)); //연결된 AP없을 시 0으로 set
         }
-
+        
         /*모니터링 용 값 출력*/
         /*연결 AP 화면 출력*/
         mvprintw(9,0,"===================== [CONNECTED WIFI] =====================");
@@ -217,7 +175,7 @@ int main ()
 
 
         read(tfd,&exp,sizeof(exp)); /*30sec wait*/
-
+        
     }
     endwin();
 }
@@ -258,7 +216,6 @@ b4:a9:4f:5c:4b:26       2447    -78     [WPA-PSK-CCMP+TKIP][WPA2-PSK-CCMP+TKIP][
 1c:39:29:16:1b:1b       2462    -82     [WPA2-PSK-CCMP][WPS][ESS]       AT_401_PAC_910604_WW_1b1b
 
 */
-
 
 
 
