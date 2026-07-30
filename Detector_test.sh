@@ -61,14 +61,14 @@ ip route show default         # 동글만 남았는지 확인용 출력
 
 
 
-# === 감지기 실행 ================================================================================================
+# === 수집기 및 FUSE 실행 ================================================================================================
 gnome-terminal --window --zoom=0.7 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; echo '[종료됨] Enter로 창 닫기'; read" &
-
-# gnome-terminal --window --title="helper"     -- bash -c "make -C external_module && ./external_module/ext_helper; exec bash" &
 
 gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make caafs_daemon && sudo ./caafs_daemon $MOUNT -f -s -d -o allow_other; echo '[종료됨] Enter로 창 닫기'; read" &
 read -p "fuse 비밀번호 입력 완료 후 Enter..."
 
+
+# === 감지기 실행 ================================================================================================
 
 # === wpa_supplicant 수동 실행 명령어들: ==
 #       nmcli connect가 NM 통해 이미 띄우므로 불필요. 직접 띄우면 인터페이스 점유→GW 충돌 
