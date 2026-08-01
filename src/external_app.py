@@ -54,6 +54,9 @@ class ContextRegistry:
         next_registry = {}
         for root, dirs, files in os.walk(self.mount_point):
             dirs[:] = [d for d in dirs if not d.startswith('.')]
+            # A folder can carry its own auto_run policy (e.g. "open a file
+            # manager here on context entry"), not just the files inside it.
+            self._scan_single_file(root, next_registry)
             for file in files:
                 self._scan_single_file(os.path.join(root, file), next_registry)
 

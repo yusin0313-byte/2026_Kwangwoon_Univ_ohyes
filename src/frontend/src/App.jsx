@@ -68,6 +68,7 @@ function App() {
     devices: []
   });
   const [policies, setPolicies] = useState([]);
+  const [scanRootPolicy, setScanRootPolicy] = useState(null);
   const [scanPath, setScanPath] = useState("");
   const [showHiddenProcesses, setShowHiddenProcesses] = useState(false);
   const [loading, setLoading] = useState({ context: false, policies: false, submit: false, delete: "" });
@@ -139,9 +140,11 @@ function App() {
       const data = await requestJson(`/policies?path=${encodeURIComponent(scanPath.trim())}`);
       const result = Array.isArray(data) ? data : data.policies || [];
       setPolicies(result);
+      setScanRootPolicy(Array.isArray(data) ? null : data.scan_root_effective_policy || null);
       showNotice("success", `${result.length}개의 정책을 불러왔습니다.`);
     } catch (error) {
       setPolicies([]);
+      setScanRootPolicy(null);
       showNotice("error", `정책 목록을 불러오지 못했습니다. (${error.message})`);
     } finally {
       setLoading((prev) => ({ ...prev, policies: false }));
@@ -248,6 +251,7 @@ function App() {
 
         <PolicyTable
           policies={policies}
+          scanRootPolicy={scanRootPolicy}
           scanPath={scanPath}
           loading={loading}
           onScanPathChange={setScanPath}
@@ -458,6 +462,7 @@ function ContextList({ icon: Icon, title, items, emptyText, renderItem, action, 
 
 function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onSubmit }) {
   const [isFileBrowserOpen, setIsFileBrowserOpen] = useState(false);
+  const [targetKind, setTargetKind] = useState("file");
   const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
   const btOptions = useMemo(() => context.bt || [], [context.bt]);
   const networkOptions = useMemo(() => {
@@ -506,16 +511,65 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
       <SectionTitle icon={FileLock2} title="정책 주입/수정" subtitle="xattr user.cafs.policy 설정" />
       <form onSubmit={onSubmit} className="mt-5 space-y-4">
         <label className="block">
-          <span className="text-sm font-medium text-slate-300">대상 파일</span>
+          <span className="text-sm font-medium text-slate-300">대상 종류</span>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setTargetKind("file");
+                update("target_file", "");
+              }}
+              className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition ${
+                targetKind === "file"
+                  ? "border-sky-400 bg-sky-400/10 text-sky-100"
+                  : "border-slate-700 bg-slate-950/60 text-slate-400 hover:border-slate-500"
+              }`}
+            >
+              <File className="h-4 w-4" />
+              파일
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTargetKind("directory");
+                update("target_file", "");
+              }}
+              className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition ${
+                targetKind === "directory"
+                  ? "border-sky-400 bg-sky-400/10 text-sky-100"
+                  : "border-slate-700 bg-slate-950/60 text-slate-400 hover:border-slate-500"
+              }`}
+            >
+              <Folder className="h-4 w-4" />
+              폴더
+            </button>
+          </div>
+          {targetKind === "directory" && (
+            <p className="mt-1.5 text-xs text-slate-500">
+              폴더에 건 정책은 그 안에 자체 규칙이 없는 파일/하위 폴더에 상속될 수 있습니다.
+            </p>
+          )}
+        </label>
+        <label className="block">
+          <span className="text-sm font-medium text-slate-300">
+            {targetKind === "directory" ? "대상 폴더" : "대상 파일"}
+          </span>
           <button
             type="button"
             onClick={() => setIsFileBrowserOpen(true)}
             className="mt-2 flex w-full items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-left text-sm text-white transition hover:border-sky-400"
             title={form.target_file || undefined}
           >
-            <FolderSearch className="h-4 w-4 shrink-0 text-sky-300" />
+            {targetKind === "directory" ? (
+              <Folder className="h-4 w-4 shrink-0 text-sky-300" />
+            ) : (
+              <File className="h-4 w-4 shrink-0 text-sky-300" />
+            )}
             <span className={form.target_file ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1 truncate text-slate-500"}>
-              {form.target_file || (policyRoot ? "서버에서 정책 대상 파일 선택" : "먼저 스캔 폴더를 선택하세요.")}
+              {form.target_file ||
+                (policyRoot
+                  ? `서버에서 정책 대상 ${targetKind === "directory" ? "폴더" : "파일"} 선택`
+                  : "먼저 스캔 폴더를 선택하세요.")}
             </span>
           </button>
         </label>
@@ -629,7 +683,7 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
       </form>
       <ServerFileBrowserModal
         isOpen={isFileBrowserOpen}
-        mode="file"
+        mode={targetKind}
         initialPath={policyRoot}
         lockToInitialPath={Boolean(policyRoot)}
         onClose={() => setIsFileBrowserOpen(false)}
@@ -864,13 +918,13 @@ function ServerFileBrowserModal({
   );
 }
 
-function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, onEdit, onDelete }) {
+function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathChange, onScan, onEdit, onDelete }) {
   const [isFolderBrowserOpen, setIsFolderBrowserOpen] = useState(false);
 
   return (
     <section className="rounded-2xl border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30 sm:p-6">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-        <SectionTitle icon={Database} title="정책 스캔 및 관리" subtitle="폴더 내 파일별 xattr 정책 조회" />
+        <SectionTitle icon={Database} title="정책 스캔 및 관리" subtitle="폴더 내 파일/폴더별 xattr 정책 조회" />
         <div className="flex w-full flex-col gap-2 sm:flex-row lg:max-w-2xl">
           <button
             type="button"
@@ -891,7 +945,21 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
         </div>
       </div>
 
-      <div className="mt-5 overflow-hidden rounded-lg border border-slate-700">
+      {scanRootPolicy && (
+        <div className="mt-4 flex items-start gap-2 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2.5 text-sm text-amber-100">
+          <Folder className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>
+            이 폴더 자체에 지금{" "}
+            <strong>{scanRootPolicy.action === "deny" && scanRootPolicy.hide ? "deny + hide" : scanRootPolicy.action}</strong>
+            {" "}정책이 적용 중입니다 (rule_id: {scanRootPolicy.rule_id}). {scanRootPolicy.note}
+          </span>
+        </div>
+      )}
+      <p className="mt-2 text-xs text-slate-500">
+        "지금 상태"는 FUSE가 실제로 판정하기 전 웹 UI의 예측일 뿐입니다 — 실제 동작과 다를 수 있습니다.
+      </p>
+
+      <div className="mt-3 overflow-hidden rounded-lg border border-slate-700">
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-700 text-left text-sm">
             <thead className="sticky top-0 z-10 bg-slate-950 text-xs uppercase tracking-wider text-slate-400">
@@ -906,22 +974,33 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
                 <th className="px-4 py-3">Network</th>
                 <th className="px-4 py-3">Device</th>
                 <th className="px-4 py-3">Action</th>
+                <th className="px-4 py-3">지금 상태</th>
                 <th className="px-4 py-3 text-right">관리</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800 bg-caafs-panel2/40">
               {policies.length === 0 ? (
                 <tr>
-                  <td colSpan="11" className="px-4 py-10 text-center text-slate-400">
+                  <td colSpan="12" className="px-4 py-10 text-center text-slate-400">
                     표시할 정책이 없습니다. 서버 폴더를 선택하고 스캔하세요.
                   </td>
                 </tr>
               ) : (
                 policies.map((policy, index) => {
                   const targetFile = policy.target_file || policy.path || policy.file_path;
+                  const isDirectory = policy.target_type === "directory";
                   return (
                     <tr key={`${targetFile}-${index}`} className="align-top text-slate-200">
-                      <td className="max-w-xs px-4 py-3 text-sky-100">{policy.file_name || targetFile}</td>
+                      <td className="max-w-xs px-4 py-3 text-sky-100">
+                        <span className="flex items-center gap-1.5">
+                          {isDirectory ? (
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                          ) : (
+                            <File className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          )}
+                          <span className="truncate">{policy.file_name || targetFile}</span>
+                        </span>
+                      </td>
                       <td className="px-4 py-3">{policy.rule_id || "-"}</td>
                       <td className="px-4 py-3">{policy.start_t || policy.start || "-"}</td>
                       <td className="px-4 py-3">{policy.end_t || policy.end || "-"}</td>
@@ -934,6 +1013,9 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
                         <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
                           {policy.action === "deny" && policy.hide ? "deny + hide" : policy.action || "-"}
                         </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <PriorityStatusBadge policy={policy} />
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex justify-end gap-2">
@@ -973,6 +1055,54 @@ function PolicyTable({ policies, scanPath, loading, onScanPathChange, onScan, on
         }}
       />
     </section>
+  );
+}
+
+function PriorityStatusBadge({ policy }) {
+  if (policy.parse_error) {
+    return (
+      <span className="rounded-full bg-red-500/10 px-2 py-1 text-xs font-semibold text-red-200">
+        ⚠ 파싱 실패
+      </span>
+    );
+  }
+
+  if (policy.action === "auto_run") {
+    return policy.context_match_now ? (
+      <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
+        🔁 문맥 일치
+      </span>
+    ) : (
+      <span className="rounded-full bg-slate-700/40 px-2 py-1 text-xs font-semibold text-slate-400">
+        ⏸ 대기
+      </span>
+    );
+  }
+
+  if (!policy.context_match_now) {
+    return (
+      <span className="rounded-full bg-slate-700/40 px-2 py-1 text-xs font-semibold text-slate-400">
+        ⏸ 조건 불일치
+      </span>
+    );
+  }
+
+  if (policy.effective_now) {
+    return (
+      <span className="rounded-full bg-emerald-500/10 px-2 py-1 text-xs font-semibold text-emerald-200">
+        ✅ 지금 적용 중
+      </span>
+    );
+  }
+
+  const winner = policy.overridden_by;
+  return (
+    <span
+      className="rounded-full bg-orange-500/10 px-2 py-1 text-xs font-semibold text-orange-200"
+      title={winner ? `${winner.rule_id} (${winner.action})에 의해 덮어써짐` : undefined}
+    >
+      ⛔ 덮어써짐{winner ? ` → ${winner.rule_id}` : ""}
+    </span>
   );
 }
 
