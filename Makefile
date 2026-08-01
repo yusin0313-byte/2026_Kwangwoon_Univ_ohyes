@@ -14,7 +14,7 @@ LDFLAGS_FUSE := -lpthread -lrt $(shell pkg-config --libs fuse3)
 
 # [소스 및 오브젝트]
 SRCS_CTX  := src/context_aggregator.c
-SRCS_FUSE := src/fuse_passthrough.c
+SRCS_FUSE := src/fuse_passthrough.c src/policy_eval.c
 
 OBJS_CTX  := $(SRCS_CTX:.c=.o)
 OBJS_FUSE := $(SRCS_FUSE:.c=.o)
@@ -25,7 +25,7 @@ TARGET_FUSE := caafs_daemon
 
 # =====================================================================
 
-.PHONY: all clean
+.PHONY: all clean test test-c test-python
 
 all: $(TARGET_CTX) $(TARGET_FUSE)
 
@@ -44,3 +44,12 @@ $(TARGET_FUSE): $(OBJS_FUSE)
 # 빌드 찌꺼기 청소
 clean:
 	rm -f $(OBJS_CTX) $(OBJS_FUSE) $(TARGET_CTX) $(TARGET_FUSE)
+	$(MAKE) -C tests/c clean
+
+test-c:
+	$(MAKE) -C tests/c test
+
+test-python:
+	python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+test: test-c test-python

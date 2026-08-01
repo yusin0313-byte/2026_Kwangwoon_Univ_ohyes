@@ -1,0 +1,22 @@
+#ifndef CAAFS_POLICY_EVAL_H
+#define CAAFS_POLICY_EVAL_H
+
+#include <stddef.h>
+
+#include "caafs_struct.h"
+
+enum PolicyStatus {
+    POLICY_ALLOW = 0,
+    POLICY_DENY = 2,
+    POLICY_READ_ONLY = 3,
+    POLICY_DENY_HIDE = 4
+};
+
+/* Evaluate one serialized policy line against a context snapshot.
+ * A NULL context is valid: policies containing only time/action fields can
+ * still match, while an explicit context condition cannot. */
+int policy_eval_line(const char *policy_line, int current_hour,
+                     const Context *context, char *out_action,
+                     size_t out_action_size);
+
+#endif

@@ -1,20 +1,22 @@
-# C 테스트 (명세서용)
+# C 자동 테스트
 
-이 폴더의 `.c` 파일들은 **지금 당장 컴파일되지 않습니다.** 대상 로직이 아직 실제
-소스에 그대로 노출돼 있지 않아서(별도 파일로 안 분리됐거나 `static`으로 묻혀 있음)
-그렇습니다 — 대신 "이게 실제로 통과해야 하는 동작"을 assert 형태로 미리 적어둔
-명세서라고 보시면 됩니다. 각 파일 맨 위 주석에 무엇을 먼저 손봐야 컴파일되는지
-정확히 적어뒀습니다.
+이 디렉터리의 테스트는 더 이상 명세 전용 파일이 아닙니다. 실제 FUSE와
+detector가 사용하는 순수 로직을 직접 컴파일하고 실행합니다.
 
-- **`test_policy_priority.c`** — `PolicyPriorityDesign.md`(리포 루트)에서 설계한
-  FUSE 폴더 우선순위 판정 로직(`resolve_policy`, `severity_rank`,
-  `should_hide_from_listing` 등)의 명세. `evaluate_policy_line` 등을
-  `fuse_passthrough.c`에서 `policy_eval.c`/`.h`로 분리해야 실제로 돌아갑니다
-  (그 분리 작업 자체는 이 파일에 포함 안 되어 있음 — FUSE 담당자 몫).
-- **`test_detectors.c`** — `detector/*.c` 안에서 하드웨어와 무관한 순수 로직만
-  골라서(`is_number`, `compare_rssi`, `extract_mac`, `find_dup`) 검증합니다.
-  `wifi_detector.c`/`gateway_detector.c`는 지금 구조상 `iw`/`wpa_cli` 호출과
-  뒤섞여 있어서 분리된 순수 로직이 없어 이번엔 다루지 않았습니다.
+- `test_fuse_policy.c`: 현재 정책 문자열 형식(최신/레거시), 시간 범위,
+  Wi-Fi·Bluetooth·프로세스·네트워크·장치 컨텍스트, deny/hide/read-only
+  결과를 검증합니다. `show`와 `auto_run`은 FUSE 차단 상태가 아니라는 현재
+  동작도 고정합니다.
+- `test_detectors.c`: `/proc` PID 필터, BT/Wi-Fi 신호 정렬, BlueZ 경로의
+  MAC 변환, 장치 중복 판정, 기본 라우트 파싱을 검증합니다. 하드웨어와
+  D-Bus, `wpa_cli`, `libudev`가 필요 없는 부분만 자동화합니다.
 
-파이썬 테스트(`tests/*.py`)는 지금 그대로 돌아가는 실제 테스트고, 이 폴더만
-"나중에 코드가 갖춰지면 통과해야 하는" 명세서 성격이 다릅니다.
+Ubuntu 개발 환경에서 다음 명령으로 실행합니다.
+
+```bash
+make -C tests/c test
+```
+
+전체 Python 테스트와 함께 실행하려면 저장소 루트에서 `make test` 또는
+`./test.sh check`를 사용합니다. 실제 Wi-Fi/Bluetooth/USB/FUSE 마운트는
+`tests/manual/` 체크리스트와 `./test.sh run`으로 별도 확인합니다.

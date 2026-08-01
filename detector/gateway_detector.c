@@ -16,6 +16,7 @@
 
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include "detector_utils.h"
 
 static int aggregator_sock_fd = -1;
 static struct sockaddr_un addr;
@@ -83,7 +84,7 @@ static int get_default_route(char *gw_ip, size_t ipn, char *iface, size_t ifn) {
 
     char ip[64] = {0}, ifc[32] = {0};
     // %63s/%31s: 甕곌쑵????由?1嚥?????쀫립????살쒔???쨮 筌△뫀??
-    if (sscanf(line, "default via %63s dev %31s", ip, ifc) != 2)
+    if (detector_parse_default_route(line, ip, sizeof(ip), ifc, sizeof(ifc)) != 0)
         return -1;  // ??????筌띿쉸??
 
     snprintf(gw_ip, ipn, "%s", ip);

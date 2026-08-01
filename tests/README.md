@@ -1,0 +1,54 @@
+# 테스트 안내
+
+테스트는 실행 비용과 필요한 환경에 따라 세 단계로 나뉩니다.
+
+## 1. 자동 테스트
+
+```bash
+python3 -m pip install -r requirements.txt
+make test
+```
+
+`make test`는 다음을 실행합니다.
+
+- `tests/test_api_server.py`: 정책 직렬화, 파일 탐색, 정책 CRUD, 현재 적용
+  정책 미리보기, 컨텍스트 API
+- `tests/test_external_app.py`: auto_run 등록/갱신, 컨텍스트 매칭,
+  auto_close, 컨텍스트 API 오류 처리
+- `tests/c/test_fuse_policy.c`: FUSE가 실제로 사용하는 정책 문자열과
+  컨텍스트 판정 로직
+- `tests/c/test_detectors.c`: 하드웨어 없이 검증 가능한 detector 순수 로직
+
+빌드와 자동 테스트, 프론트엔드 빌드를 한 번에 확인하려면 다음을 사용합니다.
+
+```bash
+./test.sh check
+```
+
+## 2. 헤드리스 Web UI 통합 확인
+
+```bash
+./test.sh webui
+# 브라우저에서 http://127.0.0.1:5173 확인
+./test.sh stop
+```
+
+이 모드는 aggregator, FUSE, API, frontend만 실행합니다. 실제 하드웨어가
+필요한 detector와 `external_app.py`는 실행하지 않으므로 컨텍스트가 비어
+있는 것이 정상입니다.
+
+## 3. 실제 장치 통합 확인
+
+Ubuntu/VM에서 다음을 실행합니다.
+
+```bash
+./test.sh run
+```
+
+Wi-Fi, Bluetooth, process, gateway, device detector까지 별도 터미널에서
+실행됩니다. `tests/manual/webui_manual_checklist.md`와
+`tests/manual/check_auto_run_scope.sh`를 따라 정책 생성, FUSE 차단,
+auto_run을 확인합니다.
+
+FUSE 마운트와 Wi-Fi/Bluetooth/USB 검사는 커널, 권한, 실제 장치 상태에
+의존하므로 자동 단위 테스트와 분리되어 있습니다.

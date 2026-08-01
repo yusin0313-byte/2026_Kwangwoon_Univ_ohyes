@@ -27,6 +27,19 @@ const API_BASE_URL = "http://localhost:5000/api";
 const ACTIONS = ["deny", "read_only", "auto_run", "show"];
 const EMPTY_CONTEXT_VALUE = "X";
 
+const parentDirectory = (path) => {
+  const normalized = String(path || "").replace(/\/+$/, "");
+  const separatorIndex = normalized.lastIndexOf("/");
+  if (separatorIndex <= 0) return "/";
+  return normalized.slice(0, separatorIndex);
+};
+
+const createRuleId = (path) => {
+  const name = String(path || "").replace(/\/+$/, "").split("/").pop() || "policy";
+  const safeName = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "policy";
+  return `${safeName}_${Date.now().toString(36)}`;
+};
+
 const splitContextValue = (value) => {
   if (!value || value === EMPTY_CONTEXT_VALUE) return [];
   return value.split(",").map((item) => item.trim()).filter(Boolean);
@@ -129,15 +142,16 @@ function App() {
     }
   }, [requestJson, showNotice]);
 
-  const fetchPolicies = useCallback(async () => {
-    if (!scanPath.trim()) {
+  const fetchPolicies = useCallback(async (pathOverride) => {
+    const requestedPath = typeof pathOverride === "string" ? pathOverride.trim() : scanPath.trim();
+    if (!requestedPath) {
       showNotice("error", "조회할 폴더 경로를 입력하세요.");
       return;
     }
 
     setLoading((prev) => ({ ...prev, policies: true }));
     try {
-      const data = await requestJson(`/policies?path=${encodeURIComponent(scanPath.trim())}`);
+      const data = await requestJson(`/policies?path=${encodeURIComponent(requestedPath)}`);
       const result = Array.isArray(data) ? data : data.policies || [];
       setPolicies(result);
       setScanRootPolicy(Array.isArray(data) ? null : data.scan_root_effective_policy || null);
@@ -151,23 +165,47 @@ function App() {
     }
   }, [requestJson, scanPath, showNotice]);
 
+  const selectPolicyTarget = useCallback((file) => {
+    const targetFile = String(file?.absolute_path || "").trim();
+    if (!targetFile) return;
+
+    const suggestedRoot = file?.type === "directory" ? targetFile : parentDirectory(targetFile);
+    setScanPath((current) => current.trim() || suggestedRoot);
+    setPolicyForm((current) => ({
+      ...current,
+      target_file: targetFile,
+      rule_id: current.rule_id.trim() || createRuleId(targetFile)
+    }));
+  }, []);
+
   const submitPolicy = async (event) => {
     event.preventDefault();
-    if (!policyForm.target_file.trim() || !policyForm.rule_id.trim() || !scanPath.trim()) {
-      showNotice("error", "대상 파일 경로, 정책 ID, 정책 루트(조회 경로)는 필수입니다.");
+    const targetFile = policyForm.target_file.trim();
+    if (!targetFile) {
+      showNotice("error", "정책을 적용할 파일 또는 폴더를 먼저 선택하세요.");
       return;
     }
+
+    const ruleId = policyForm.rule_id.trim() || createRuleId(targetFile);
+    const policyRoot = scanPath.trim() || parentDirectory(targetFile);
+    const payload = {
+      ...policyForm,
+      target_file: targetFile,
+      rule_id: ruleId,
+      policy_root: policyRoot
+    };
+
+    setPolicyForm((current) => ({ ...current, rule_id: ruleId }));
+    setScanPath(policyRoot);
 
     setLoading((prev) => ({ ...prev, submit: true }));
     try {
       await requestJson("/policy", {
         method: "POST",
-        body: JSON.stringify({ ...policyForm, policy_root: scanPath.trim() })
+        body: JSON.stringify(payload)
       });
       showNotice("success", "정책이 성공적으로 주입/수정되었습니다.");
-      if (scanPath.trim()) {
-        await fetchPolicies();
-      }
+      await fetchPolicies(policyRoot);
     } catch (error) {
       showNotice("error", `정책 저장 실패: ${error.message}`);
     } finally {
@@ -245,6 +283,7 @@ function App() {
             showHiddenProcesses={showHiddenProcesses}
             onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
             onChange={setPolicyForm}
+            onTargetSelect={selectPolicyTarget}
             onSubmit={submitPolicy}
           />
         </section>
@@ -460,7 +499,7 @@ function ContextList({ icon: Icon, title, items, emptyText, renderItem, action, 
   );
 }
 
-function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onSubmit }) {
+function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onTargetSelect, onSubmit }) {
   const [isFileBrowserOpen, setIsFileBrowserOpen] = useState(false);
   const [targetKind, setTargetKind] = useState("file");
   const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
@@ -688,7 +727,7 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
         lockToInitialPath={Boolean(policyRoot)}
         onClose={() => setIsFileBrowserOpen(false)}
         onSelect={(file) => {
-          update("target_file", file.absolute_path);
+          onTargetSelect(file);
           setIsFileBrowserOpen(false);
         }}
       />

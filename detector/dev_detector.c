@@ -11,6 +11,7 @@
 
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include "detector_utils.h"
 
 static int aggregator_sock_fd = -1;
 static struct sockaddr_un addr;
@@ -65,19 +66,8 @@ static void send_table(void)
 static int find_dup(const char *sub, const char *model, const char *serial, const char *name)
 {
     for (int i = 0; i < dev_table_count; i++) {
-        if (strcmp(dev_table[i].info.subsystem, sub) != 0) {
-            continue;
-        }
-
-        if (strcmp(sub, "input") == 0) {
-            if (strcmp(dev_table[i].info.model, model) == 0 &&
-                strcmp(dev_table[i].info.name, name) == 0) {
-                return i;
-            }
-        } else if (strcmp(sub, "drm") == 0) {
-            continue;
-        } else if (strcmp(dev_table[i].info.model, model) == 0 &&
-            strcmp(dev_table[i].info.serial, serial) == 0) {
+        if (detector_device_identity_matches(&dev_table[i].info, sub, model,
+                                             serial, name)) {
             return i;
         }
     }

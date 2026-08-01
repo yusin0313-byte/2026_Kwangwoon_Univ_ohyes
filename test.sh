@@ -48,9 +48,9 @@ build_all() {
 
     run_step make context_aggregator
     run_step make caafs_daemon
-    run_step make -C external_module
     run_step make -C detector wifi_detector bt_detector_dbus process_detector gateway_detector dev_detector
     run_step python3 -m py_compile src/backend/api_server.py src/external_app.py
+    run_step make test
 
     if [ -f src/frontend/package.json ]; then
         need_cmd npm
