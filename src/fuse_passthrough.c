@@ -561,6 +561,14 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
         if (filler(buf, de->d_name, &st, 0, 0)) break;
     }
     closedir(dp);
+
+    /*공유메모리 테스트*/
+    Context* curr_context;
+    curr_context = shm_read();
+    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    print_context(curr_context);
+    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+
     return 0;
 }
 
