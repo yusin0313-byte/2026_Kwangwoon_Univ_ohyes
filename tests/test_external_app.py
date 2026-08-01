@@ -213,6 +213,97 @@ class AutoCloseWindowTests(unittest.TestCase):
             check=False,
         )
 
+    def test_open_session_skips_window_lookup_when_not_tracking(self):
+        launcher = mock.Mock(pid=999)
+        with mock.patch.object(external_app.subprocess, "Popen", return_value=launcher) as popen, \
+                mock.patch.object(external_app, "list_open_windows") as list_windows, \
+                mock.patch.object(external_app, "find_opened_window") as find_window:
+            session = external_app.open_auto_run_session("/tmp/report.pdf", track_window=False)
+
+        popen.assert_called_once_with(["xdg-open", "/tmp/report.pdf"])
+        list_windows.assert_not_called()
+        find_window.assert_not_called()
+        self.assertIsNone(session["window_id"])
+        self.assertIsNone(session["window_class"])
+        self.assertIsNone(session["window_title"])
+
+    @mock.patch.object(external_app.shutil, "which", return_value=None)
+    def test_close_falls_back_to_pkill_without_wmctrl(self, _which):
+        # No wmctrl and/or no tracked window (Wayland, reused window, etc.)
+        launcher = mock.Mock()
+        launcher.poll.return_value = 0
+        registry_key = "/tmp/report.pdf#rule"
+        registry = mock.Mock()
+        registry.registry = {registry_key: {"file_path": "/tmp/report.pdf"}}
+        registry.processes = {
+            registry_key: {"launcher_process": launcher, "window_id": None}
+        }
+
+        with mock.patch.object(external_app.subprocess, "run") as run:
+            external_app.close_auto_run_process(registry, registry_key)
+
+        run.assert_called_once_with(
+            ["pkill", "-f", "/tmp/report.pdf"],
+            stdout=external_app.subprocess.DEVNULL,
+            stderr=external_app.subprocess.DEVNULL,
+            check=False,
+        )
+
+    @mock.patch.object(external_app.shutil, "which", return_value=None)
+    def test_close_kills_process_if_terminate_times_out(self, _which):
+        launcher = mock.Mock()
+        launcher.poll.return_value = None  # still running
+        launcher.wait.side_effect = external_app.subprocess.TimeoutExpired(cmd="x", timeout=3)
+        registry_key = "/tmp/report.pdf#rule"
+        registry = mock.Mock()
+        registry.registry = {registry_key: {"file_path": "/tmp/report.pdf"}}
+        registry.processes = {
+            registry_key: {"launcher_process": launcher, "window_id": None}
+        }
+
+        with mock.patch.object(external_app.subprocess, "run"):
+            external_app.close_auto_run_process(registry, registry_key)
+
+        launcher.terminate.assert_called_once()
+        launcher.kill.assert_called_once()
+
+
+class FetchContextTests(unittest.TestCase):
+    @staticmethod
+    def _fake_response(body_bytes):
+        response = mock.MagicMock()
+        response.read.return_value = body_bytes
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        return response
+
+    def test_returns_parsed_json_on_success(self):
+        with mock.patch.object(
+            external_app.urllib_request, "urlopen",
+            return_value=self._fake_response(b'{"wifi": []}'),
+        ):
+            self.assertEqual({"wifi": []}, external_app.fetch_current_context())
+
+    def test_returns_none_on_url_error(self):
+        with mock.patch.object(
+            external_app.urllib_request, "urlopen",
+            side_effect=external_app.URLError("api unreachable"),
+        ):
+            self.assertIsNone(external_app.fetch_current_context())
+
+    def test_returns_none_on_timeout(self):
+        with mock.patch.object(
+            external_app.urllib_request, "urlopen", side_effect=TimeoutError()
+        ):
+            self.assertIsNone(external_app.fetch_current_context())
+
+    def test_returns_none_on_invalid_json(self):
+        with mock.patch.object(
+            external_app.urllib_request, "urlopen",
+            return_value=self._fake_response(b"not json"),
+        ):
+            self.assertIsNone(external_app.fetch_current_context())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,29 +12,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = REPO_ROOT / "src" / "backend" / "api_server.py"
 
 
+class _FakePosixIpcExistentialError(Exception):
+    """Stand-in for posix_ipc.ExistentialError so `except posix_ipc.ExistentialError`
+    resolves to a real exception type instead of raising AttributeError itself."""
+
+
 def load_api_server():
-    class DummyApp:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def _decorator(self, *_args, **_kwargs):
-            return lambda function: function
-
-        errorhandler = _decorator
-        get = _decorator
-        post = _decorator
-        delete = _decorator
-
+    # flask/flask_cors are real (installed via pip) so routes run through the
+    # actual Flask dispatcher and test_client(). posix_ipc is POSIX-only and
+    # unavailable on this platform, so it stays a minimal stub -- any call
+    # into it (get_current_context) hits AttributeError, which the route
+    # already treats as "shared memory unavailable", matching real behavior
+    # when the C daemon isn't running.
     sys.modules.setdefault(
-        "flask",
-        types.SimpleNamespace(
-            Flask=DummyApp,
-            jsonify=lambda value: value,
-            request=types.SimpleNamespace(),
-        ),
+        "posix_ipc",
+        types.SimpleNamespace(ExistentialError=_FakePosixIpcExistentialError),
     )
-    sys.modules.setdefault("flask_cors", types.SimpleNamespace(CORS=lambda _app: None))
-    sys.modules.setdefault("posix_ipc", types.SimpleNamespace())
     spec = importlib.util.spec_from_file_location("api_server", MODULE_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -330,6 +323,203 @@ class ServerFileBrowserTests(unittest.TestCase):
 
             self.assertEqual("directory", entry["type"])
             self.assertEqual(str(folder.resolve()), entry["absolute_path"])
+
+
+EMPTY_CONTEXT = {
+    "wifi": [], "bt": [], "process": [], "all_processes": [],
+    "visible_processes": [], "hidden_processes": [], "connected_wifi": None,
+    "connected_bt": [], "gateway": None, "devices": [],
+}
+
+
+def _no_xattr(_path, _key):
+    raise OSError(61, "No data available")
+
+
+class PolicyApiRouteTests(unittest.TestCase):
+    """Route-level tests via the real Flask test client -- checks the actual
+    HTTP status/body, not just the underlying helper functions. os.setxattr/
+    getxattr/removexattr don't exist on Windows, so they're mocked per test
+    with create=True; everything else (paths, JSON body) is real."""
+
+    def setUp(self):
+        api_server.app.testing = True
+        self.client = api_server.app.test_client()
+
+    def _base_payload(self, target_file, policy_root, **overrides):
+        payload = {
+            "target_file": target_file,
+            "policy_root": policy_root,
+            "rule_id": "r1",
+            "start": "X",
+            "end": "X",
+            "wifi": "X",
+            "bt": "X",
+            "action": "deny",
+        }
+        payload.update(overrides)
+        return payload
+
+    # --- POST /api/policy ---------------------------------------------
+
+    def test_post_policy_missing_fields_returns_400(self):
+        response = self.client.post("/api/policy", json={"rule_id": "r1"})
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("missing_fields", response.get_json()["error"])
+
+    def test_post_policy_invalid_action_returns_400(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "file.txt"
+            target.touch()
+            payload = self._base_payload(str(target), root, action="delete_everything")
+            response = self.client.post("/api/policy", json=payload)
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("invalid_action", response.get_json()["error"])
+
+    def test_post_policy_missing_target_returns_400(self):
+        with tempfile.TemporaryDirectory() as root:
+            payload = self._base_payload(str(Path(root) / "missing.txt"), root)
+            response = self.client.post("/api/policy", json=payload)
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("invalid_target_file", response.get_json()["error"])
+
+    def test_post_policy_target_outside_root_returns_400(self):
+        with tempfile.TemporaryDirectory() as parent:
+            policy_root = Path(parent) / "root"
+            policy_root.mkdir()
+            outside = Path(parent) / "outside.txt"
+            outside.touch()
+            payload = self._base_payload(str(outside), str(policy_root))
+            response = self.client.post("/api/policy", json=payload)
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("target_outside_policy_root", response.get_json()["error"])
+
+    def test_post_policy_accepts_folder_target(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "sub"
+            folder.mkdir()
+            payload = self._base_payload(str(folder), root, hide=True)
+            written = {}
+
+            def fake_setxattr(path, _key, value, *_a, **_kw):
+                written[path] = value
+
+            with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", side_effect=fake_setxattr, create=True):
+                response = self.client.post("/api/policy", json=payload)
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn(str(folder), written)
+        self.assertIn(b"deny", written[str(folder)])
+
+    def test_post_policy_duplicate_rule_id_returns_409(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "a.txt"
+            target.touch()
+            other = Path(root) / "b.txt"
+            other.touch()
+            payload = self._base_payload(str(target), root, rule_id="dup")
+
+            def fake_getxattr(path, key):
+                if path == str(other):
+                    return b"dup|X|X|X|X|X|X|X|deny"
+                raise OSError(61, "No data available")
+
+            with mock.patch.object(api_server.os, "getxattr", side_effect=fake_getxattr, create=True):
+                response = self.client.post("/api/policy", json=payload)
+
+        self.assertEqual(409, response.status_code)
+        self.assertEqual("duplicate_rule_id", response.get_json()["error"])
+
+    # --- DELETE /api/policy ---------------------------------------------
+
+    def test_delete_policy_missing_target_file_returns_400(self):
+        response = self.client.delete("/api/policy", json={})
+        self.assertEqual(400, response.status_code)
+
+    def test_delete_policy_nonexistent_target_returns_400(self):
+        with tempfile.TemporaryDirectory() as root:
+            response = self.client.delete(
+                "/api/policy", json={"target_file": str(Path(root) / "nope.txt")}
+            )
+        self.assertEqual(400, response.status_code)
+
+    def test_delete_policy_removes_matching_rule_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "f.txt"
+            target.touch()
+            written = {}
+
+            def fake_getxattr(_path, _key):
+                return b"keep|X|X|X|X|X|X|X|show\ngone|X|X|X|X|X|X|X|deny"
+
+            def fake_setxattr(path, _key, value, *_a, **_kw):
+                written["blob"] = value
+
+            with mock.patch.object(api_server.os, "getxattr", side_effect=fake_getxattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", side_effect=fake_setxattr, create=True):
+                response = self.client.delete(
+                    "/api/policy", json={"target_file": str(target), "rule_id": "gone"}
+                )
+
+        self.assertEqual(200, response.status_code)
+        self.assertIn(b"keep|", written["blob"])
+        self.assertNotIn(b"gone|", written["blob"])
+
+    # --- GET /api/policies -----------------------------------------------
+
+    def test_get_policies_includes_folders_with_target_type_and_effective_now(self):
+        with tempfile.TemporaryDirectory() as root:
+            sub = Path(root) / "sub"
+            sub.mkdir()
+            plain_file = Path(root) / "f.txt"
+            plain_file.touch()
+
+            def fake_getxattr(path, _key):
+                if path == str(sub):
+                    return b"folder_rule|X|X|X|X|X|X|X|deny|true"
+                if path == str(plain_file):
+                    return b"file_rule|X|X|X|X|X|X|X|show"
+                raise OSError(61, "No data available")
+
+            with mock.patch.object(api_server.os, "getxattr", side_effect=fake_getxattr, create=True), \
+                    mock.patch.object(api_server, "get_current_context", return_value=dict(EMPTY_CONTEXT)):
+                response = self.client.get(f"/api/policies?path={root}")
+
+        self.assertEqual(200, response.status_code)
+        data = response.get_json()
+        by_rule = {p["rule_id"]: p for p in data["policies"] if p.get("rule_id")}
+        self.assertEqual("directory", by_rule["folder_rule"]["target_type"])
+        self.assertEqual("file", by_rule["file_rule"]["target_type"])
+        self.assertTrue(by_rule["folder_rule"]["effective_now"])
+        self.assertTrue(by_rule["file_rule"]["effective_now"])
+        # `root` itself carries no xattr in this test, so there's no scan-root banner.
+        self.assertIsNone(data["scan_root_effective_policy"])
+
+    def test_get_policies_missing_path_returns_400(self):
+        response = self.client.get("/api/policies")
+        self.assertEqual(400, response.status_code)
+
+    # --- GET /api/files ----------------------------------------------------
+
+    def test_get_files_rejects_path_outside_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.dict(os.environ, {api_server.FILE_BROWSER_ROOT_ENV: root}):
+                response = self.client.get("/api/files?path=../../etc")
+        self.assertEqual(403, response.status_code)
+
+    def test_get_files_nonexistent_path_returns_404(self):
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.dict(os.environ, {api_server.FILE_BROWSER_ROOT_ENV: root}):
+                response = self.client.get("/api/files?path=nope")
+        self.assertEqual(404, response.status_code)
+
+    # --- GET /api/context ----------------------------------------------------
+
+    def test_get_context_returns_error_when_shared_memory_unavailable(self):
+        response = self.client.get("/api/context")
+        self.assertEqual(500, response.status_code)
+        self.assertIn("error", response.get_json())
 
 
 if __name__ == "__main__":
