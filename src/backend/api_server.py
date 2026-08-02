@@ -1036,12 +1036,12 @@ def policy_matches_now(policy, context, current_hour):
 
 def _policy_severity(policy):
     action = policy.get("action")
+    if action == "show":
+        return 4
     if action == "deny":
         return 3
     if action == "read_only":
         return 2
-    if action == "show":
-        return 1
     return 0
 
 
@@ -1050,7 +1050,7 @@ def annotate_priority_preview(rows, context, current_hour):
 
     Cross-target precedence (a file's own rule beating its parent folder's rule)
     is handled by the caller only including rows within one scan; here we just
-    resolve same-target ties by severity: deny > read_only > show. auto_run rows
+    resolve same-target ties by severity: show > deny > read_only. auto_run rows
     are annotated with context_match_now for display but never compete for
     effective_now/overridden_by since they aren't an access decision.
     """

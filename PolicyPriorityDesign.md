@@ -27,7 +27,7 @@
    **조건에 맞는 정책 라인을 처음 찾은 노드에서 멈춘다.** 몇 단계든 끝까지 올라간다 —
    중간에 정책 없는 폴더가 여러 겹 껴 있어도 그냥 건너뛰듯 통과한다.
 2. **같은 노드 안에서 여러 줄이 동시에 매치**: 작성 순서가 아니라 **위험도 순**으로 고른다.
-   `deny` > `read_only` > (`show`, `auto_run` — 동급).
+   명시적 허용 예외인 `show` > `deny` > `read_only` > `auto_run` 순서로 선택한다.
 3. **hide는 별도의 위험도 단계가 아니라, deny에 붙는 가시성 옵션이다.**
    `deny`와 `deny+hide`는 접근을 막는다는 점에서 동급 — hide는 "부모 목록에 보이느냐"만
    결정한다.
@@ -41,9 +41,10 @@
 
 | 위험도 | action / hide 조합 |
 |---|---|
-| 3 (최고) | `deny` (hide 여부 무관) |
+| 4 (최고) | `show` (명시적 허용 예외) |
+| 3 | `deny` (hide 여부 무관) |
 | 2 | `read_only` |
-| 1 | `show`, `auto_run` (동급 — 둘 다 "허용" 쪽) |
+| 1 | `auto_run` |
 | 0 (경쟁 제외) | 매치 안 됨 |
 
 ## 상태 코드 확장
@@ -308,7 +309,7 @@ D의 show는 여전히 유효하지만 탐색기로는 그 앞(C)에서 막혀�
 ## 웹 UI 미리보기와의 관계
 
 `api_server.py`의 `annotate_priority_preview`([api_server.py](src/backend/api_server.py))가
-이미 **같은 노드 안에서 deny>read_only>show 위험도 판정**을 구현해서 정책 설정기 화면에
+이미 **같은 노드 안에서 show>deny>read_only 우선순위 판정**을 구현해서 정책 설정기 화면에
 "지금 상태" 배지로 보여주고 있습니다 (hide는 위 표와 동일하게 deny와 동급으로 처리,
 `auto_run`은 그 경쟁에 안 낌 — FUSE 쪽에서 `auto_run`을 이 문서처럼 접근 판정에
 편입시키더라도, 이는 어디까지나 FUSE 내부의 조상 상속 처리를 위한 것이지 "auto_run이

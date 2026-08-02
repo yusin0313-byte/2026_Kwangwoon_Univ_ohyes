@@ -124,11 +124,13 @@ static void test_show_overrides_inherited_deny(void)
     assert(caf_release("/show_child/file.txt", &fi) == 0);
 }
 
-static void test_same_node_uses_the_strongest_matching_policy(void)
+static void test_same_node_show_overrides_restrictive_policies(void)
 {
     make_file("/multi.txt");
     set_policy("/multi.txt", "show|X|X|show\nreadonly|X|X|read_only\ndeny|X|X|deny");
-    assert(evaluate_policy_node("/multi.txt", (char[64]){0}) == POLICY_DENY);
+    char action[64] = {0};
+    assert(evaluate_policy_node("/multi.txt", action) == POLICY_SHOW);
+    assert(strcmp(action, "SHOW_ALLOW") == 0);
 }
 
 static void test_deny_hide_directory_listing_rules(void)
@@ -210,7 +212,7 @@ int main(void)
     test_parent_deny_is_inherited();
     test_nearest_non_allowing_policy_wins();
     test_show_overrides_inherited_deny();
-    test_same_node_uses_the_strongest_matching_policy();
+    test_same_node_show_overrides_restrictive_policies();
     test_deny_hide_directory_listing_rules();
     test_read_only_parent_blocks_modifying_callbacks();
 

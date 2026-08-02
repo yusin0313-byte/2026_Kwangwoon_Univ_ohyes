@@ -233,7 +233,7 @@ class PriorityPreviewTests(unittest.TestCase):
             api_server.policy_matches_now(policy, {"wifi": [{"bssid": "cc:dd"}]}, 10)
         )
 
-    def test_deny_outranks_show_on_the_same_target(self):
+    def test_show_outranks_deny_on_the_same_target(self):
         rows = [
             self._policy("/f", "deny_rule", "deny"),
             self._policy("/f", "show_rule", "show"),
@@ -242,9 +242,9 @@ class PriorityPreviewTests(unittest.TestCase):
         api_server.annotate_priority_preview(rows, {}, 12)
 
         deny_row, show_row = rows
-        self.assertTrue(deny_row["effective_now"])
-        self.assertFalse(show_row["effective_now"])
-        self.assertEqual("deny_rule", show_row["overridden_by"]["rule_id"])
+        self.assertFalse(deny_row["effective_now"])
+        self.assertTrue(show_row["effective_now"])
+        self.assertEqual("show_rule", deny_row["overridden_by"]["rule_id"])
 
     def test_different_targets_are_resolved_independently(self):
         # annotate_priority_preview only picks a winner *within* one target_file's
