@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <time.h>
+#include <locale.h>
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <signal.h>

@@ -41,14 +41,33 @@ static void test_latest_policy_matches_every_context_dimension(void)
     assert(strcmp(action, "DENY_ACCESS") == 0);
 }
 
-static void test_one_mismatched_dimension_allows_access(void)
+static void test_each_mismatched_dimension_allows_access(void)
 {
     Context context = sample_context();
-    int status = policy_eval_line(
+    assert(policy_eval_line(
         "rule|9|18|other-wifi|11:22:33:44:55:66|/usr/bin/firefox|"
         "vpn:on|device:usb:disk:SN123:drive|deny|false",
-        12, &context, NULL, 0);
-    assert(status == POLICY_ALLOW);
+        12, &context, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line(
+        "rule|9|18|AA:BB:CC:DD:EE:FF|other-bt|/usr/bin/firefox|"
+        "vpn:on|device:usb:disk:SN123:drive|deny|false",
+        12, &context, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line(
+        "rule|9|18|AA:BB:CC:DD:EE:FF|11:22:33:44:55:66|/usr/bin/other|"
+        "vpn:on|device:usb:disk:SN123:drive|deny|false",
+        12, &context, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line(
+        "rule|9|18|AA:BB:CC:DD:EE:FF|11:22:33:44:55:66|/usr/bin/firefox|"
+        "vpn:off|device:usb:disk:SN123:drive|deny|false",
+        12, &context, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line(
+        "rule|9|18|AA:BB:CC:DD:EE:FF|11:22:33:44:55:66|/usr/bin/firefox|"
+        "vpn:on|device:usb:disk:OTHER:drive|deny|false",
+        12, &context, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line(
+        "rule|9|18|AA:BB:CC:DD:EE:FF|11:22:33:44:55:66|/usr/bin/firefox|"
+        "vpn:on|device:usb:disk:SN123:drive|deny|false",
+        20, &context, NULL, 0) == POLICY_ALLOW);
 }
 
 static void test_overnight_and_multiple_time_ranges(void)
@@ -91,7 +110,7 @@ static void test_show_and_auto_run_do_not_block_fuse(void)
 int main(void)
 {
     test_latest_policy_matches_every_context_dimension();
-    test_one_mismatched_dimension_allows_access();
+    test_each_mismatched_dimension_allows_access();
     test_overnight_and_multiple_time_ranges();
     test_deny_hide_and_read_only_statuses();
     test_legacy_policy_formats_remain_supported();

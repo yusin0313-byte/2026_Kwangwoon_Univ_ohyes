@@ -7,6 +7,10 @@ detector가 사용하는 순수 로직을 직접 컴파일하고 실행합니다
   Wi-Fi·Bluetooth·프로세스·네트워크·장치 컨텍스트, deny/hide/read-only
   결과를 검증합니다. `show`와 `auto_run`은 FUSE 차단 상태가 아니라는 현재
   동작도 고정합니다.
+- `test_fuse_integration.c`: 임시 디렉터리의 실제 `user.cafs.policy` xattr를
+  사용해 폴더 정책 상속, 가장 가까운 비허용 정책 우선, 같은 노드의 정책
+  강도 비교, deny+hide 목록 처리, read-only 부모 아래의 FUSE 변경 콜백
+  차단을 검증합니다. 실제 FUSE 마운트는 필요하지 않습니다.
 - `test_detectors.c`: `/proc` PID 필터, BT/Wi-Fi 신호 정렬, BlueZ 경로의
   MAC 변환, 장치 중복 판정, 기본 라우트 파싱을 검증합니다. 하드웨어와
   D-Bus, `wpa_cli`, `libudev`가 필요 없는 부분만 자동화합니다.
@@ -18,5 +22,7 @@ make -C tests/c test
 ```
 
 전체 Python 테스트와 함께 실행하려면 저장소 루트에서 `make test` 또는
-`./test.sh check`를 사용합니다. 실제 Wi-Fi/Bluetooth/USB/FUSE 마운트는
+`./test.sh check`를 사용합니다. `make test`는 먼저 `caafs_daemon`까지
+컴파일하므로 FUSE 소스 자체의 빌드 오류도 확인합니다. 실제
+Wi-Fi/Bluetooth/USB/FUSE 마운트는
 `tests/manual/` 체크리스트와 `./test.sh run`으로 별도 확인합니다.

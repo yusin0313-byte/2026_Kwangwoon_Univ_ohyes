@@ -17,6 +17,8 @@ make test
   auto_close, 컨텍스트 API 오류 처리
 - `tests/c/test_fuse_policy.c`: FUSE가 실제로 사용하는 정책 문자열과
   컨텍스트 판정 로직
+- `tests/c/test_fuse_integration.c`: 실제 xattr 기반 폴더 상속과 FUSE 변경
+  콜백의 접근 차단 로직
 - `tests/c/test_detectors.c`: 하드웨어 없이 검증 가능한 detector 순수 로직
 
 빌드와 자동 테스트, 프론트엔드 빌드를 한 번에 확인하려면 다음을 사용합니다.
@@ -52,3 +54,7 @@ auto_run을 확인합니다.
 
 FUSE 마운트와 Wi-Fi/Bluetooth/USB 검사는 커널, 권한, 실제 장치 상태에
 의존하므로 자동 단위 테스트와 분리되어 있습니다.
+
+자동 통합 테스트는 현재 의미도 함께 고정합니다. `show`와 `auto_run`은
+FUSE 차단 상태가 아니므로, 자식의 해당 정책만으로 부모의 `deny` 또는
+`read_only` 상속을 취소하지 않습니다.

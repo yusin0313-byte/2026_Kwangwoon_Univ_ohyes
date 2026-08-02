@@ -52,4 +52,4 @@ test-c:
 test-python:
 	python3 -m unittest discover -s tests -p 'test_*.py' -v
 
-test: test-c test-python
+test: all test-c test-python
