@@ -1,4 +1,5 @@
 import importlib.util
+import builtins
 import os
 from pathlib import Path
 import tempfile
@@ -23,6 +24,20 @@ def load_external_app():
 
 
 external_app = load_external_app()
+
+
+class OptionalTkinterTests(unittest.TestCase):
+    def test_missing_tkinter_only_blocks_gui_startup(self):
+        real_import = builtins.__import__
+
+        def import_without_tkinter(name, *args, **kwargs):
+            if name == "tkinter":
+                raise ModuleNotFoundError("No module named 'tkinter'")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch.object(builtins, "__import__", side_effect=import_without_tkinter):
+            with self.assertRaisesRegex(RuntimeError, "sudo apt install python3-tk"):
+                external_app.load_tkinter()
 
 
 def _fake_getxattr(policies):
