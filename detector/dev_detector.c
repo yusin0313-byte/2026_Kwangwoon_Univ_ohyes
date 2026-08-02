@@ -55,6 +55,7 @@ void send_table(void)
     memset(&ev,0,sizeof(ev));
 
     ev.type= DEVICE;
+    ev.timestamp = time(NULL); /*이 장치 목록을 보내는 시각*/
 
     ev.data.Devices.count = dev_table_count;
 

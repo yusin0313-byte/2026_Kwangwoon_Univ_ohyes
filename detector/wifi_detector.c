@@ -145,6 +145,7 @@ int main ()
         /*전송*/
         DGRAM_Event sent_data;
         sent_data.type = WIFI;
+        sent_data.timestamp = time(NULL); /*이 스캔 결과를 보내는 시각*/
         memcpy(sent_data.data.Wifis,Wifis,sizeof(Wifi)*n);
 
         sendto(aggregator_sock_fd,&sent_data,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr, sizeof(addr));
@@ -152,6 +153,7 @@ int main ()
         /*연결된 wifi 전송*/
         DGRAM_Event connected_wifi;
         connected_wifi.type = CONNECTED_WIFI;
+        connected_wifi.timestamp = time(NULL); /*연결된 AP 정보를 보내는 시각*/
 
         if(get_connected_wifi(&connected_wifi.data.connected_Wifi) !=0) //연결된 WIFI 얻기
         { 

@@ -17,6 +17,8 @@ detector/wifi_detector
 
 external_module/ext_helper
 
+/Claude/
+
 # Runtime logs
 *.log
 out.log

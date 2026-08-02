@@ -23,6 +23,7 @@ cleanup() {
     # backend/frontend 종료
     pkill -f api_server.py 2>/dev/null
     pkill -f vite 2>/dev/null
+    pkill -f external_app.py 2>/dev/null
 
     # 3. 열린 gnome-terminal 창 종료
     for pid in "${TERM_PIDS[@]}"; do
@@ -101,6 +102,18 @@ gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make caafs_d
 
 
 read -p "fuse 비밀번호 입력 완료 후 Enter..."
+
+# === External App 실행 ==================================================
+# 접근 거부(deny)/읽기전용 위반 팝업 표시, auto_run 정책 자동 실행 담당.
+# fuse 데몬이 백업 디렉토리(/tmp/fuse_root)를 먼저 만들어야 하므로 fuse 이후에 실행.
+# external_app.py 내부에서 "../include/caafs_socket.h"를 상대경로로 읽으므로 src/ 안에서 실행해야 함.
+
+gnome-terminal --window --zoom=0.6 --title="external" \
+-- bash -c "
+cd src &&
+python3 external_app.py;
+echo '[종료됨] Enter로 창 닫기';
+read" &
 
 # === Backend API 실행 ==================================================
 

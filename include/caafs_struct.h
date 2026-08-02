@@ -121,6 +121,7 @@ typedef enum
 typedef struct
 {
     DetectorType type;
+    time_t timestamp; /*감지기가 이 값을 감지/전송한 시각 (time(NULL))*/
 
     union
     {
@@ -148,6 +149,16 @@ typedef struct
     Wifi connected_Wifi; //연결된 wifi,없을 시 '\0'
     Gateway GW;
     DeviceTable Devices;
+
+    /*감지기(섹션)별 마지막 갱신 시각. DetectorType 하나당 하나씩,
+      문맥(Context) 전체가 아니라 갱신된 섹션의 값만 바뀜.*/
+    time_t bt_updated_at;
+    time_t connected_bt_updated_at;
+    time_t wifi_updated_at;
+    time_t connected_wifi_updated_at;
+    time_t process_updated_at;
+    time_t gateway_updated_at;
+    time_t device_updated_at;
 
 } Context;
 

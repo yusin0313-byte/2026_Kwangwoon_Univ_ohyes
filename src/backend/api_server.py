@@ -148,7 +148,15 @@ class Context(ctypes.Structure):
         ("process", ProcessSharedContext),               # C 는 connected_Wifi 보다 먼저
         ("connected_Wifi", Wifi),                        # C 는 process 뒤
         ("GW", Gateway),
-        ("Devices", DeviceTable)
+        ("Devices", DeviceTable),
+        # 감지기(섹션)별 마지막 갱신 시각 (caafs_struct.h Context 끝에 추가된 필드와 순서 일치)
+        ("bt_updated_at", ctypes.c_long),
+        ("connected_bt_updated_at", ctypes.c_long),
+        ("wifi_updated_at", ctypes.c_long),
+        ("connected_wifi_updated_at", ctypes.c_long),
+        ("process_updated_at", ctypes.c_long),
+        ("gateway_updated_at", ctypes.c_long),
+        ("device_updated_at", ctypes.c_long)
     ]
 
 
@@ -174,7 +182,8 @@ def get_current_context():
                 "all_processes": [],
                 "visible_processes": [],
                 "hidden_processes": [],
-                "connected_wifi": None
+                "connected_wifi": None,
+                "updated_at": {}
             }
 
             for w in ctx.Wifis:
@@ -219,6 +228,16 @@ def get_current_context():
             result["visible_processes"] = visible_processes
             result["hidden_processes"] = hidden_processes
             result["process"] = visible_processes
+
+            result["updated_at"] = {
+                "bt": ctx.bt_updated_at,
+                "connected_bt": ctx.connected_bt_updated_at,
+                "wifi": ctx.wifi_updated_at,
+                "connected_wifi": ctx.connected_wifi_updated_at,
+                "process": ctx.process_updated_at,
+                "gateway": ctx.gateway_updated_at,
+                "device": ctx.device_updated_at
+            }
 
             return result
 

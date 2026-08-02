@@ -76,6 +76,7 @@ int send_top20() /*MAX_BT_DEVICE 값이 20 이면 20개*/
     /*전달 할 구조체 생성,  값 세팅*/
     DGRAM_Event dgram;
     dgram.type = BT;
+    dgram.timestamp = time(NULL); /*이 스캔 결과를 보내는 시각*/
     memcpy(&dgram.data,table,sizeof(BTDevice)*MAX_BT_DEVICE); /*목록에서 MAX_BT_DEVICE 개 복사해감*/
 
 
@@ -116,6 +117,7 @@ int send_connected()
 
     DGRAM_Event dgram;
     dgram.type = CONNECTED_BT;
+    dgram.timestamp = time(NULL); /*이 연결 목록을 보내는 시각*/
     memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice)*MAX_CONNECTED_BT);
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(DGRAM_Event), 0,(struct sockaddr*)&addr, sizeof(addr));
