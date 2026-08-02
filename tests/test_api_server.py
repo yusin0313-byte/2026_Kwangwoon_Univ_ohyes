@@ -324,6 +324,23 @@ class ServerFileBrowserTests(unittest.TestCase):
             self.assertEqual("directory", entry["type"])
             self.assertEqual(str(folder.resolve()), entry["absolute_path"])
 
+    def test_browser_path_maps_to_separate_policy_backing_root(self):
+        with tempfile.TemporaryDirectory() as parent:
+            browser_root = Path(parent) / "mount"
+            backing_root = Path(parent) / "backing"
+            browser_root.mkdir()
+            backing_root.mkdir()
+            (backing_root / "hidden" / "nested").mkdir(parents=True)
+
+            with mock.patch.dict(os.environ, {
+                api_server.FILE_BROWSER_ROOT_ENV: str(browser_root),
+                api_server.POLICY_BACKING_ROOT_ENV: str(backing_root),
+            }):
+                logical = browser_root / "hidden" / "nested"
+                mapped = api_server.browser_to_backing_path(str(logical))
+
+            self.assertEqual(str((backing_root / "hidden" / "nested").resolve()), mapped)
+
 
 EMPTY_CONTEXT = {
     "wifi": [], "bt": [], "process": [], "all_processes": [],
@@ -495,6 +512,91 @@ class PolicyApiRouteTests(unittest.TestCase):
         self.assertTrue(by_rule["file_rule"]["effective_now"])
         # `root` itself carries no xattr in this test, so there's no scan-root banner.
         self.assertIsNone(data["scan_root_effective_policy"])
+
+    def test_get_policies_lists_policyless_child_as_inherited_from_hidden_root(self):
+        with tempfile.TemporaryDirectory() as parent:
+            browser_root = Path(parent) / "mount"
+            backing_root = Path(parent) / "backing"
+            logical_folder = browser_root / "private"
+            storage_folder = backing_root / "private"
+            browser_root.mkdir()
+            storage_folder.mkdir(parents=True)
+            storage_child = storage_folder / "report.txt"
+            storage_child.touch()
+
+            def fake_getxattr(path, _key):
+                if Path(path) == storage_folder:
+                    return b"folder_hide|X|X|X|X|X|X|X|deny|true"
+                raise OSError(61, "No data available")
+
+            with mock.patch.dict(os.environ, {
+                    api_server.FILE_BROWSER_ROOT_ENV: str(browser_root),
+                    api_server.POLICY_BACKING_ROOT_ENV: str(backing_root),
+                }), mock.patch.object(
+                    api_server.os, "getxattr", side_effect=fake_getxattr, create=True
+                ), mock.patch.object(
+                    api_server, "get_current_context", return_value=dict(EMPTY_CONTEXT)
+                ):
+                response = self.client.get(f"/api/policies?path={logical_folder}")
+
+        self.assertEqual(200, response.status_code)
+        data = response.get_json()
+        child = next(row for row in data["policies"] if row["file_name"] == "report.txt")
+        self.assertEqual("inherited", child["policy_state"])
+        self.assertEqual("deny", child["effective_action"])
+        self.assertTrue(child["effective_hide"])
+        self.assertEqual(str(logical_folder / "report.txt"), child["target_file"])
+
+    def test_post_policy_writes_xattr_to_backing_path(self):
+        with tempfile.TemporaryDirectory() as parent:
+            browser_root = Path(parent) / "mount"
+            backing_root = Path(parent) / "backing"
+            browser_root.mkdir()
+            backing_root.mkdir()
+            storage_target = backing_root / "report.txt"
+            storage_target.touch()
+            logical_target = browser_root / "report.txt"
+            writes = []
+
+            def fake_setxattr(path, key, value, *_args):
+                writes.append((Path(path), key, value))
+
+            with mock.patch.dict(os.environ, {
+                    api_server.FILE_BROWSER_ROOT_ENV: str(browser_root),
+                    api_server.POLICY_BACKING_ROOT_ENV: str(backing_root),
+                }), mock.patch.object(
+                    api_server, "find_rule_id_conflict", return_value=None
+                ), mock.patch.object(
+                    api_server, "read_policy_blob", return_value=""
+                ), mock.patch.object(
+                    api_server.os, "setxattr", side_effect=fake_setxattr, create=True
+                ):
+                response = self.client.post(
+                    "/api/policy",
+                    json=self._base_payload(str(logical_target), str(browser_root)),
+                )
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(storage_target, writes[0][0])
+        self.assertEqual(str(logical_target), response.get_json()["target_file"])
+
+    def test_get_files_reads_backing_root_but_returns_logical_paths(self):
+        with tempfile.TemporaryDirectory() as parent:
+            browser_root = Path(parent) / "mount"
+            backing_root = Path(parent) / "backing"
+            browser_root.mkdir()
+            backing_root.mkdir()
+            (backing_root / "hidden.txt").touch()
+
+            with mock.patch.dict(os.environ, {
+                api_server.FILE_BROWSER_ROOT_ENV: str(browser_root),
+                api_server.POLICY_BACKING_ROOT_ENV: str(backing_root),
+            }):
+                response = self.client.get("/api/files?path=")
+
+        self.assertEqual(200, response.status_code)
+        item = response.get_json()["items"][0]
+        self.assertEqual(str(browser_root / "hidden.txt"), item["absolute_path"])
 
     def test_get_policies_missing_path_returns_400(self):
         response = self.client.get("/api/policies")
