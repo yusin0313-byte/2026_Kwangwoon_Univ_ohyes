@@ -183,10 +183,6 @@ static int get_current_hour() {
     return tm_info->tm_hour;
 }
 
-static int is_no_condition(const char *value) {
-    return value == NULL || value[0] == '\0' || strcmp(value, "X") == 0;
-}
-
 static char *trim_spaces(char *value) {
     while (*value == ' ' || *value == '\t' || *value == '\n' || *value == '\r') value++;
 
@@ -198,194 +194,16 @@ static char *trim_spaces(char *value) {
     return value;
 }
 
-static int value_in_csv(const char *csv, const char *value) {
-    if (is_no_condition(csv) || value == NULL || value[0] == '\0') return 0;
-
-    char list_buf[4096];
-    snprintf(list_buf, sizeof(list_buf), "%s", csv);
-
-    char *saveptr = NULL;
-    char *token = strtok_r(list_buf, ",", &saveptr);
-    while (token != NULL) {
-        token = trim_spaces(token);
-        if (strcmp(token, value) == 0) return 1;
-        token = strtok_r(NULL, ",", &saveptr);
-    }
-    return 0;
-}
-
-static int hour_matches_ranges(const char *start_list, const char *end_list, int current_hour) {
-    if (is_no_condition(start_list)) return 1;
-    if (is_no_condition(end_list)) return 0;
-
-    char start_buf[1024];
-    char end_buf[1024];
-    snprintf(start_buf, sizeof(start_buf), "%s", start_list);
-    snprintf(end_buf, sizeof(end_buf), "%s", end_list);
-
-    char *start_saveptr = NULL;
-    char *end_saveptr = NULL;
-    char *start_token = strtok_r(start_buf, ",", &start_saveptr);
-    char *end_token = strtok_r(end_buf, ",", &end_saveptr);
-
-    while (start_token != NULL && end_token != NULL) {
-        start_token = trim_spaces(start_token);
-        end_token = trim_spaces(end_token);
-
-        if (start_token[0] >= '0' && start_token[0] <= '9' &&
-            end_token[0] >= '0' && end_token[0] <= '9') {
-            int start = atoi(start_token);
-            int end = atoi(end_token);
-
-            if (start <= end) {
-                if (current_hour >= start && current_hour <= end) return 1;
-            } else {
-                if (current_hour >= start || current_hour <= end) return 1;
-            }
-        }
-
-        start_token = strtok_r(NULL, ",", &start_saveptr);
-        end_token = strtok_r(NULL, ",", &end_saveptr);
-    }
-    return 0;
-}
-
-static int wifi_matches_context(const char *wifi_list) {
-    if (is_no_condition(wifi_list)) return 1;
-
-    Context *ctx = shm_read();
-    if (ctx == NULL) return 0;
-
-    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
-        if (ctx->Wifis[i].signal == 0) break;
-        if (value_in_csv(wifi_list, ctx->Wifis[i].bssid)) return 1;
-    }
-    return 0;
-}
-
-static int bt_matches_context(const char *bt_list) {
-    if (is_no_condition(bt_list)) return 1;
-
-    Context *ctx = shm_read();
-    if (ctx == NULL) return 0;
-
-    for (int i = 0; i < MAX_BT_DEVICE; i++) {
-        if (ctx->bt[i].rssi == 0) break;
-        if (value_in_csv(bt_list, ctx->bt[i].mac)) return 1;
-    }
-    return 0;
-}
-
-static int process_matches_context(const char *process_list) {
-    if (is_no_condition(process_list)) return 1;
-
-    Context *ctx = shm_read();
-    if (ctx == NULL) return 0;
-
-    int count = ctx->process.count;
-    if (count > MAX_PROCESS_CONTEXT) count = MAX_PROCESS_CONTEXT;
-
-    for (int i = 0; i < count; i++) {
-        if (ctx->process.list[i].path[0] == '\0') continue;
-        if (value_in_csv(process_list, ctx->process.list[i].path)) return 1;
-    }
-    return 0;
-}
-
-typedef enum {
-    LEGACY_POLICY_NONE = 0,
-    LEGACY_POLICY_HIDE = 1,
-    LEGACY_POLICY_DENY = 2,
-    LEGACY_POLICY_READ_ONLY = 3,
-    LEGACY_POLICY_DENY_HIDE = 4,
-    LEGACY_POLICY_SHOW = 5,
-    LEGACY_POLICY_AUTO_RUN = 6
-} LegacyPolicyStatus;
-
-static int __attribute__((unused)) evaluate_policy_line(const char *policy_line, int current_hour, char *out_action) {
-    char policy_buf[4096];
-    snprintf(policy_buf, sizeof(policy_buf), "%s", policy_line);
-
-    char *saveptr = NULL;
-    char *rule_id = strtok_r(policy_buf, "|", &saveptr);
-    char *start_str = strtok_r(NULL, "|", &saveptr);
-    char *end_str = strtok_r(NULL, "|", &saveptr);
-    char *fourth_str = strtok_r(NULL, "|", &saveptr);
-    char *fifth_str = strtok_r(NULL, "|", &saveptr);
-    char *sixth_str = strtok_r(NULL, "|", &saveptr);
-    char *seventh_str = strtok_r(NULL, "|", &saveptr);
-    char *eighth_str = strtok_r(NULL, "|", &saveptr);
-    char *wifi_str = "X";
-    char *bt_str = "X";
-    char *process_str = "X";
-    char *action_str = NULL;
-
-    if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str && seventh_str) {
-        wifi_str = fourth_str;
-        bt_str = fifth_str;
-        if (eighth_str || (strcmp(seventh_str, "true") != 0 && strcmp(seventh_str, "false") != 0)) {
-            process_str = sixth_str;
-            action_str = seventh_str;
-        } else {
-            action_str = sixth_str;
-        }
-    } else if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str) {
-        wifi_str = fourth_str;
-        bt_str = fifth_str;
-        action_str = sixth_str;
-    } else if (rule_id && start_str && end_str && fourth_str) {
-        action_str = fourth_str;
-    }
-
-    if (!action_str) return LEGACY_POLICY_NONE;
-
-    int condition_matched =
-        hour_matches_ranges(start_str, end_str, current_hour) &&
-        wifi_matches_context(wifi_str) &&
-        bt_matches_context(bt_str) &&
-        process_matches_context(process_str);
-
-    if (!condition_matched) return LEGACY_POLICY_NONE;
-
-    /* 복합 액션은 단일 액션보다 먼저 검사한다. */
-    if (strstr(action_str, "deny") && strstr(action_str, "hide")) {
-        strcpy(out_action, "DENY_ACCESS_HIDE");
-        return LEGACY_POLICY_DENY_HIDE;
-    }
-    if (strstr(action_str, "deny")) {
-        strcpy(out_action, "DENY_ACCESS");
-        return LEGACY_POLICY_DENY;
-    }
-    if (strstr(action_str, "read_only")) {
-        strcpy(out_action, "READ_ONLY_MODE");
-        return LEGACY_POLICY_READ_ONLY;
-    }
-    if (strstr(action_str, "auto_run")) {
-        strcpy(out_action, "AUTO_RUN_ALLOW");
-        return LEGACY_POLICY_AUTO_RUN;
-    }
-    if (strstr(action_str, "show")) {
-        strcpy(out_action, "SHOW_ALLOW");
-        return LEGACY_POLICY_SHOW;
-    }
-    if (strstr(action_str, "hide")) {
-        strcpy(out_action, "hide");
-        return LEGACY_POLICY_HIDE;
-    }
-
-    return LEGACY_POLICY_NONE;
-}
-
-static int __attribute__((unused)) policy_severity(int status) {
+static int policy_severity(int status) {
     switch (status) {
-        case LEGACY_POLICY_DENY:
-        case LEGACY_POLICY_DENY_HIDE:
-        case LEGACY_POLICY_HIDE:
+        case POLICY_DENY:
+        case POLICY_DENY_HIDE:
+        case POLICY_HIDE:
             return 3;
-        case LEGACY_POLICY_READ_ONLY:
+        case POLICY_READ_ONLY:
             return 2;
-        case LEGACY_POLICY_SHOW:
-        case LEGACY_POLICY_AUTO_RUN:
+        case POLICY_SHOW:
+        case POLICY_AUTO_RUN:
             return 1;
         default:
             return 0;
@@ -423,8 +241,7 @@ static int evaluate_policy_node(const char *path, char *out_action) {
             char local_action[64] = {0};
             int status = policy_eval_line(line, current_hour, shm_read(),
                                           local_action, sizeof(local_action));
-            int rank = (status == POLICY_DENY || status == POLICY_DENY_HIDE) ? 3 :
-                       (status == POLICY_READ_ONLY ? 2 : 0);
+            int rank = policy_severity(status);
 
             if (status != POLICY_ALLOW && rank > best_rank) {
                 best_status = status;
@@ -626,7 +443,7 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
          * 부모로부터 상속받은 hide/deny+hide 또는 파일 자체의 hide는 목록에서 제외한다.
          */
         bool hide_from_listing =
-            status == POLICY_DENY_HIDE &&
+            (status == POLICY_HIDE || status == POLICY_DENY_HIDE) &&
             !(is_directory && matched_at_self);
 
         if (hide_from_listing) continue;

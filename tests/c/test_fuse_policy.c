@@ -101,10 +101,25 @@ static void test_legacy_policy_formats_remain_supported(void)
         0, &context, NULL, 0) == POLICY_DENY);
 }
 
-static void test_show_and_auto_run_do_not_block_fuse(void)
+static void test_show_and_auto_run_are_explicit_allowing_overrides(void)
 {
-    assert(policy_eval_line("r|X|X|show", 0, NULL, NULL, 0) == POLICY_ALLOW);
-    assert(policy_eval_line("r|X|X|auto_run", 0, NULL, NULL, 0) == POLICY_ALLOW);
+    Context context = sample_context();
+    char action[64] = {0};
+    assert(policy_eval_line(
+        "r|X|X|X|X|X|vpn:on|device:usb:disk:SN123:drive|show|false",
+        0, &context,
+                            action, sizeof(action)) == POLICY_SHOW);
+    assert(strcmp(action, "SHOW_ALLOW") == 0);
+
+    memset(action, 0, sizeof(action));
+    assert(policy_eval_line("r|X|X|auto_run", 0, NULL,
+                            action, sizeof(action)) == POLICY_AUTO_RUN);
+    assert(strcmp(action, "AUTO_RUN_ALLOW") == 0);
+
+    memset(action, 0, sizeof(action));
+    assert(policy_eval_line("r|X|X|hide", 0, NULL,
+                            action, sizeof(action)) == POLICY_HIDE);
+    assert(strcmp(action, "HIDE") == 0);
 }
 
 int main(void)
@@ -114,7 +129,7 @@ int main(void)
     test_overnight_and_multiple_time_ranges();
     test_deny_hide_and_read_only_statuses();
     test_legacy_policy_formats_remain_supported();
-    test_show_and_auto_run_do_not_block_fuse();
+    test_show_and_auto_run_are_explicit_allowing_overrides();
     puts("PASS: FUSE policy evaluation tests");
     return 0;
 }
