@@ -196,15 +196,20 @@ static char *trim_spaces(char *value) {
 
 static int policy_severity(int status) {
     switch (status) {
+        case POLICY_SHOW:
+            return 4;  // SHOW 최우선
+
         case POLICY_DENY:
         case POLICY_DENY_HIDE:
         case POLICY_HIDE:
             return 3;
+
         case POLICY_READ_ONLY:
             return 2;
-        case POLICY_SHOW:
+
         case POLICY_AUTO_RUN:
             return 1;
+
         default:
             return 0;
     }

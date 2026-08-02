@@ -173,6 +173,7 @@ run_webui() {
     (
         export PORT="$API_PORT"
         export CAAFS_FILE_ROOT="$MOUNT_DIR"
+        export CAAFS_POLICY_BACKING_ROOT="$DATA_DIR"
         start_background_service "api" python3 "${ROOT_DIR}/src/backend/api_server.py"
     )
     if ! wait_for_port "$API_PORT" "API server" 20; then
@@ -256,7 +257,7 @@ run_all() {
     terminal_cmd "fuse" "cd '$ROOT_DIR' && sudo ./caafs_daemon '$MOUNT_DIR' -f -s -d -o allow_other" &
     sleep 1
 
-    terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' python3 src/backend/api_server.py" &
+    terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' CAAFS_POLICY_BACKING_ROOT='$DATA_DIR' python3 src/backend/api_server.py" &
     sleep 1
 
     terminal_cmd "external-app" "cd '$ROOT_DIR' && CAAFS_DATA_ROOT='$DATA_DIR' CAAFS_CONTEXT_API='http://127.0.0.1:$API_PORT/api/context' python3 src/external_app.py" &
