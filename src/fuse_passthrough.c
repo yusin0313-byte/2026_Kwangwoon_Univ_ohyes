@@ -421,7 +421,7 @@ static int evaluate_policy_node(const char *path, char *out_action) {
         line = trim_spaces(line);
         if (line[0] != '\0') {
             char local_action[64] = {0};
-            int status = policy_eval_line(line, current_hour, shm_read(),
+            int status = evaluate_policy_line(line, current_hour, shm_read(),
                                           local_action, sizeof(local_action));
             int rank = (status == POLICY_DENY || status == POLICY_DENY_HIDE) ? 3 :
                        (status == POLICY_READ_ONLY ? 2 : 0);
