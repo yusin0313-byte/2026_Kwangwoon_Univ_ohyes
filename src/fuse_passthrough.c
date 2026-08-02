@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <time.h>
+#include <locale.h>
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <signal.h>
@@ -25,44 +26,23 @@
 #include "context_aggregator.h"
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include "policy_eval.h"
 
 /*=========================== 기타 함수 =================================*/
-/*time_t 값을 "YYYY-MM-DD HH:MM:SS" 형태로 변환 (0이면 "없음")*/
-static void format_epoch(time_t t, char *buf, size_t bufsize) {
-    if (t == 0) {
-        snprintf(buf, bufsize, "(없음)");
-        return;
-    }
-    struct tm *tm_info = localtime(&t);
-    if (!tm_info) {
-        snprintf(buf, bufsize, "(알수없음)");
-        return;
-    }
-    snprintf(buf, bufsize, "%04d-%02d-%02d %02d:%02d:%02d",
-              tm_info->tm_year + 1900, tm_info->tm_mon + 1, tm_info->tm_mday,
-              tm_info->tm_hour, tm_info->tm_min, tm_info->tm_sec);
-}
-
+/*현재 문맥 출력*/
 /*현재 문맥 출력*/
 void print_context(Context* ctx) {
-    char ts_buf[32];
-
     printf("=== Context ===\n");
     for (int i = 0; i < MAX_BT_SHOW; i++) {
         if (ctx->bt[i].rssi == 0) break;
         printf("[BT] MAC: %s, RSSI: %d, name: %s\n",
                ctx->bt[i].mac, ctx->bt[i].rssi, ctx->bt[i].name);
     }
-    format_epoch(ctx->bt_updated_at, ts_buf, sizeof(ts_buf));
-    printf("[BT] updated_at: %s\n", ts_buf);
-
     for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
         if (ctx->Wifis[i].signal == 0) break;
         printf("[WIFI] BSSID: %s, Signal: %d, SSID: %s\n",
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
     }
-    format_epoch(ctx->wifi_updated_at, ts_buf, sizeof(ts_buf));
-    printf("[WIFI] updated_at: %s\n", ts_buf);
 
     /* 연결된 WiFi */
     if (ctx->connected_Wifi.bssid[0] == '\0')
@@ -70,8 +50,6 @@ void print_context(Context* ctx) {
     else
         printf("[CONN WIFI] BSSID: %s, SSID: %s\n",
                ctx->connected_Wifi.bssid, ctx->connected_Wifi.ssid);
-    format_epoch(ctx->connected_wifi_updated_at, ts_buf, sizeof(ts_buf));
-    printf("[CONN WIFI] updated_at: %s\n", ts_buf);
 
     /* 연결된 BT */
     for (int i = 0; i < MAX_CONNECTED_BT; i++) {
@@ -79,31 +57,9 @@ void print_context(Context* ctx) {
         printf("[CONN BT] %s [%s]\n",
                ctx->connected_bt[i].name, ctx->connected_bt[i].mac);
     }
-    format_epoch(ctx->connected_bt_updated_at, ts_buf, sizeof(ts_buf));
-    printf("[CONN BT] updated_at: %s\n", ts_buf);
-
-    /* 프로세스 (최근 5개만) */
-    int process_total = ctx->process.count;
-    if (process_total < 0) process_total = 0;
-    if (process_total > MAX_PROCESS_CONTEXT) process_total = MAX_PROCESS_CONTEXT;
-    int process_show = process_total < 5 ? process_total : 5;
-    int process_start = process_total - process_show;
-
-    printf("[PROCESS] count: %d\n", process_total);
-    for (int i = process_start; i < process_total; i++) {
-        printf("  PID: %d, NAME: %s, PATH: %s\n",
-            ctx->process.list[i].pid,
-            ctx->process.list[i].name,
-            ctx->process.list[i].path);
-    }
-    format_epoch(ctx->process_updated_at, ts_buf, sizeof(ts_buf));
-    printf("[PROCESS] updated_at: %s\n", ts_buf);
 
     printf("[GATEWAY] MAC: %s, Subnet: %s, VPN: %d\n",
            ctx->GW.gw_mac, ctx->GW.subnet, ctx->GW.tun0);
-    format_epoch(ctx->gateway_updated_at, ts_buf, sizeof(ts_buf));
-    printf("[GATEWAY] updated_at: %s\n", ts_buf);
-
     /* 장치 목록 */
     printf("[DEVICE] count: %d\n", ctx->Devices.count);
 
@@ -115,8 +71,6 @@ void print_context(Context* ctx) {
             ctx->Devices.list[i].model,
             ctx->Devices.list[i].serial);
     }
-    format_epoch(ctx->device_updated_at, ts_buf, sizeof(ts_buf));
-    printf("[DEVICE] updated_at: %s\n", ts_buf);
 }
 
 /*=========================== LOGGING =================================*/
@@ -223,14 +177,23 @@ static void *ctx_watch(void *arg) {
 }
 
 
-static int get_current_hour() {
+static int get_current_hour(void)
+{
     time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    return tm_info->tm_hour;
-}
 
-static int is_no_condition(const char *value) {
-    return value == NULL || value[0] == '\0' || strcmp(value, "X") == 0;
+    if (now == (time_t)-1) {
+        write_log("[ERROR] time() failed");
+        return -1;
+    }
+
+    struct tm *tm_info = localtime(&now);
+
+    if (tm_info == NULL) {
+        write_log("[ERROR] localtime() failed");
+        return -1;
+    }
+
+    return tm_info->tm_hour;
 }
 
 static char *trim_spaces(char *value) {
@@ -244,195 +207,22 @@ static char *trim_spaces(char *value) {
     return value;
 }
 
-static int value_in_csv(const char *csv, const char *value) {
-    if (is_no_condition(csv) || value == NULL || value[0] == '\0') return 0;
-
-    char list_buf[4096];
-    snprintf(list_buf, sizeof(list_buf), "%s", csv);
-
-    char *saveptr = NULL;
-    char *token = strtok_r(list_buf, ",", &saveptr);
-    while (token != NULL) {
-        token = trim_spaces(token);
-        if (strcmp(token, value) == 0) return 1;
-        token = strtok_r(NULL, ",", &saveptr);
-    }
-    return 0;
-}
-
-static int hour_matches_ranges(const char *start_list, const char *end_list, int current_hour) {
-    if (is_no_condition(start_list)) return 1;
-    if (is_no_condition(end_list)) return 0;
-
-    char start_buf[1024];
-    char end_buf[1024];
-    snprintf(start_buf, sizeof(start_buf), "%s", start_list);
-    snprintf(end_buf, sizeof(end_buf), "%s", end_list);
-
-    char *start_saveptr = NULL;
-    char *end_saveptr = NULL;
-    char *start_token = strtok_r(start_buf, ",", &start_saveptr);
-    char *end_token = strtok_r(end_buf, ",", &end_saveptr);
-
-    while (start_token != NULL && end_token != NULL) {
-        start_token = trim_spaces(start_token);
-        end_token = trim_spaces(end_token);
-
-        if (start_token[0] >= '0' && start_token[0] <= '9' &&
-            end_token[0] >= '0' && end_token[0] <= '9') {
-            int start = atoi(start_token);
-            int end = atoi(end_token);
-
-            if (start <= end) {
-                if (current_hour >= start && current_hour <= end) return 1;
-            } else {
-                if (current_hour >= start || current_hour <= end) return 1;
-            }
-        }
-
-        start_token = strtok_r(NULL, ",", &start_saveptr);
-        end_token = strtok_r(NULL, ",", &end_saveptr);
-    }
-    return 0;
-}
-
-static int wifi_matches_context(const char *wifi_list) {
-    if (is_no_condition(wifi_list)) return 1;
-
-    Context *ctx = shm_read();
-    if (ctx == NULL) return 0;
-
-    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
-        if (ctx->Wifis[i].signal == 0) break;
-        if (value_in_csv(wifi_list, ctx->Wifis[i].bssid)) return 1;
-    }
-    return 0;
-}
-
-static int bt_matches_context(const char *bt_list) {
-    if (is_no_condition(bt_list)) return 1;
-
-    Context *ctx = shm_read();
-    if (ctx == NULL) return 0;
-
-    for (int i = 0; i < MAX_BT_DEVICE; i++) {
-        if (ctx->bt[i].rssi == 0) break;
-        if (value_in_csv(bt_list, ctx->bt[i].mac)) return 1;
-    }
-    return 0;
-}
-
-static int process_matches_context(const char *process_list) {
-    if (is_no_condition(process_list)) return 1;
-
-    Context *ctx = shm_read();
-    if (ctx == NULL) return 0;
-
-    int count = ctx->process.count;
-    if (count > MAX_PROCESS_CONTEXT) count = MAX_PROCESS_CONTEXT;
-
-    for (int i = 0; i < count; i++) {
-        if (ctx->process.list[i].path[0] == '\0') continue;
-        if (value_in_csv(process_list, ctx->process.list[i].path)) return 1;
-    }
-    return 0;
-}
-
-typedef enum {
-    POLICY_NONE = 0,
-    POLICY_HIDE = 1,
-    POLICY_DENY = 2,
-    POLICY_READ_ONLY = 3,
-    POLICY_DENY_HIDE = 4,
-    POLICY_SHOW = 5,
-    POLICY_AUTO_RUN = 6
-} PolicyStatus;
-
-static int evaluate_policy_line(const char *policy_line, int current_hour, char *out_action) {
-    char policy_buf[4096];
-    snprintf(policy_buf, sizeof(policy_buf), "%s", policy_line);
-
-    char *saveptr = NULL;
-    char *rule_id = strtok_r(policy_buf, "|", &saveptr);
-    char *start_str = strtok_r(NULL, "|", &saveptr);
-    char *end_str = strtok_r(NULL, "|", &saveptr);
-    char *fourth_str = strtok_r(NULL, "|", &saveptr);
-    char *fifth_str = strtok_r(NULL, "|", &saveptr);
-    char *sixth_str = strtok_r(NULL, "|", &saveptr);
-    char *seventh_str = strtok_r(NULL, "|", &saveptr);
-    char *eighth_str = strtok_r(NULL, "|", &saveptr);
-    char *wifi_str = "X";
-    char *bt_str = "X";
-    char *process_str = "X";
-    char *action_str = NULL;
-
-    if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str && seventh_str) {
-        wifi_str = fourth_str;
-        bt_str = fifth_str;
-        if (eighth_str || (strcmp(seventh_str, "true") != 0 && strcmp(seventh_str, "false") != 0)) {
-            process_str = sixth_str;
-            action_str = seventh_str;
-        } else {
-            action_str = sixth_str;
-        }
-    } else if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str) {
-        wifi_str = fourth_str;
-        bt_str = fifth_str;
-        action_str = sixth_str;
-    } else if (rule_id && start_str && end_str && fourth_str) {
-        action_str = fourth_str;
-    }
-
-    if (!action_str) return POLICY_NONE;
-
-    int condition_matched =
-        hour_matches_ranges(start_str, end_str, current_hour) &&
-        wifi_matches_context(wifi_str) &&
-        bt_matches_context(bt_str) &&
-        process_matches_context(process_str);
-
-    if (!condition_matched) return POLICY_NONE;
-
-    /* 복합 액션은 단일 액션보다 먼저 검사한다. */
-    if (strstr(action_str, "deny") && strstr(action_str, "hide")) {
-        strcpy(out_action, "DENY_ACCESS_HIDE");
-        return POLICY_DENY_HIDE;
-    }
-    if (strstr(action_str, "deny")) {
-        strcpy(out_action, "DENY_ACCESS");
-        return POLICY_DENY;
-    }
-    if (strstr(action_str, "read_only")) {
-        strcpy(out_action, "READ_ONLY_MODE");
-        return POLICY_READ_ONLY;
-    }
-    if (strstr(action_str, "auto_run")) {
-        strcpy(out_action, "AUTO_RUN_ALLOW");
-        return POLICY_AUTO_RUN;
-    }
-    if (strstr(action_str, "show")) {
-        strcpy(out_action, "SHOW_ALLOW");
-        return POLICY_SHOW;
-    }
-    if (strstr(action_str, "hide")) {
-        strcpy(out_action, "hide");
-        return POLICY_HIDE;
-    }
-
-    return POLICY_NONE;
-}
-
 static int policy_severity(int status) {
     switch (status) {
+        case POLICY_SHOW:
+            return 4;  // SHOW 최우선
+
         case POLICY_DENY:
         case POLICY_DENY_HIDE:
         case POLICY_HIDE:
             return 3;
+
         case POLICY_READ_ONLY:
             return 2;
-        case POLICY_SHOW:
+
         case POLICY_AUTO_RUN:
             return 1;
+
         default:
             return 0;
     }
@@ -448,16 +238,27 @@ static int evaluate_policy_node(const char *path, char *out_action) {
 
     char policy_buf[4096];
     ssize_t res = lgetxattr(fullpath, "user.cafs.policy", policy_buf, sizeof(policy_buf) - 1);
-    if (res <= 0) return POLICY_NONE;
+    if (res <= 0) return POLICY_ALLOW;
 
     policy_buf[res] = '\0';
     char raw_policy[4096];
     snprintf(raw_policy, sizeof(raw_policy), "%s", policy_buf);
     int current_hour = get_current_hour();
 
-    write_log("[POLICY_NODE] path=%s hour=%d raw_xattr=%s", path, current_hour, raw_policy);
+    if (current_hour < 0) {
+        write_log("[POLICY_NODE] time lookup failed path=%s", path);
 
-    int best_status = POLICY_NONE;
+        /*
+         * 시간 조회 실패 시 정책 조건을 충족하지 않은 것으로 처리한다.
+         * POLICY_ALLOW를 반환하면 해당 노드의 정책은 적용되지 않는다.
+         */
+        return POLICY_ALLOW;
+    }
+
+write_log("[POLICY_NODE] path=%s hour=%d raw_xattr=%s",
+          path, current_hour, raw_policy);
+
+    int best_status = POLICY_ALLOW;
     int best_rank = 0;
     char best_action[64] = {0};
 
@@ -467,10 +268,11 @@ static int evaluate_policy_node(const char *path, char *out_action) {
         line = trim_spaces(line);
         if (line[0] != '\0') {
             char local_action[64] = {0};
-            int status = evaluate_policy_line(line, current_hour, local_action);
+            int status = policy_eval_line(line, current_hour, shm_read(),
+                                          local_action, sizeof(local_action));
             int rank = policy_severity(status);
 
-            if (status != POLICY_NONE && rank > best_rank) {
+            if (status != POLICY_ALLOW && rank > best_rank) {
                 best_status = status;
                 best_rank = rank;
                 snprintf(best_action, sizeof(best_action), "%s", local_action);
@@ -479,7 +281,7 @@ static int evaluate_policy_node(const char *path, char *out_action) {
         line = strtok_r(NULL, "\n", &line_saveptr);
     }
 
-    if (best_status != POLICY_NONE) {
+    if (best_status != POLICY_ALLOW) {
         snprintf(out_action, 64, "%s", best_action);
         write_log("[POLICY_NODE_RESULT] path=%s status=%d action=%s", path, best_status, best_action);
     }
@@ -489,7 +291,7 @@ static int evaluate_policy_node(const char *path, char *out_action) {
 
 // 대상 자신 -> 부모 -> 루트 순서로 가장 가까운 정책을 찾는다.
 static int resolve_policy(const char *path, char *out_action, bool *matched_at_self) {
-    if (path == NULL || path[0] != '/') return POLICY_NONE;
+    if (path == NULL || path[0] != '/') return POLICY_ALLOW;
 
     char current_path[PATH_MAX];
     snprintf(current_path, sizeof(current_path), "%s", path);
@@ -500,7 +302,7 @@ static int resolve_policy(const char *path, char *out_action, bool *matched_at_s
         char local_action[64] = {0};
         int status = evaluate_policy_node(current_path, local_action);
 
-        if (status != POLICY_NONE) {
+        if (status != POLICY_ALLOW) {
             snprintf(out_action, 64, "%s", local_action);
             if (matched_at_self != NULL) *matched_at_self = (depth == 0);
 
@@ -521,7 +323,7 @@ static int resolve_policy(const char *path, char *out_action, bool *matched_at_s
     }
 
     write_log("[POLICY_RESOLVE] target=%s matched=none status=0", path);
-    return POLICY_NONE;
+    return POLICY_ALLOW;
 }
 
 static int policy_blocks_modification(int status) {
