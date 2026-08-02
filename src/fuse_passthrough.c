@@ -27,20 +27,42 @@
 #include "caafs_struct.h"
 
 /*=========================== 기타 함수 =================================*/
-/*현재 문맥 출력*/
+/*time_t 값을 "YYYY-MM-DD HH:MM:SS" 형태로 변환 (0이면 "없음")*/
+static void format_epoch(time_t t, char *buf, size_t bufsize) {
+    if (t == 0) {
+        snprintf(buf, bufsize, "(없음)");
+        return;
+    }
+    struct tm *tm_info = localtime(&t);
+    if (!tm_info) {
+        snprintf(buf, bufsize, "(알수없음)");
+        return;
+    }
+    snprintf(buf, bufsize, "%04d-%02d-%02d %02d:%02d:%02d",
+              tm_info->tm_year + 1900, tm_info->tm_mon + 1, tm_info->tm_mday,
+              tm_info->tm_hour, tm_info->tm_min, tm_info->tm_sec);
+}
+
 /*현재 문맥 출력*/
 void print_context(Context* ctx) {
+    char ts_buf[32];
+
     printf("=== Context ===\n");
     for (int i = 0; i < MAX_BT_SHOW; i++) {
         if (ctx->bt[i].rssi == 0) break;
         printf("[BT] MAC: %s, RSSI: %d, name: %s\n",
                ctx->bt[i].mac, ctx->bt[i].rssi, ctx->bt[i].name);
     }
+    format_epoch(ctx->bt_updated_at, ts_buf, sizeof(ts_buf));
+    printf("[BT] updated_at: %s\n", ts_buf);
+
     for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
         if (ctx->Wifis[i].signal == 0) break;
         printf("[WIFI] BSSID: %s, Signal: %d, SSID: %s\n",
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
     }
+    format_epoch(ctx->wifi_updated_at, ts_buf, sizeof(ts_buf));
+    printf("[WIFI] updated_at: %s\n", ts_buf);
 
     /* 연결된 WiFi */
     if (ctx->connected_Wifi.bssid[0] == '\0')
@@ -48,6 +70,8 @@ void print_context(Context* ctx) {
     else
         printf("[CONN WIFI] BSSID: %s, SSID: %s\n",
                ctx->connected_Wifi.bssid, ctx->connected_Wifi.ssid);
+    format_epoch(ctx->connected_wifi_updated_at, ts_buf, sizeof(ts_buf));
+    printf("[CONN WIFI] updated_at: %s\n", ts_buf);
 
     /* 연결된 BT */
     for (int i = 0; i < MAX_CONNECTED_BT; i++) {
@@ -55,9 +79,31 @@ void print_context(Context* ctx) {
         printf("[CONN BT] %s [%s]\n",
                ctx->connected_bt[i].name, ctx->connected_bt[i].mac);
     }
+    format_epoch(ctx->connected_bt_updated_at, ts_buf, sizeof(ts_buf));
+    printf("[CONN BT] updated_at: %s\n", ts_buf);
+
+    /* 프로세스 (최근 5개만) */
+    int process_total = ctx->process.count;
+    if (process_total < 0) process_total = 0;
+    if (process_total > MAX_PROCESS_CONTEXT) process_total = MAX_PROCESS_CONTEXT;
+    int process_show = process_total < 5 ? process_total : 5;
+    int process_start = process_total - process_show;
+
+    printf("[PROCESS] count: %d\n", process_total);
+    for (int i = process_start; i < process_total; i++) {
+        printf("  PID: %d, NAME: %s, PATH: %s\n",
+            ctx->process.list[i].pid,
+            ctx->process.list[i].name,
+            ctx->process.list[i].path);
+    }
+    format_epoch(ctx->process_updated_at, ts_buf, sizeof(ts_buf));
+    printf("[PROCESS] updated_at: %s\n", ts_buf);
 
     printf("[GATEWAY] MAC: %s, Subnet: %s, VPN: %d\n",
            ctx->GW.gw_mac, ctx->GW.subnet, ctx->GW.tun0);
+    format_epoch(ctx->gateway_updated_at, ts_buf, sizeof(ts_buf));
+    printf("[GATEWAY] updated_at: %s\n", ts_buf);
+
     /* 장치 목록 */
     printf("[DEVICE] count: %d\n", ctx->Devices.count);
 
@@ -69,6 +115,8 @@ void print_context(Context* ctx) {
             ctx->Devices.list[i].model,
             ctx->Devices.list[i].serial);
     }
+    format_epoch(ctx->device_updated_at, ts_buf, sizeof(ts_buf));
+    printf("[DEVICE] updated_at: %s\n", ts_buf);
 }
 
 /*=========================== LOGGING =================================*/

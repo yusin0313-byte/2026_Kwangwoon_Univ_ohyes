@@ -95,7 +95,7 @@ ip route show default         # 동글만 남았는지 확인용 출력
 # === 수집기와 FUSE 실행 ================================================================================================
 
 
-gnome-terminal --window --zoom=0.7 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; echo '[종료됨] Enter로 창 닫기'; read" &
+gnome-terminal --window --zoom=0.5 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; echo '[종료됨] Enter로 창 닫기'; read" &
 
 
 gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make caafs_daemon && sudo ./caafs_daemon $MOUNT -f -s -d -o allow_other; echo '[종료됨] Enter로 창 닫기'; read" &
@@ -239,9 +239,9 @@ done
 
 
 
-wmctrl -r aggregator -e 0,0,0,480,580
+wmctrl -r aggregator -e 0,0,0,480,1000
 
-wmctrl -r process    -e 0,0,585,480,290
+wmctrl -r process    -e 0,0,1005,480,290
 
 wmctrl -r fuse       -e 0,485,0,735,290
 
@@ -262,7 +262,10 @@ echo "Frontend : http://127.0.0.1:5173"
 echo "Mount    : $MOUNT"
 echo "======================================"
 
-
+sleep 5
+echo ""
+echo "[FUSE 마운트 확인] ls -la $MOUNT"
+ls -la "$MOUNT"
 
 sleep infinity
 

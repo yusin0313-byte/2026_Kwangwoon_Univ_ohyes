@@ -144,7 +144,8 @@ void shm_update_bt(BTDevice* new_context_bt, time_t updated_at)
     mvprintw(LINE_BT, 0, "--- Bluetooth ---");
     clrtoeol();
 
-    for (int i = 0; i < MAX_BT_SHOW; i++)
+    int i;
+    for (i = 0; i < MAX_BT_SHOW; i++)
     {
         if (new_context_bt[i].rssi == 0)
         {
@@ -163,6 +164,13 @@ void shm_update_bt(BTDevice* new_context_bt, time_t updated_at)
         clrtoeol();
     }
 
+    /* 이전엔 있었는데 지금은 사라진 나머지 줄 지우기 (기기 개수가 줄어든 경우) */
+    for (; i < MAX_BT_SHOW; i++)
+    {
+        move(LINE_BT + 1 + i, 0);
+        clrtoeol();
+    }
+
     sem_post(shm_sema);
     refresh();
 }
@@ -177,8 +185,9 @@ void shm_update_connected_bt(BTDevice* new_conn, time_t updated_at)
     /* 출력 */
     mvprintw(LINE_CONN_BT, 0, "--- Connected BT ---"); clrtoeol();
 
+    int i;
     int r = 1; //출력 위치용 변수
-    for(int i=0;i<MAX_CONNECTED_BT;i++)
+    for(i=0;i<MAX_CONNECTED_BT;i++)
     {
         if(curr_context->connected_bt[i].mac[0]=='\0') break;
 
@@ -187,6 +196,14 @@ void shm_update_connected_bt(BTDevice* new_conn, time_t updated_at)
             curr_context->connected_bt[i].mac);
 
         clrtoeol(); r++;
+    }
+
+    /* 이전엔 있었는데 지금은 사라진 나머지 줄 지우기 (연결 해제된 경우) */
+    for (; i < MAX_CONNECTED_BT; i++)
+    {
+        move(LINE_CONN_BT + r, 0);
+        clrtoeol();
+        r++;
     }
 
     sem_post(shm_sema);
@@ -221,7 +238,8 @@ void shm_update_wifi(Wifi* new_context_wifi, Wifi* connected_wifi, time_t update
     mvprintw(LINE_WIFI, 0, "--- WiFi ---");
     clrtoeol();
 
-    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++)
+    int i;
+    for (i = 0; i < WIFI_CONTEXT_NEEDED; i++)
     {
         if (new_context_wifi[i].signal == 0)
         {
@@ -237,6 +255,13 @@ void shm_update_wifi(Wifi* new_context_wifi, Wifi* connected_wifi, time_t update
             new_context_wifi[i].ssid
         );
 
+        clrtoeol();
+    }
+
+    /* 이전엔 있었는데 지금은 사라진 나머지 줄 지우기 (스캔 결과가 줄어든 경우) */
+    for (; i < WIFI_CONTEXT_NEEDED; i++)
+    {
+        move(LINE_WIFI + 1 + i, 0);
         clrtoeol();
     }
 
@@ -329,6 +354,13 @@ void shm_update_process(ProcessContext* new_context_process, time_t updated_at)
             curr_context->process.list[i].name
         );
 
+        clrtoeol();
+    }
+
+    /* 이전엔 있었는데 지금은 사라진 나머지 줄 지우기 (프로세스 개수가 줄어든 경우) */
+    for (int i = curr_context->process.count; i < 10; i++)
+    {
+        move(LINE_PROCESS + 1 + i, 0);
         clrtoeol();
     }
 
@@ -431,6 +463,13 @@ void shm_update_device(DeviceTable* devices, time_t updated_at)
             curr_context->Devices.list[i].serial
         );
 
+        clrtoeol();
+    }
+
+    /* 이전엔 있었는데 지금은 사라진 나머지 줄 지우기 (장치가 제거된 경우) */
+    for (int i = count; i < MAX_DEV_SHOW; i++)
+    {
+        move(LINE_DEVICE + 1 + i, 0);
         clrtoeol();
     }
 

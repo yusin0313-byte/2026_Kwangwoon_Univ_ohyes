@@ -19,6 +19,7 @@ external_module/ext_helper
 
 /Claude/
 
+/log/
 # Runtime logs
 *.log
 out.log
