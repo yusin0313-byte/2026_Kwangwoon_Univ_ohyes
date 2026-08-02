@@ -222,7 +222,7 @@ int policy_eval_line(const char *policy_line, int current_hour,
         return POLICY_ALLOW;
     }
 
-    if (strstr(action, "hide")) {
+    if (strstr(action, "deny") && strstr(action, "hide")) {
         set_action(out_action, out_action_size, "DENY_ACCESS_HIDE");
         return POLICY_DENY_HIDE;
     }
@@ -235,6 +235,18 @@ int policy_eval_line(const char *policy_line, int current_hour,
     if (strstr(action, "read_only")) {
         set_action(out_action, out_action_size, "READ_ONLY_MODE");
         return POLICY_READ_ONLY;
+    }
+    if (strstr(action, "auto_run")) {
+        set_action(out_action, out_action_size, "AUTO_RUN_ALLOW");
+        return POLICY_AUTO_RUN;
+    }
+    if (strstr(action, "show")) {
+        set_action(out_action, out_action_size, "SHOW_ALLOW");
+        return POLICY_SHOW;
+    }
+    if (strstr(action, "hide")) {
+        set_action(out_action, out_action_size, "HIDE");
+        return POLICY_HIDE;
     }
     return POLICY_ALLOW;
 }

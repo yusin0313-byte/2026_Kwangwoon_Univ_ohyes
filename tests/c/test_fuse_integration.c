@@ -105,22 +105,29 @@ static void test_nearest_non_allowing_policy_wins(void)
     assert(strcmp(action, "READ_ONLY_MODE") == 0);
 }
 
-static void test_show_is_non_blocking_and_does_not_cancel_inheritance(void)
+static void test_show_overrides_inherited_deny(void)
 {
     make_directory("/show_child");
     make_file("/show_child/file.txt");
     set_policy("/show_child", "parent|X|X|deny");
     set_policy("/show_child/file.txt", "child|X|X|show");
 
-    /* The current policy model treats show like no FUSE restriction, so the
-     * resolver continues upward and applies the parent deny rule. */
-    assert(resolve_policy("/show_child/file.txt", (char[64]){0}, NULL) == POLICY_DENY);
+    char action[64] = {0};
+    bool matched_at_self = false;
+    assert(resolve_policy("/show_child/file.txt", action, &matched_at_self) == POLICY_SHOW);
+    assert(matched_at_self);
+    assert(strcmp(action, "SHOW_ALLOW") == 0);
+
+    struct fuse_file_info fi = {0};
+    fi.flags = O_RDONLY;
+    assert(caf_open("/show_child/file.txt", &fi) == 0);
+    assert(caf_release("/show_child/file.txt", &fi) == 0);
 }
 
 static void test_same_node_uses_the_strongest_matching_policy(void)
 {
     make_file("/multi.txt");
-    set_policy("/multi.txt", "readonly|X|X|read_only\ndeny|X|X|deny");
+    set_policy("/multi.txt", "show|X|X|show\nreadonly|X|X|read_only\ndeny|X|X|deny");
     assert(evaluate_policy_node("/multi.txt", (char[64]){0}) == POLICY_DENY);
 }
 
@@ -202,7 +209,7 @@ int main(void)
 
     test_parent_deny_is_inherited();
     test_nearest_non_allowing_policy_wins();
-    test_show_is_non_blocking_and_does_not_cancel_inheritance();
+    test_show_overrides_inherited_deny();
     test_same_node_uses_the_strongest_matching_policy();
     test_deny_hide_directory_listing_rules();
     test_read_only_parent_blocks_modifying_callbacks();

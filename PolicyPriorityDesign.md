@@ -17,7 +17,7 @@
 - 웹 UI에서 이제 폴더에도 정책을 걸 수 있게 됐지만, FUSE가 폴더 xattr을 전혀 안 보기
   때문에 실제로는 아무 효과가 없습니다. 이 문서가 그 간극을 메우는 설계입니다.
 - **정책 문자열의 필드 분해(part_count 분기) 자체는 이 문서의 범위가 아닙니다** — 그건
-  별도로 관리 중이며 건드리지 않습니다. 아래에서 `evaluate_policy_line`에 필요한 변경은
+  별도로 관리 중이며 건드리지 않습니다. 아래에서 `policy_eval_line`에 필요한 변경은
   액션 키워드 분기 끝에 두 줄 추가하는 것뿐입니다 (`show`, `auto_run`).
 
 ## 우선순위 규칙 (정리)
@@ -67,10 +67,10 @@
 4 = DENY_ACCESS_HIDE
 5 = SHOW_ALLOW    (탐색 중단 + 허용 확정)
 6 = AUTO_RUN_ALLOW (탐색 중단 + 허용 확정)
-(1 = 레거시 hide, evaluate_policy_line이 실제로 리턴하는 경로는 없어서 사실상 미사용)
+(1 = 명시적 hide)
 ```
 
-### `evaluate_policy_line`에 필요한 추가 (두 줄)
+### `policy_eval_line`에 필요한 추가 (두 줄)
 
 지금 `action_str`이 "show"나 "auto_run"이면 어떤 strstr 분기에도 안 걸려서 그냥 0을
 리턴합니다 — "조건 자체가 안 맞음"과 구분이 안 됩니다. if/else 체인 맨 끝에 두 줄만
@@ -121,7 +121,7 @@ static int evaluate_policy_node(const char *path, char *out_action) {
         line = trim_spaces(line);
         if (line[0] != '\0') {
             char local_action[64] = {0};
-            int status = evaluate_policy_line(line, current_hour, local_action);
+            int status = policy_eval_line(line, current_hour, shm_read(), local_action, sizeof(local_action));
             if (status != 0 && severity_rank(status) > best_rank) {
                 best_rank = severity_rank(status);
                 best_status = status;
@@ -281,7 +281,7 @@ D의 show는 여전히 유효하지만 탐색기로는 그 앞(C)에서 막혀�
 2. **실제 열기 (FUSE)**: `xdg-open`이 띄운 앱이 실제로 파일을 열 때는 여전히
    `caf_open` → `resolve_policy`를 거칩니다.
 
-`evaluate_policy_line`이 `auto_run`을 인식하지 않으면(상태 코드 섹션 참고), 2번
+`policy_eval_line`이 `auto_run`을 인식하지 않으면(상태 코드 섹션 참고), 2번
 단계에서 D 자신의 auto_run 줄이 무시되고 조상(B)의 deny를 그대로 상속받아 **실행은
 시도되지만 실제로는 -EACCES로 열기가 실패**하는 상황이 생깁니다. `auto_run`을
 `AUTO_RUN_ALLOW`(status 6)로 인식하게 하면, D 자신에서 탐색이 멈추고 조상의 deny를
@@ -302,7 +302,7 @@ D의 show는 여전히 유효하지만 탐색기로는 그 앞(C)에서 막혀�
   비용이 크지 않음. `matched_at_self` 추적은 정수 하나 더 기록하는 수준이라 추가 비용
   없음. **지금 단계에서 캐싱은 넣지 말 것** — xattr 변경/컨텍스트 변경 시 무효화 로직이
   또 필요해져서, 애초에 캐시를 끈 이유(문맥이 자주 바뀜)와 충돌함.
-- **레거시 status 1**: `evaluate_policy_line`이 실제로 리턴하는 경로가 없는 죽은 분기지만,
+- **status 1**: 명시적 `hide` 액션이 일치할 때 사용하는 분기이며,
   `severity_rank`에서 `4`와 동급으로 방어적으로 처리해두면 됨.
 
 ## 웹 UI 미리보기와의 관계

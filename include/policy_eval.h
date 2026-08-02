@@ -7,9 +7,12 @@
 
 enum PolicyStatus {
     POLICY_ALLOW = 0,
+    POLICY_HIDE = 1,
     POLICY_DENY = 2,
     POLICY_READ_ONLY = 3,
-    POLICY_DENY_HIDE = 4
+    POLICY_DENY_HIDE = 4,
+    POLICY_SHOW = 5,
+    POLICY_AUTO_RUN = 6
 };
 
 /* Evaluate one serialized policy line against a context snapshot.
