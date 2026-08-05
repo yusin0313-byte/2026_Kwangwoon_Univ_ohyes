@@ -1,4 +1,5 @@
 #define FUSE_USE_VERSION 31
+
 #include <fuse.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +22,7 @@
 #include <sys/mman.h>
 #include <stdbool.h>
 
-// 사용자 정의 헤더 (실제 프로젝트 환경에 맞게 유지)
+/* 사용자 정의 헤더 */
 #include "shm_context.h"
 #include "context_aggregator.h"
 #include "caafs_socket.h"
@@ -29,47 +30,66 @@
 #include "policy_eval.h"
 
 /*=========================== 기타 함수 =================================*/
-/*현재 문맥 출력*/
-/*현재 문맥 출력*/
-void print_context(Context* ctx) {
+
+void print_context(Context *ctx)
+{
     printf("=== Context ===\n");
+
     for (int i = 0; i < MAX_BT_SHOW; i++) {
-        if (ctx->bt[i].rssi == 0) break;
+        if (ctx->bt[i].rssi == 0) {
+            break;
+        }
+
         printf("[BT] MAC: %s, RSSI: %d, name: %s\n",
-               ctx->bt[i].mac, ctx->bt[i].rssi, ctx->bt[i].name);
+               ctx->bt[i].mac,
+               ctx->bt[i].rssi,
+               ctx->bt[i].name);
     }
+
     for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
-        if (ctx->Wifis[i].signal == 0) break;
+        if (ctx->Wifis[i].signal == 0) {
+            break;
+        }
+
         printf("[WIFI] BSSID: %s, Signal: %d, SSID: %s\n",
-               ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
+               ctx->Wifis[i].bssid,
+               ctx->Wifis[i].signal,
+               ctx->Wifis[i].ssid);
     }
 
-    /* 연결된 WiFi */
-    if (ctx->connected_Wifi.bssid[0] == '\0')
+    /* 연결된 Wi-Fi */
+    if (ctx->connected_Wifi.bssid[0] == '\0') {
         printf("[CONN WIFI] (not connected)\n");
-    else
+    } else {
         printf("[CONN WIFI] BSSID: %s, SSID: %s\n",
-               ctx->connected_Wifi.bssid, ctx->connected_Wifi.ssid);
+               ctx->connected_Wifi.bssid,
+               ctx->connected_Wifi.ssid);
+    }
 
-    /* 연결된 BT */
+    /* 연결된 Bluetooth */
     for (int i = 0; i < MAX_CONNECTED_BT; i++) {
-        if (ctx->connected_bt[i].mac[0] == '\0') break;
+        if (ctx->connected_bt[i].mac[0] == '\0') {
+            break;
+        }
+
         printf("[CONN BT] %s [%s]\n",
-               ctx->connected_bt[i].name, ctx->connected_bt[i].mac);
+               ctx->connected_bt[i].name,
+               ctx->connected_bt[i].mac);
     }
 
     printf("[GATEWAY] MAC: %s, Subnet: %s, VPN: %d\n",
-           ctx->GW.gw_mac, ctx->GW.subnet, ctx->GW.tun0);
-    /* 장치 목록 */
+           ctx->GW.gw_mac,
+           ctx->GW.subnet,
+           ctx->GW.tun0);
+
     printf("[DEVICE] count: %d\n", ctx->Devices.count);
 
-    for (int i = 0; i < ctx->Devices.count; i++)
-    {
+    for (int i = 0; i < ctx->Devices.count; i++) {
         printf("  [%s] %s | %s | %s\n",
-            ctx->Devices.list[i].subsystem,
-            ctx->Devices.list[i].name,
-            ctx->Devices.list[i].model,
-            ctx->Devices.list[i].serial);
+               ctx->Devices.list[i].subsystem,
+               ctx->Devices.list[i].name,
+               ctx->Devices.list[i].model,
+               ctx->Devices.list[i].serial);
     }
 }
 
@@ -77,105 +97,206 @@ void print_context(Context* ctx) {
 
 static const char *rootdir = "/tmp/fuse_root";
 
-static void make_fullpath(char fullpath[PATH_MAX], const char *path) {
+static void make_fullpath(char fullpath[PATH_MAX], const char *path)
+{
     snprintf(fullpath, PATH_MAX, "%s%s", rootdir, path);
 }
 
-static void write_log(const char *fmt, ...) {
+static void write_log(const char *fmt, ...)
+{
     FILE *fp = fopen("fuse_log.txt", "a");
-    if (!fp) return;
+
+    if (fp == NULL) {
+        return;
+    }
 
     time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
+    struct tm *tm_info = NULL;
+
+    if (now != (time_t)-1) {
+        tm_info = localtime(&now);
+    }
+
     pid_t pid = getpid();
 
-    if (tm_info) {
-        fprintf(fp, "[%04d-%02d-%02d %02d:%02d:%02d] pid = %d ",
-                tm_info->tm_year + 1900, tm_info->tm_mon + 1, tm_info->tm_mday,
-                tm_info->tm_hour, tm_info->tm_min, tm_info->tm_sec, pid);
+    if (tm_info != NULL) {
+        fprintf(fp,
+                "[%04d-%02d-%02d %02d:%02d:%02d] pid = %d ",
+                tm_info->tm_year + 1900,
+                tm_info->tm_mon + 1,
+                tm_info->tm_mday,
+                tm_info->tm_hour,
+                tm_info->tm_min,
+                tm_info->tm_sec,
+                pid);
+    } else {
+        fprintf(fp, "[TIME_ERROR] pid = %d ", pid);
     }
 
     va_list ap;
     va_start(ap, fmt);
     vfprintf(fp, fmt, ap);
     va_end(ap);
+
     fprintf(fp, "\n");
     fclose(fp);
 }
 
-static void log_result(const char *op, const char *path, int result) {
-    if (result < 0) write_log("op=%s path=%s result=%d errno=%d msg=%s", op, path, result, -result, strerror(-result));
-    else write_log("op=%s path=%s result=%d", op, path, result);
+static void log_result(const char *op, const char *path, int result)
+{
+    if (result < 0) {
+        write_log("op=%s path=%s result=%d errno=%d msg=%s",
+                  op,
+                  path,
+                  result,
+                  -result,
+                  strerror(-result));
+    } else {
+        write_log("op=%s path=%s result=%d",
+                  op,
+                  path,
+                  result);
+    }
 }
 
-// ============================================================================
-// 2. 공유 메모리 (Context) 및 소켓 (IPC) 시스템 (방탄 패치 적용)
-// ============================================================================
-static Context* shm_context = NULL;
-static sem_t* shm_sema = NULL;
-int external_fd = -1;
-struct sockaddr_un external_dst_addr;
-static pthread_t ctx_watch_tid;
-static int refresh_fd = -1;
-struct sockaddr_un refresh_addr;
+/*===========================================================================
+ * 공유 메모리 및 소켓 시스템
+ *===========================================================================*/
 
-void shm_attach() {
+static Context *shm_context = NULL;
+static sem_t *shm_sema = NULL;
+
+static int external_fd = -1;
+static struct sockaddr_un external_dst_addr;
+
+static pthread_t ctx_watch_tid;
+static int ctx_watch_started = 0;
+
+static int refresh_fd = -1;
+static struct sockaddr_un refresh_addr;
+
+static void shm_attach(void)
+{
     int fd_shm = shm_open(SHM_NAME, O_RDONLY, 0600);
+
     if (fd_shm < 0) {
-        write_log("[ERROR] shm_open failed! Context Aggregator is NOT running.");
+        write_log("[ERROR] shm_open failed. Context Aggregator is not running.");
+
         shm_context = NULL;
         shm_sema = NULL;
-        return; // 공유 메모리가 없으면 얌전히 돌아감 (Segfault 방지)
+        return;
     }
 
-    shm_context = mmap(NULL, sizeof(Context), PROT_READ, MAP_SHARED, fd_shm, 0);
-    if (shm_context == MAP_FAILED) shm_context = NULL;
+    shm_context = mmap(NULL,
+                       sizeof(Context),
+                       PROT_READ,
+                       MAP_SHARED,
+                       fd_shm,
+                       0);
+
+    if (shm_context == MAP_FAILED) {
+        write_log("[ERROR] mmap failed errno=%d msg=%s",
+                  errno,
+                  strerror(errno));
+
+        shm_context = NULL;
+    }
 
     shm_sema = sem_open(SEM_NAME, 0);
-    if (shm_sema == SEM_FAILED) shm_sema = NULL;
+
+    if (shm_sema == SEM_FAILED) {
+        write_log("[ERROR] sem_open failed errno=%d msg=%s",
+                  errno,
+                  strerror(errno));
+
+        shm_sema = NULL;
+    }
 
     close(fd_shm);
 }
 
-Context* shm_read() {
-    // 세마포어나 메모리가 맵핑되지 않았다면 안전하게 NULL 반환
-    if (shm_context == NULL || shm_sema == NULL) return NULL;
+static Context *shm_read(void)
+{
+    if (shm_context == NULL || shm_sema == NULL) {
+        return NULL;
+    }
 
-    Context* temp_context;
+    /*
+     * 현재 구조에서는 공유 메모리 주소 자체를 반환한다.
+     * 호출 이후 다른 프로세스가 값을 바꿀 수 있다는 점은 주의해야 한다.
+     */
     sem_wait(shm_sema);
-    temp_context = shm_context;
+    Context *temp_context = shm_context;
     sem_post(shm_sema);
+
     return temp_context;
 }
 
-int notify_external(const char* opcode, const char* path) {
-    if(external_fd < 0) return -1;
+static int notify_external(const char *opcode, const char *path)
+{
+    if (external_fd < 0) {
+        return -1;
+    }
+
     DGRAM_External msg;
     memset(&msg, 0, sizeof(msg));
-    strncpy(msg.ops, opcode, sizeof(msg.ops)-1);
-    strncpy(msg.target_path, path, sizeof(msg.target_path)-1);
-    ssize_t r = sendto(external_fd, &msg, sizeof(DGRAM_External), 0,
-                       (struct sockaddr*)&external_dst_addr, sizeof(external_dst_addr));
-    return (r == sizeof(DGRAM_External)) ? 0 : -1;
+
+    strncpy(msg.ops,
+            opcode,
+            sizeof(msg.ops) - 1);
+
+    strncpy(msg.target_path,
+            path,
+            sizeof(msg.target_path) - 1);
+
+    ssize_t result = sendto(external_fd,
+                            &msg,
+                            sizeof(DGRAM_External),
+                            0,
+                            (struct sockaddr *)&external_dst_addr,
+                            sizeof(external_dst_addr));
+
+    if (result == (ssize_t)sizeof(DGRAM_External)) {
+        return 0;
+    }
+
+    return -1;
 }
 
-static void *ctx_watch(void *arg) {
-    Context prev = {0};
+static void *ctx_watch(void *arg)
+{
+    (void)arg;
+
+    Context prev;
+    memset(&prev, 0, sizeof(prev));
+
     while (1) {
-        Context *cur = shm_read();
-        // 공유 메모리가 정상적으로 읽혔을 때만 memcmp 실행 (NULL 포인터 참조 방지)
-        if (cur != NULL) {
-            if (memcmp(cur, &prev, sizeof(Context)) != 0) {
-                prev = *cur;
-                write_log("[FUSE] Context Changed. Sending refresh signal.");
-                sendto(refresh_fd, "r", 1, 0, (struct sockaddr*)&refresh_addr, sizeof(refresh_addr));
+        Context *current = shm_read();
+
+        if (current != NULL) {
+            if (memcmp(current, &prev, sizeof(Context)) != 0) {
+                prev = *current;
+
+                write_log("[FUSE] Context changed. Sending refresh signal.");
+
+                if (refresh_fd >= 0) {
+                    sendto(refresh_fd,
+                           "r",
+                           1,
+                           0,
+                           (struct sockaddr *)&refresh_addr,
+                           sizeof(refresh_addr));
+                }
             }
         }
-        usleep(200000); // 0.2초 대기
+
+        usleep(200000);
     }
+
     return NULL;
 }
 
+/*=========================== 시간 처리 =================================*/
 
 static int get_current_hour(void)
 {
@@ -196,21 +317,37 @@ static int get_current_hour(void)
     return tm_info->tm_hour;
 }
 
-static char *trim_spaces(char *value) {
-    while (*value == ' ' || *value == '\t' || *value == '\n' || *value == '\r') value++;
+static char *trim_spaces(char *value)
+{
+    while (*value == ' ' ||
+           *value == '\t' ||
+           *value == '\n' ||
+           *value == '\r') {
+        value++;
+    }
 
     char *end = value + strlen(value);
-    while (end > value && (*(end - 1) == ' ' || *(end - 1) == '\t' || *(end - 1) == '\n' || *(end - 1) == '\r')) {
+
+    while (end > value &&
+           (end[-1] == ' ' ||
+            end[-1] == '\t' ||
+            end[-1] == '\n' ||
+            end[-1] == '\r')) {
         end--;
     }
+
     *end = '\0';
+
     return value;
 }
 
-static int policy_severity(int status) {
+/*=========================== 정책 우선순위 ==============================*/
+
+static int policy_severity(int status)
+{
     switch (status) {
         case POLICY_SHOW:
-            return 4;  // SHOW 최우선
+            return 4;
 
         case POLICY_DENY:
         case POLICY_DENY_HIDE:
@@ -228,560 +365,1116 @@ static int policy_severity(int status) {
     }
 }
 
-// ============================================================================
-// 3. CAAFS 핵심 정책 평가 엔진 (xattr 파싱 + 폴더 상속)
-// ============================================================================
-// 한 노드의 정책만 평가한다. 같은 노드에서는 위험도가 높은 정책을 선택한다.
-static int evaluate_policy_node(const char *path, char *out_action) {
+/*===========================================================================
+ * 정책 평가 엔진
+ *===========================================================================*/
+
+/*
+ * 하나의 파일 또는 폴더 노드에 직접 등록된 정책만 평가한다.
+ * 같은 노드에 여러 정책이 존재하면 우선순위가 높은 정책을 반환한다.
+ */
+static int evaluate_policy_node(const char *path, char *out_action)
+{
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
     char policy_buf[4096];
-    ssize_t res = lgetxattr(fullpath, "user.cafs.policy", policy_buf, sizeof(policy_buf) - 1);
-    if (res <= 0) return POLICY_ALLOW;
 
-    policy_buf[res] = '\0';
+    ssize_t result = lgetxattr(fullpath,
+                               "user.cafs.policy",
+                               policy_buf,
+                               sizeof(policy_buf) - 1);
+
+    if (result <= 0) {
+        return POLICY_ALLOW;
+    }
+
+    policy_buf[result] = '\0';
+
     char raw_policy[4096];
-    snprintf(raw_policy, sizeof(raw_policy), "%s", policy_buf);
+    snprintf(raw_policy,
+             sizeof(raw_policy),
+             "%s",
+             policy_buf);
+
     int current_hour = get_current_hour();
 
     if (current_hour < 0) {
-        write_log("[POLICY_NODE] time lookup failed path=%s", path);
+        write_log("[POLICY_NODE] time lookup failed path=%s",
+                  path);
 
         /*
-         * 시간 조회 실패 시 정책 조건을 충족하지 않은 것으로 처리한다.
-         * POLICY_ALLOW를 반환하면 해당 노드의 정책은 적용되지 않는다.
+         * 현재 구현은 시간 조회에 실패하면
+         * 해당 노드의 정책 전체를 적용하지 않는다.
          */
         return POLICY_ALLOW;
     }
 
-write_log("[POLICY_NODE] path=%s hour=%d raw_xattr=%s",
-          path, current_hour, raw_policy);
+    write_log("[POLICY_NODE] path=%s hour=%d raw_xattr=%s",
+              path,
+              current_hour,
+              raw_policy);
 
     int best_status = POLICY_ALLOW;
     int best_rank = 0;
-    char best_action[64] = {0};
+
+    char best_action[64];
+    memset(best_action, 0, sizeof(best_action));
 
     char *line_saveptr = NULL;
-    char *line = strtok_r(policy_buf, "\n", &line_saveptr);
+    char *line = strtok_r(policy_buf,
+                          "\n",
+                          &line_saveptr);
+
     while (line != NULL) {
         line = trim_spaces(line);
+
         if (line[0] != '\0') {
-            char local_action[64] = {0};
-            int status = policy_eval_line(line, current_hour, shm_read(),
-                                          local_action, sizeof(local_action));
+            char local_action[64];
+            memset(local_action, 0, sizeof(local_action));
+
+            Context *context = shm_read();
+
+            int status = policy_eval_line(line,
+                                          current_hour,
+                                          context,
+                                          local_action,
+                                          sizeof(local_action));
+
             int rank = policy_severity(status);
 
-            if (status != POLICY_ALLOW && rank > best_rank) {
+            if (status != POLICY_ALLOW &&
+                rank > best_rank) {
                 best_status = status;
                 best_rank = rank;
-                snprintf(best_action, sizeof(best_action), "%s", local_action);
+
+                snprintf(best_action,
+                         sizeof(best_action),
+                         "%s",
+                         local_action);
             }
         }
-        line = strtok_r(NULL, "\n", &line_saveptr);
+
+        line = strtok_r(NULL,
+                        "\n",
+                        &line_saveptr);
     }
 
     if (best_status != POLICY_ALLOW) {
-        snprintf(out_action, 64, "%s", best_action);
-        write_log("[POLICY_NODE_RESULT] path=%s status=%d action=%s", path, best_status, best_action);
+        snprintf(out_action,
+                 64,
+                 "%s",
+                 best_action);
+
+        write_log("[POLICY_NODE_RESULT] path=%s status=%d action=%s",
+                  path,
+                  best_status,
+                  best_action);
     }
 
     return best_status;
 }
 
-// 대상 자신 -> 부모 -> 루트 순서로 가장 가까운 정책을 찾는다.
-static int resolve_policy(const char *path, char *out_action, bool *matched_at_self) {
-    if (path == NULL || path[0] != '/') return POLICY_ALLOW;
+/*
+ * 대상 경로부터 부모 경로, 루트 경로 순서로 정책을 탐색한다.
+ * 가장 가까운 경로에서 발견된 유효 정책을 반환한다.
+ */
+static int resolve_policy(const char *path,
+                          char *out_action,
+                          bool *matched_at_self)
+{
+    if (path == NULL || path[0] != '/') {
+        return POLICY_ALLOW;
+    }
 
     char current_path[PATH_MAX];
-    snprintf(current_path, sizeof(current_path), "%s", path);
 
-    if (matched_at_self != NULL) *matched_at_self = false;
+    snprintf(current_path,
+             sizeof(current_path),
+             "%s",
+             path);
+
+    if (matched_at_self != NULL) {
+        *matched_at_self = false;
+    }
 
     for (int depth = 0; depth < 1024; depth++) {
-        char local_action[64] = {0};
-        int status = evaluate_policy_node(current_path, local_action);
+        char local_action[64];
+        memset(local_action, 0, sizeof(local_action));
+
+        int status = evaluate_policy_node(current_path,
+                                          local_action);
 
         if (status != POLICY_ALLOW) {
-            snprintf(out_action, 64, "%s", local_action);
-            if (matched_at_self != NULL) *matched_at_self = (depth == 0);
+            snprintf(out_action,
+                     64,
+                     "%s",
+                     local_action);
 
-            write_log("[POLICY_RESOLVE] target=%s matched=%s depth=%d status=%d action=%s",
-                      path, current_path, depth, status, local_action);
+            if (matched_at_self != NULL) {
+                *matched_at_self = (depth == 0);
+            }
+
+            write_log("[POLICY_RESOLVE] target=%s matched=%s "
+                      "depth=%d status=%d action=%s",
+                      path,
+                      current_path,
+                      depth,
+                      status,
+                      local_action);
+
             return status;
         }
 
-        if (strcmp(current_path, "/") == 0) break;
+        if (strcmp(current_path, "/") == 0) {
+            break;
+        }
 
         char *last_slash = strrchr(current_path, '/');
-        if (last_slash == NULL) break;
 
-        if (last_slash == current_path)
+        if (last_slash == NULL) {
+            break;
+        }
+
+        if (last_slash == current_path) {
             current_path[1] = '\0';
-        else
+        } else {
             *last_slash = '\0';
+        }
     }
 
-    write_log("[POLICY_RESOLVE] target=%s matched=none status=0", path);
+    write_log("[POLICY_RESOLVE] target=%s matched=none status=0",
+              path);
+
     return POLICY_ALLOW;
 }
 
-static int policy_blocks_modification(int status) {
+static int policy_blocks_modification(int status)
+{
     return status == POLICY_DENY ||
            status == POLICY_DENY_HIDE ||
            status == POLICY_READ_ONLY;
 }
 
-static int check_modification_policy(const char *operation, const char *path) {
-    char action[64] = {0};
-    int status = resolve_policy(path, action, NULL);
+static int check_modification_policy(const char *operation,
+                                     const char *path)
+{
+    char action[64];
+    memset(action, 0, sizeof(action));
 
-    if (!policy_blocks_modification(status)) return 0;
+    int status = resolve_policy(path,
+                                action,
+                                NULL);
 
-    write_log("[BLOCK] op=%s path=%s status=%d action=%s", operation, path, status, action);
+    if (!policy_blocks_modification(status)) {
+        return 0;
+    }
 
-    if (status == POLICY_READ_ONLY)
+    write_log("[BLOCK] op=%s path=%s status=%d action=%s",
+              operation,
+              path,
+              status,
+              action);
+
+    if (status == POLICY_READ_ONLY) {
         notify_external("read_only_BLOCK", path);
-    else
+    } else {
         notify_external("DENY_ACCESS", path);
+    }
 
     return -EACCES;
 }
 
-// ============================================================================
-// 4. FUSE 시스템 콜백
-// ============================================================================
-static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
-    (void) conn;
+/*===========================================================================
+ * FUSE 콜백 함수
+ *===========================================================================*/
+
+static void *caf_init(struct fuse_conn_info *conn,
+                      struct fuse_config *cfg)
+{
+    (void)conn;
+
     cfg->entry_timeout = 0;
     cfg->attr_timeout = 0;
     cfg->negative_timeout = 0;
 
     mkdir(rootdir, 0755);
 
-    setlocale(LC_ALL,""); //한글 출력 용
+    setlocale(LC_ALL, "");
 
-    // 외부 파이썬 팝업용 소켓 셋업 (논블로킹)
-    external_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    /* 외부 파이썬 팝업용 소켓 */
+    external_fd = socket(AF_UNIX,
+                         SOCK_DGRAM,
+                         0);
+
     if (external_fd >= 0) {
-        fcntl(external_fd, F_SETFL, O_NONBLOCK);
+        fcntl(external_fd,
+              F_SETFL,
+              O_NONBLOCK);
+
+        memset(&external_dst_addr,
+               0,
+               sizeof(external_dst_addr));
+
         external_dst_addr.sun_family = AF_UNIX;
-        strcpy(external_dst_addr.sun_path, EXT_SOCK_PATH); // caafs_socket.h 참조
+
+        strncpy(external_dst_addr.sun_path,
+                EXT_SOCK_PATH,
+                sizeof(external_dst_addr.sun_path) - 1);
     }
 
-    // 캐시 리프레시용 소켓 셋업
-    refresh_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
-    refresh_addr.sun_family = AF_UNIX;
-    strcpy(refresh_addr.sun_path, "/tmp/caafs.sock");
+    /* 캐시 갱신용 소켓 */
+    refresh_fd = socket(AF_UNIX,
+                        SOCK_DGRAM,
+                        0);
+
+    if (refresh_fd >= 0) {
+        memset(&refresh_addr,
+               0,
+               sizeof(refresh_addr));
+
+        refresh_addr.sun_family = AF_UNIX;
+
+        strncpy(refresh_addr.sun_path,
+                "/tmp/caafs.sock",
+                sizeof(refresh_addr.sun_path) - 1);
+    }
 
     shm_attach();
-    pthread_create(&ctx_watch_tid, NULL, ctx_watch, NULL);
+
+    int thread_result = pthread_create(&ctx_watch_tid,
+                                       NULL,
+                                       ctx_watch,
+                                       NULL);
+
+    if (thread_result == 0) {
+        ctx_watch_started = 1;
+    } else {
+        write_log("[ERROR] pthread_create failed result=%d",
+                  thread_result);
+    }
 
     write_log("op=init path=/ result=0");
+
     return NULL;
 }
 
-static void caf_destroy(void *private_data) {
+static void caf_destroy(void *private_data)
+{
     (void)private_data;
-    if (external_fd >= 0) close(external_fd);
-    if (refresh_fd >= 0) close(refresh_fd);
-    pthread_cancel(ctx_watch_tid);
-    pthread_join(ctx_watch_tid, NULL);
+
+    if (ctx_watch_started) {
+        pthread_cancel(ctx_watch_tid);
+        pthread_join(ctx_watch_tid, NULL);
+        ctx_watch_started = 0;
+    }
+
+    if (external_fd >= 0) {
+        close(external_fd);
+        external_fd = -1;
+    }
+
+    if (refresh_fd >= 0) {
+        close(refresh_fd);
+        refresh_fd = -1;
+    }
+
+    if (shm_context != NULL) {
+        munmap(shm_context, sizeof(Context));
+        shm_context = NULL;
+    }
+
+    if (shm_sema != NULL) {
+        sem_close(shm_sema);
+        shm_sema = NULL;
+    }
+
     write_log("op=destroy path=/ result=0");
 }
 
-static int caf_getattr(const char *path, struct stat *stbuf, struct fuse_file_info *fi) {
-    (void) fi;
-    char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
-
-    int res = lstat(fullpath, stbuf);
-
-    if (res == -1)
-        res = -errno;
-    else
-        res = 0;
-
-    log_result("getattr", path, res);
-
-    return res;
-}
-
-static int caf_opendir(const char *path, struct fuse_file_info *fi)
+static int caf_getattr(const char *path,
+                       struct stat *stbuf,
+                       struct fuse_file_info *fi)
 {
-    (void) fi;
+    (void)fi;
 
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    DIR *dp = opendir(fullpath);
-    if (!dp)
-    {
-        int res = -errno;
-        log_result("opendir", path, res);
-        return res;
+    int result = lstat(fullpath, stbuf);
+
+    if (result == -1) {
+        result = -errno;
+    } else {
+        result = 0;
     }
 
-    closedir(dp);
+    log_result("getattr", path, result);
+
+    return result;
+}
+
+static int caf_opendir(const char *path,
+                       struct fuse_file_info *fi)
+{
+    (void)fi;
+
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    DIR *directory = opendir(fullpath);
+
+    if (directory == NULL) {
+        int result = -errno;
+
+        log_result("opendir", path, result);
+
+        return result;
+    }
+
+    closedir(directory);
+
     log_result("opendir", path, 0);
+
     return 0;
 }
 
-static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t offset, struct fuse_file_info *fi, enum fuse_readdir_flags flags) {
-    (void) offset; (void) fi; (void) flags;
+static int caf_readdir(const char *path,
+                       void *buf,
+                       fuse_fill_dir_t filler,
+                       off_t offset,
+                       struct fuse_file_info *fi,
+                       enum fuse_readdir_flags flags)
+{
+    (void)offset;
+    (void)fi;
+    (void)flags;
+
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    DIR *dp = opendir(fullpath);
-    if (!dp) return -errno;
+    DIR *directory = opendir(fullpath);
 
-    struct dirent *de;
-    while ((de = readdir(dp)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+    if (directory == NULL) {
+        return -errno;
+    }
+
+    struct dirent *entry;
+
+    while ((entry = readdir(directory)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) {
             struct stat st;
-            memset(&st, 0, sizeof(struct stat));
-            st.st_ino = de->d_ino;
-            st.st_mode = de->d_type << 12;
-            if (filler(buf, de->d_name, &st, 0, 0)) break;
+            memset(&st, 0, sizeof(st));
+
+            st.st_ino = entry->d_ino;
+            st.st_mode = entry->d_type << 12;
+
+            if (filler(buf,
+                       entry->d_name,
+                       &st,
+                       0,
+                       0)) {
+                break;
+            }
+
             continue;
         }
 
         char childpath[PATH_MAX];
-        if (strcmp(path, "/") == 0)
-            snprintf(childpath, sizeof(childpath), "/%s", de->d_name);
-        else
-            snprintf(childpath, sizeof(childpath), "%s/%s", path, de->d_name);
 
-        char action[64] = {0};
+        if (strcmp(path, "/") == 0) {
+            snprintf(childpath,
+                     sizeof(childpath),
+                     "/%s",
+                     entry->d_name);
+        } else {
+            snprintf(childpath,
+                     sizeof(childpath),
+                     "%s/%s",
+                     path,
+                     entry->d_name);
+        }
+
+        char action[64];
+        memset(action, 0, sizeof(action));
+
         bool matched_at_self = false;
-        int status = resolve_policy(childpath, action, &matched_at_self);
+
+        int status = resolve_policy(childpath,
+                                    action,
+                                    &matched_at_self);
 
         bool is_directory = false;
-        if (de->d_type == DT_DIR) {
+
+        if (entry->d_type == DT_DIR) {
             is_directory = true;
-        } else if (de->d_type == DT_UNKNOWN) {
+        } else if (entry->d_type == DT_UNKNOWN) {
             char child_fullpath[PATH_MAX];
             struct stat child_stat;
-            make_fullpath(child_fullpath, childpath);
-            if (lstat(child_fullpath, &child_stat) == 0)
+
+            make_fullpath(child_fullpath,
+                          childpath);
+
+            if (lstat(child_fullpath,
+                      &child_stat) == 0) {
                 is_directory = S_ISDIR(child_stat.st_mode);
+            }
         }
 
         /*
-         * 폴더 자신의 hide/deny+hide는 폴더 자체를 숨기지 않는다.
-         * 부모로부터 상속받은 hide/deny+hide 또는 파일 자체의 hide는 목록에서 제외한다.
+         * 폴더 자신의 hide 또는 deny+hide 정책은
+         * 폴더 자체를 숨기지 않고 내부 항목에 상속한다.
          */
         bool hide_from_listing =
-            (status == POLICY_HIDE || status == POLICY_DENY_HIDE) &&
+            (status == POLICY_HIDE ||
+             status == POLICY_DENY_HIDE) &&
             !(is_directory && matched_at_self);
 
-        if (hide_from_listing) continue;
+        if (hide_from_listing) {
+            continue;
+        }
 
         struct stat st;
-        memset(&st, 0, sizeof(struct stat));
-        st.st_ino = de->d_ino;
-        st.st_mode = de->d_type << 12;
+        memset(&st, 0, sizeof(st));
 
-        if (filler(buf, de->d_name, &st, 0, 0)) break;
+        st.st_ino = entry->d_ino;
+        st.st_mode = entry->d_type << 12;
+
+        if (filler(buf,
+                   entry->d_name,
+                   &st,
+                   0,
+                   0)) {
+            break;
+        }
     }
-    closedir(dp);
 
-    /*공유메모리 테스트*/
-    Context* curr_context;
-    curr_context = shm_read();
-    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
-    if (curr_context != NULL) print_context(curr_context);
-    fprintf(stdout,"~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+    closedir(directory);
+
+    Context *current_context = shm_read();
+
+    fprintf(stdout, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
+
+    if (current_context != NULL) {
+        print_context(current_context);
+    }
+
+    fprintf(stdout, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
 
     return 0;
 }
 
-static int caf_mkdir(const char *path, mode_t mode)
+static int caf_mkdir(const char *path,
+                     mode_t mode)
 {
-    int policy_result = check_modification_policy("mkdir", path);
-    if (policy_result < 0) return policy_result;
+    int policy_result =
+        check_modification_policy("mkdir", path);
+
+    if (policy_result < 0) {
+        return policy_result;
+    }
 
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    int res = mkdir(fullpath, mode);
-    if (res == -1)
-        res = -errno;
-    else
-        res = 0;
+    int result = mkdir(fullpath, mode);
 
-    write_log("op=mkdir path=%s mode=%o result=%d", path, mode, res);
-    return res;
+    if (result == -1) {
+        result = -errno;
+    } else {
+        result = 0;
+    }
+
+    write_log("op=mkdir path=%s mode=%o result=%d",
+              path,
+              mode,
+              result);
+
+    return result;
 }
 
 static int caf_rmdir(const char *path)
 {
-    int policy_result = check_modification_policy("rmdir", path);
-    if (policy_result < 0) return policy_result;
+    int policy_result =
+        check_modification_policy("rmdir", path);
+
+    if (policy_result < 0) {
+        return policy_result;
+    }
 
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    int res = rmdir(fullpath);
-    if (res == -1)
-        res = -errno;
-    else
-        res = 0;
+    int result = rmdir(fullpath);
 
-    log_result("rmdir", path, res);
-    return res;
+    if (result == -1) {
+        result = -errno;
+    } else {
+        result = 0;
+    }
+
+    log_result("rmdir", path, result);
+
+    return result;
 }
 
-static int caf_create(const char *path, mode_t mode, struct fuse_file_info *fi)
+static int caf_create(const char *path,
+                      mode_t mode,
+                      struct fuse_file_info *fi)
 {
-    int policy_result = check_modification_policy("create", path);
-    if (policy_result < 0) return policy_result;
+    int policy_result =
+        check_modification_policy("create", path);
+
+    if (policy_result < 0) {
+        return policy_result;
+    }
 
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    int fd = open(fullpath, fi->flags, mode);
-    if (fd == -1)
-    {
-        int res = -errno;
-        write_log("op=create path=%s flags=%d mode=%o result=%d errno=%d msg=%s", path, fi->flags, mode, res, -res, strerror(-res));
-        return res;
+    int fd = open(fullpath,
+                  fi->flags,
+                  mode);
+
+    if (fd == -1) {
+        int result = -errno;
+
+        write_log("op=create path=%s flags=%d mode=%o "
+                  "result=%d errno=%d msg=%s",
+                  path,
+                  fi->flags,
+                  mode,
+                  result,
+                  -result,
+                  strerror(-result));
+
+        return result;
     }
 
     fi->fh = fd;
-    write_log("op=create path=%s flags=%d mode=%o result=0", path, fi->flags, mode);
+
+    write_log("op=create path=%s flags=%d mode=%o result=0",
+              path,
+              fi->flags,
+              mode);
+
     return 0;
 }
 
 static int caf_unlink(const char *path)
 {
-    int policy_result = check_modification_policy("unlink", path);
-    if (policy_result < 0) return policy_result;
+    int policy_result =
+        check_modification_policy("unlink", path);
+
+    if (policy_result < 0) {
+        return policy_result;
+    }
 
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    int res = unlink(fullpath);
-    if (res == -1)
-        res = -errno;
-    else
-        res = 0;
+    int result = unlink(fullpath);
 
-    log_result("unlink", path, res);
-    return res;
-}
-
-static int caf_rename(const char *from, const char *to, unsigned int flags)
-{
-    if (flags != 0)
-    {
-        int res = -EINVAL;
-        write_log("op=rename from=%s to=%s flags=%u result=%d errno=%d msg=%s", from, to, flags, res, -res, strerror(-res));
-        return res;
+    if (result == -1) {
+        result = -errno;
+    } else {
+        result = 0;
     }
 
-    int from_policy = check_modification_policy("rename_from", from);
-    if (from_policy < 0) return from_policy;
+    log_result("unlink", path, result);
 
-    int to_policy = check_modification_policy("rename_to", to);
-    if (to_policy < 0) return to_policy;
+    return result;
+}
+
+static int caf_rename(const char *from,
+                      const char *to,
+                      unsigned int flags)
+{
+    if (flags != 0) {
+        int result = -EINVAL;
+
+        write_log("op=rename from=%s to=%s flags=%u "
+                  "result=%d errno=%d msg=%s",
+                  from,
+                  to,
+                  flags,
+                  result,
+                  -result,
+                  strerror(-result));
+
+        return result;
+    }
+
+    int from_policy =
+        check_modification_policy("rename_from", from);
+
+    if (from_policy < 0) {
+        return from_policy;
+    }
+
+    int to_policy =
+        check_modification_policy("rename_to", to);
+
+    if (to_policy < 0) {
+        return to_policy;
+    }
 
     char full_from[PATH_MAX];
     char full_to[PATH_MAX];
+
     make_fullpath(full_from, from);
     make_fullpath(full_to, to);
 
-    int res = rename(full_from, full_to);
-    if (res == -1)
-        res = -errno;
-    else
-        res = 0;
-    if (res < 0)
-    {
-        write_log("op=rename from=%s to=%s flags=%u result=%d errno=%d msg=%s", from, to, flags, res, -res, strerror(-res));
-    }
-    else
-    {
-        write_log("op=rename from=%s to=%s flags=%u result=0", from, to, flags);
+    int result = rename(full_from, full_to);
+
+    if (result == -1) {
+        result = -errno;
+    } else {
+        result = 0;
     }
 
-    return res;
+    if (result < 0) {
+        write_log("op=rename from=%s to=%s flags=%u "
+                  "result=%d errno=%d msg=%s",
+                  from,
+                  to,
+                  flags,
+                  result,
+                  -result,
+                  strerror(-result));
+    } else {
+        write_log("op=rename from=%s to=%s flags=%u result=0",
+                  from,
+                  to,
+                  flags);
+    }
+
+    return result;
 }
 
+static int caf_open(const char *path,
+                    struct fuse_file_info *fi)
+{
+    char action[64];
+    memset(action, 0, sizeof(action));
 
-static int caf_open(const char *path, struct fuse_file_info *fi) {
-    char action[64] = {0};
-    int policy_status = resolve_policy(path, action, NULL);
+    int policy_status =
+        resolve_policy(path,
+                       action,
+                       NULL);
 
-    // 1. 완벽한 차단 (deny)
-    if (policy_status == POLICY_DENY || policy_status == POLICY_DENY_HIDE) {
-        write_log("[BLOCK] Access Denied to %s. Triggering popup.", path);
+    if (policy_status == POLICY_DENY ||
+        policy_status == POLICY_DENY_HIDE) {
+        write_log("[BLOCK] Access denied path=%s",
+                  path);
+
         notify_external("DENY_ACCESS", path);
+
         return -EACCES;
     }
 
-    // 2. 읽기 전용 (read_only) 처리 추가
     if (policy_status == POLICY_READ_ONLY) {
-        // 파일을 열려는 목적(flags)이 '오직 읽기(O_RDONLY)'가 아니라면 차단!
         if ((fi->flags & O_ACCMODE) != O_RDONLY) {
-            write_log("[BLOCK] Write attempt to Read-Only file: %s", path);
-            // 파이썬 UI가 인식할 수 있도록 "read_only" 키워드를 포함하여 신호 전송
+            write_log("[BLOCK] Write open attempt to read-only file path=%s",
+                      path);
+
             notify_external("read_only_BLOCK", path);
-            return -EACCES; // Permission denied 반환
+
+            return -EACCES;
         }
     }
 
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    int res = open(fullpath, fi->flags);
-    if (res == -1) return -errno;
+    int fd = open(fullpath,
+                  fi->flags);
 
-    fi->fh = res;
+    if (fd == -1) {
+        int result = -errno;
+
+        write_log("op=open path=%s flags=%d result=%d "
+                  "errno=%d msg=%s",
+                  path,
+                  fi->flags,
+                  result,
+                  -result,
+                  strerror(-result));
+
+        return result;
+    }
+
+    fi->fh = fd;
+
+    write_log("op=open path=%s flags=%d result=0",
+              path,
+              fi->flags);
+
     return 0;
 }
 
-static int caf_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
+static int caf_read(const char *path,
+                    char *buf,
+                    size_t size,
+                    off_t offset,
+                    struct fuse_file_info *fi)
 {
-    int fd = (int) fi->fh;
-    ssize_t res = pread(fd, buf, size, offset);
-    if (res == -1)
-    {
-        int err = -errno;
-        write_log("op=read path=%s size=%zu offset=%ld result=%d errno=%d msg=%s", path, size, (long)offset, err, -err, strerror(-err));
-        return err;
+    int fd = (int)fi->fh;
+
+    ssize_t result = pread(fd,
+                           buf,
+                           size,
+                           offset);
+
+    if (result == -1) {
+        int error_result = -errno;
+
+        write_log("op=read path=%s size=%zu offset=%ld "
+                  "result=%d errno=%d msg=%s",
+                  path,
+                  size,
+                  (long)offset,
+                  error_result,
+                  -error_result,
+                  strerror(-error_result));
+
+        return error_result;
     }
-    write_log("op=read path=%s size=%zu offset=%ld result=%zd", path, size, (long)offset, res);
-    return (int)res;
+
+    write_log("op=read path=%s size=%zu offset=%ld result=%zd",
+              path,
+              size,
+              (long)offset,
+              result);
+
+    return (int)result;
 }
 
-static int caf_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
-    // ====================================================================
-    // 🛡️ [보안 패치] deny 및 read_only 상태일 때 물리적 쓰기 원천 차단
-    // ====================================================================
-    char action[64] = {0};
-    int policy_status = resolve_policy(path, action, NULL);
-    if (policy_status == POLICY_DENY || policy_status == POLICY_DENY_HIDE || policy_status == POLICY_READ_ONLY) {
-        return -EACCES; // 쓰기 금지
-    }
-    // ====================================================================
+static int caf_write(const char *path,
+                     const char *buf,
+                     size_t size,
+                     off_t offset,
+                     struct fuse_file_info *fi)
+{
+    char action[64];
+    memset(action, 0, sizeof(action));
 
-    int res = pwrite(fi->fh, buf, size, offset);
-    if (res == -1) res = -errno;
-    return res;
+    int policy_status =
+        resolve_policy(path,
+                       action,
+                       NULL);
+
+    if (policy_status == POLICY_DENY ||
+        policy_status == POLICY_DENY_HIDE ||
+        policy_status == POLICY_READ_ONLY) {
+        write_log("[BLOCK] op=write path=%s status=%d action=%s",
+                  path,
+                  policy_status,
+                  action);
+
+        if (policy_status == POLICY_READ_ONLY) {
+            notify_external("read_only_BLOCK", path);
+        } else {
+            notify_external("DENY_ACCESS", path);
+        }
+
+        return -EACCES;
+    }
+
+    ssize_t result = pwrite((int)fi->fh,
+                            buf,
+                            size,
+                            offset);
+
+    if (result == -1) {
+        int error_result = -errno;
+
+        write_log("op=write path=%s size=%zu offset=%ld "
+                  "result=%d errno=%d msg=%s",
+                  path,
+                  size,
+                  (long)offset,
+                  error_result,
+                  -error_result,
+                  strerror(-error_result));
+
+        return error_result;
+    }
+
+    write_log("op=write path=%s size=%zu offset=%ld result=%zd",
+              path,
+              size,
+              (long)offset,
+              result);
+
+    return (int)result;
 }
 
-static int caf_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
+/*
+ * 파일 크기 변경 핸들러.
+ *
+ * GUI 편집기는 파일 저장 시 기존 내용을 0바이트로 줄인 뒤
+ * 새로운 내용을 쓰는 경우가 있으므로 truncate 구현이 필요하다.
+ */
+static int caf_truncate(const char *path,
+                        off_t size,
+                        struct fuse_file_info *fi)
 {
-    int policy_result = check_modification_policy("chmod", path);
-    if (policy_result < 0) return policy_result;
+    char action[64];
+    memset(action, 0, sizeof(action));
 
+    int policy_status =
+        resolve_policy(path,
+                       action,
+                       NULL);
+
+    /*
+     * truncate는 파일 내용을 변경하는 작업이므로
+     * deny, deny+hide, read-only 정책에서는 차단한다.
+     */
+    if (policy_status == POLICY_DENY ||
+        policy_status == POLICY_DENY_HIDE ||
+        policy_status == POLICY_READ_ONLY) {
+        write_log("[BLOCK] op=truncate path=%s size=%ld "
+                  "status=%d action=%s",
+                  path,
+                  (long)size,
+                  policy_status,
+                  action);
+
+        if (policy_status == POLICY_READ_ONLY) {
+            notify_external("read_only_BLOCK", path);
+        } else {
+            notify_external("DENY_ACCESS", path);
+        }
+
+        return -EACCES;
+    }
+
+    int result;
+
+    /*
+     * 열린 파일 정보가 전달되면 기존 파일 디스크립터를 사용한다.
+     * 그렇지 않으면 실제 backing path에 truncate를 수행한다.
+     */
+    if (fi != NULL) {
+        result = ftruncate((int)fi->fh,
+                           size);
+    } else {
+        char fullpath[PATH_MAX];
+        make_fullpath(fullpath, path);
+
+        result = truncate(fullpath,
+                          size);
+    }
+
+    if (result == -1) {
+        int error_result = -errno;
+
+        write_log("op=truncate path=%s size=%ld "
+                  "result=%d errno=%d msg=%s",
+                  path,
+                  (long)size,
+                  error_result,
+                  -error_result,
+                  strerror(-error_result));
+
+        return error_result;
+    }
+
+    write_log("op=truncate path=%s size=%ld result=0",
+              path,
+              (long)size);
+
+    return 0;
+}
+
+static int caf_chmod(const char *path,
+                     mode_t mode,
+                     struct fuse_file_info *fi)
+{
     (void)fi;
-    char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
 
-    int res = chmod(fullpath, mode);
-    if (res == -1)
-        res = -errno;
-    else
-        res = 0;
+    int policy_result =
+        check_modification_policy("chmod", path);
 
-    if (res < 0)
-    {
-        write_log("op=chmod path=%s mode=%o result=%d errno=%d msg=%s", path, mode, res, -res, strerror(-res));
-    }
-    else
-    {
-        write_log("op=chmod path=%s mode=%o result=0", path, mode);
+    if (policy_result < 0) {
+        return policy_result;
     }
 
-    return res;
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int result = chmod(fullpath,
+                       mode);
+
+    if (result == -1) {
+        result = -errno;
+    } else {
+        result = 0;
+    }
+
+    if (result < 0) {
+        write_log("op=chmod path=%s mode=%o result=%d "
+                  "errno=%d msg=%s",
+                  path,
+                  mode,
+                  result,
+                  -result,
+                  strerror(-result));
+    } else {
+        write_log("op=chmod path=%s mode=%o result=0",
+                  path,
+                  mode);
+    }
+
+    return result;
 }
 
-static int caf_release(const char *path, struct fuse_file_info *fi)
+static int caf_release(const char *path,
+                       struct fuse_file_info *fi)
 {
-    int res = close((int) fi->fh);
-    if (res == -1)
-        res = -errno;
-    else
-        res = 0;
+    int result = close((int)fi->fh);
 
-    log_result("release", path, res);
-    return res;
+    if (result == -1) {
+        result = -errno;
+    } else {
+        result = 0;
+    }
+
+    log_result("release", path, result);
+
+    return result;
 }
 
-static int caf_setxattr(const char *path, const char *name, const char *value, size_t size, int flags)
+static int caf_setxattr(const char *path,
+                        const char *name,
+                        const char *value,
+                        size_t size,
+                        int flags)
 {
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    int res = lsetxattr(fullpath, name, value, size, flags);
-    if (res == -1)
-        res = -errno;
-    else
-        res = 0;
+    int result = lsetxattr(fullpath,
+                           name,
+                           value,
+                           size,
+                           flags);
 
-    write_log("op=setxattr path=%s name=%s size=%zu result=%d", path, name, size, res);
-    return res;
+    if (result == -1) {
+        result = -errno;
+    } else {
+        result = 0;
+    }
+
+    write_log("op=setxattr path=%s name=%s size=%zu result=%d",
+              path,
+              name,
+              size,
+              result);
+
+    return result;
 }
 
-static int caf_getxattr(const char *path, const char *name, char *value, size_t size)
+static int caf_getxattr(const char *path,
+                        const char *name,
+                        char *value,
+                        size_t size)
 {
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    int res = lgetxattr(fullpath, name, value, size);
-    if (res == -1)
-        res = -errno;
+    ssize_t result = lgetxattr(fullpath,
+                               name,
+                               value,
+                               size);
 
-    write_log("op=getxattr path=%s name=%s size=%zu result=%d", path, name, size, res);
-    return res;
+    if (result == -1) {
+        result = -errno;
+    }
+
+    write_log("op=getxattr path=%s name=%s size=%zu result=%zd",
+              path,
+              name,
+              size,
+              result);
+
+    return (int)result;
 }
 
-static int caf_listxattr(const char *path, char *list, size_t size)
+static int caf_listxattr(const char *path,
+                         char *list,
+                         size_t size)
 {
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    int res = llistxattr(fullpath, list, size);
-    if (res == -1)
-        res = -errno;
+    ssize_t result = llistxattr(fullpath,
+                                list,
+                                size);
 
-    write_log("op=listxattr path=%s size=%zu result=%d", path, size, res);
-    return res;
+    if (result == -1) {
+        result = -errno;
+    }
+
+    write_log("op=listxattr path=%s size=%zu result=%zd",
+              path,
+              size,
+              result);
+
+    return (int)result;
 }
 
-static int caf_removexattr(const char *path, const char *name)
+static int caf_removexattr(const char *path,
+                           const char *name)
 {
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    int res = lremovexattr(fullpath, name);
-    if (res == -1)
-        res = -errno;
-    else
-        res = 0;
+    int result = lremovexattr(fullpath,
+                              name);
 
-    write_log("op=removexattr path=%s name=%s result=%d", path, name, res);
-    return res;
+    if (result == -1) {
+        result = -errno;
+    } else {
+        result = 0;
+    }
+
+    write_log("op=removexattr path=%s name=%s result=%d",
+              path,
+              name,
+              result);
+
+    return result;
 }
+
+/*=========================== FUSE 등록 =================================*/
 
 static const struct fuse_operations caf_oper = {
     .init            = caf_init,
     .destroy         = caf_destroy,
+
     .getattr         = caf_getattr,
     .opendir         = caf_opendir,
     .readdir         = caf_readdir,
+
     .mkdir           = caf_mkdir,
     .rmdir           = caf_rmdir,
+
     .create          = caf_create,
     .unlink          = caf_unlink,
     .rename          = caf_rename,
+
     .open            = caf_open,
     .read            = caf_read,
     .write           = caf_write,
-    .chmod           = caf_chmod,
+    .truncate        = caf_truncate,
     .release         = caf_release,
+
+    .chmod           = caf_chmod,
+
     .setxattr        = caf_setxattr,
     .getxattr        = caf_getxattr,
     .listxattr       = caf_listxattr,
@@ -791,5 +1484,9 @@ static const struct fuse_operations caf_oper = {
 int main(int argc, char *argv[])
 {
     umask(0);
-    return fuse_main(argc, argv, &caf_oper, NULL);
+
+    return fuse_main(argc,
+                     argv,
+                     &caf_oper,
+                     NULL);
 }
