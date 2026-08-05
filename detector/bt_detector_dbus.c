@@ -58,7 +58,8 @@ static int send_top20(void)
     DGRAM_Event dgram;
     memset(&dgram, 0, sizeof(dgram));
     dgram.type = BT;
-    memcpy(dgram.data.bt, table, sizeof(BTDevice) * MAX_BT_DEVICE);
+    dgram.timestamp = time(NULL); /*이 스캔 결과를 보내는 시각*/
+    memcpy(&dgram.data,table,sizeof(BTDevice)*MAX_BT_DEVICE); /*목록에서 MAX_BT_DEVICE 개 복사해감*/
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
         (struct sockaddr *)&addr, sizeof(addr));
@@ -97,7 +98,8 @@ static int send_connected(void)
     DGRAM_Event dgram;
     memset(&dgram, 0, sizeof(dgram));
     dgram.type = CONNECTED_BT;
-    memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice) * MAX_CONNECTED_BT);
+    dgram.timestamp = time(NULL); /*이 연결 목록을 보내는 시각*/
+    memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice)*MAX_CONNECTED_BT);
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
         (struct sockaddr *)&addr, sizeof(addr));

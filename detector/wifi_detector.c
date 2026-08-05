@@ -1,268 +1,559 @@
-#define _POSIX_C_SOURCE 199309L // POSIX.1b (?�?�머 관???��?) ?�성??
+#define _POSIX_C_SOURCE 199309L /* POSIX.1b 타이머 관련 표준 활성화 */
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h> /*strrchr(?�르�?, snprintf(?�트�?만들�?*/
+#include <string.h>
 #include <errno.h>
+#include <ctype.h>
+#include <time.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/timerfd.h>
 
-#include <ctype.h> /* isalpha (ANSI?�거??*/
+#include <ncurses.h>
 
-#include "caafs_socket.h" /*socket headers and name*/
-
-#include "caafs_struct.h" /*Wifi*/
-
-#include <ncurses.h> /*모니?�링??출력*/
+#include "caafs_socket.h"
+#include "caafs_struct.h"
 
 /*============================ socket =============================*/
-/* socket for sending data*/
-int aggregator_sock_fd = -1;
-struct sockaddr_un addr;
-int set_socket()
+
+/* Aggregator에 데이터를 전송하기 위한 소켓 */
+static int aggregator_sock_fd = -1;
+static struct sockaddr_un addr;
+
+static int set_socket(void)
 {
-    fprintf(stdout,"WIFI detector's set_socket()\n");
+    fprintf(stdout, "WIFI detector's set_socket()\n");
+    fprintf(stdout, "WIFI sock_path: %s\n", AGGREGATOR_SOCKET);
 
-    /* 경로 ?�성*/
-    fprintf(stdout,"WIFI sock_path: %s\n",AGGREGATOR_SOCKET);
+    aggregator_sock_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
 
-    /*?�켓 만들�?/
-    /*sock_fd setting*/
-    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0);
+    if (aggregator_sock_fd < 0) {
+        fprintf(stderr, "socket failed: %s\n", strerror(errno));
+        return -1;
+    }
 
-    /*목적지 ?�정*/
-    addr.sun_family = AF_UNIX; /*Unix domain socket?�을 명시*/
-    strcpy(addr.sun_path,AGGREGATOR_SOCKET); /*set socket path*/
+    memset(&addr, 0, sizeof(addr));
+
+    addr.sun_family = AF_UNIX;
+
+    snprintf(addr.sun_path,
+             sizeof(addr.sun_path),
+             "%s",
+             AGGREGATOR_SOCKET);
+
     return 0;
 }
 
+/*============================ WIFI =============================*/
 
-/*============================================================ Wifi ===================================================*/
-/*?�호 ?�기 기�? 비교?�주???�수*/
-int cmp(const void *a, const void *b) {
-    return ((Wifi*)b)->signal - ((Wifi*)a)->signal;
+/* 신호 세기를 내림차순으로 정렬하기 위한 비교 함수 */
+static int cmp(const void *a, const void *b)
+{
+    const Wifi *wifi_a = (const Wifi *)a;
+    const Wifi *wifi_b = (const Wifi *)b;
+
+    return wifi_b->signal - wifi_a->signal;
 }
 
-int scan_wifi(Wifi* Wifis)
+/*
+ * 주변 Wi-Fi를 스캔한다.
+ *
+ * 반환값:
+ *   0 이상: 감지된 Wi-Fi 개수
+ *   -1    : 스캔 실패
+ */
+static int scan_wifi(Wifi *wifis)
 {
-    system("wpa_cli scan > /dev/null 2>&1");  // ?�캔 직접 ?�리�? 출력 결과???�리�?
-    sleep(5);                // ?�료 ?��?
+    /*
+     * 이전 스캔에서 남은 데이터를 제거한다.
+     * 새 스캔 결과가 이전보다 적을 경우 잔여 데이터가 남는 것을 방지한다.
+     */
+    memset(wifis, 0, sizeof(Wifi) * WIFI_SCAN_MAX);
 
-    FILE* fp = popen("wpa_cli scan_results","r");/* ?�캔 결과 ?�기*/
-    if(!fp){printf("popen failure.\n"); return -1;}
+    int system_result =
+        system("wpa_cli scan > /dev/null 2>&1");
 
-    char line[ WIFI_SCAN_LINE_LEN ] = {0};
+    if (system_result == -1) {
+        fprintf(stderr, "wpa_cli scan execution failed\n");
+        return -1;
+    }
 
-        /*�???�?skip*/
-    fgets(line, sizeof(line),fp);
-    fgets(line, sizeof(line),fp);
+    /* Wi-Fi 스캔 완료 대기 */
+    sleep(5);
 
-    int n = 0;
-    while (n < WIFI_SCAN_MAX && fgets(line, sizeof(line), fp)) {
-        Wifi ap = {0};
-        int freq;
-        sscanf(line, "%17s %d %d %*s %32[^\n]", ap.bssid, &freq, &ap.signal, ap.ssid);
-        Wifis[n] = ap;
-        n++;
+    FILE *fp = popen("wpa_cli scan_results", "r");
+
+    if (fp == NULL) {
+        fprintf(stderr, "popen failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    char line[WIFI_SCAN_LINE_LEN] = {0};
+
+    /* 첫 두 줄은 인터페이스 및 열 제목이므로 건너뛴다. */
+    if (fgets(line, sizeof(line), fp) == NULL) {
+        pclose(fp);
+        return -1;
+    }
+
+    if (fgets(line, sizeof(line), fp) == NULL) {
+        pclose(fp);
+        return -1;
+    }
+
+    int count = 0;
+
+    while (count < WIFI_SCAN_MAX &&
+           fgets(line, sizeof(line), fp) != NULL) {
+        Wifi ap;
+        memset(&ap, 0, sizeof(ap));
+
+        int frequency = 0;
+
+        int parsed = sscanf(line,
+                            "%17s %d %d %*s %32[^\n]",
+                            ap.bssid,
+                            &frequency,
+                            &ap.signal,
+                            ap.ssid);
+
+        /*
+         * BSSID, 주파수, 신호 세기까지 읽힌 경우 저장한다.
+         * SSID가 없는 숨김 네트워크도 존재할 수 있다.
+         */
+        if (parsed >= 3) {
+            wifis[count] = ap;
+            count++;
+        }
     }
 
     pclose(fp);
-    qsort(Wifis,n,sizeof(Wifi),cmp);
 
-    int printcounter = n >= 5 ? 5 : n;
-    mvprintw(1,0,"============================== [WIFI] ==============================");
-    for (size_t i = 0; i < printcounter; i++)
-    {
-        mvprintw(i+2,0,"[WIFI] BSSID: %s, %d dBm, SSID: %s\n", Wifis[i].bssid,Wifis[i].signal,Wifis[i].ssid);
+    qsort(wifis,
+          count,
+          sizeof(Wifi),
+          cmp);
+
+    int print_count =
+        count >= WIFI_CONTEXT_NEEDED
+            ? WIFI_CONTEXT_NEEDED
+            : count;
+
+    mvprintw(1,
+             0,
+             "============================== [WIFI] ==============================");
+
+    for (int i = 0; i < print_count; i++) {
+        mvprintw(i + 2,
+                 0,
+                 "[WIFI] BSSID: %s, %d dBm, SSID: %s",
+                 wifis[i].bssid,
+                 wifis[i].signal,
+                 wifis[i].ssid);
     }
-    mvprintw(printcounter+2,0,"====================================================================");
+
+    mvprintw(print_count + 2,
+             0,
+             "====================================================================");
 
     refresh();
 
-    return n; /* ?�캔 ????만큼 리턴*/
+    return count;
 }
 
-int get_connected_wifi(Wifi* out)
+/*
+ * 현재 연결된 Wi-Fi 정보를 구한다.
+ *
+ * 반환값:
+ *   0  : 연결된 Wi-Fi 정보 확인 성공
+ *   -1 : Wi-Fi 미연결 또는 조회 실패
+ */
+static int get_connected_wifi(Wifi *out)
 {
-    FILE* fp = popen("wpa_cli status", "r");
-    if(!fp) return -1;
-
-    char line[256]; int connected = 0;
-    Wifi w = {0}; w.signal = 0;
-
-    while(fgets(line,sizeof(line),fp))
-    {
-        if(!strncmp(line,"bssid=",6)) //명령??출력�?�??�치?�는 부�?추출
-            sscanf(line+6,"%17s",w.bssid);
-        else if(!strncmp(line,"ssid=",5))
-            sscanf(line+5,"%32[^\n]",w.ssid);
-        else if(!strncmp(line,"wpa_state=COMPLETED",19)) connected=1;
+    if (out == NULL) {
+        return -1;
     }
-    pclose(fp);
 
-    if(!connected) return -1;
-    *out = w;
-    return 0;
+    memset(out, 0, sizeof(Wifi));
 
-}
+    FILE *fp = popen("wpa_cli status 2>/dev/null", "r");
 
-/* sudo ./wifi_detector�??�행*/
-int scan_connected_wifi(Wifi* connected_wifi, Wifi* scanned_wifis, int scanned_count)
-{
-    memset(connected_wifi, 0, sizeof(Wifi));
+    if (fp == NULL) {
+        return -1;
+    }
 
-    FILE* fp = popen("wpa_cli status 2>/dev/null", "r");
-    if (!fp) return -1;
+    char line[256] = {0};
+    int connected = 0;
 
-    char line[WIFI_SCAN_LINE_LEN] = {0};
-    char bssid[sizeof(connected_wifi->bssid)] = {0};
-    char ssid[sizeof(connected_wifi->ssid)] = {0};
-
-    while (fgets(line, sizeof(line), fp)) {
+    while (fgets(line, sizeof(line), fp) != NULL) {
         if (strncmp(line, "bssid=", 6) == 0) {
-            sscanf(line + 6, "%17s", bssid);
+            sscanf(line + 6,
+                   "%17s",
+                   out->bssid);
         } else if (strncmp(line, "ssid=", 5) == 0) {
-            sscanf(line + 5, "%32[^\n]", ssid);
+            sscanf(line + 5,
+                   "%32[^\n]",
+                   out->ssid);
+        } else if (strncmp(line,
+                           "wpa_state=COMPLETED",
+                           19) == 0) {
+            connected = 1;
         }
     }
 
     pclose(fp);
 
-    if (bssid[0] == '\0') return 0;
+    if (!connected || out->bssid[0] == '\0') {
+        memset(out, 0, sizeof(Wifi));
+        return -1;
+    }
 
-    snprintf(connected_wifi->bssid, sizeof(connected_wifi->bssid), "%s", bssid);
-    snprintf(connected_wifi->ssid, sizeof(connected_wifi->ssid), "%s", ssid);
+    return 0;
+}
+
+/*
+ * 현재 연결된 Wi-Fi 정보를 얻은 뒤,
+ * 주변 스캔 목록에서 동일한 BSSID를 찾아 신호 세기도 채운다.
+ *
+ * 반환값:
+ *   1  : 연결된 Wi-Fi 존재
+ *   0  : 연결된 Wi-Fi 없음
+ *   -1 : 조회 실패
+ */
+static int scan_connected_wifi(Wifi *connected_wifi,
+                               const Wifi *scanned_wifis,
+                               int scanned_count)
+{
+    if (connected_wifi == NULL) {
+        return -1;
+    }
+
+    memset(connected_wifi, 0, sizeof(Wifi));
+
+    if (get_connected_wifi(connected_wifi) != 0) {
+        return 0;
+    }
+
+    if (scanned_wifis == NULL || scanned_count <= 0) {
+        /*
+         * 연결 정보는 있지만 스캔 결과에서 신호 세기를 찾지 못한 경우다.
+         * signal=1로 설정하여 비어 있는 구조체와 구분한다.
+         */
+        connected_wifi->signal = 1;
+        return 1;
+    }
+
+    if (scanned_count > WIFI_SCAN_MAX) {
+        scanned_count = WIFI_SCAN_MAX;
+    }
 
     for (int i = 0; i < scanned_count; i++) {
-        if (strcmp(scanned_wifis[i].bssid, bssid) == 0) {
-            connected_wifi->signal = scanned_wifis[i].signal;
+        if (strcmp(scanned_wifis[i].bssid,
+                   connected_wifi->bssid) == 0) {
+            connected_wifi->signal =
+                scanned_wifis[i].signal;
+
             if (connected_wifi->ssid[0] == '\0') {
-                snprintf(connected_wifi->ssid, sizeof(connected_wifi->ssid), "%s", scanned_wifis[i].ssid);
+                snprintf(connected_wifi->ssid,
+                         sizeof(connected_wifi->ssid),
+                         "%s",
+                         scanned_wifis[i].ssid);
             }
+
             return 1;
         }
     }
 
+    /*
+     * 연결된 Wi-Fi는 확인했지만 현재 스캔 목록에는 없는 경우다.
+     * 0은 미연결 판단에 사용될 수 있으므로 1로 설정한다.
+     */
     connected_wifi->signal = 1;
+
     return 1;
 }
 
-int main ()
+/*============================ EVENT 전송 =============================*/
+
+/*
+ * 주변 Wi-Fi 목록과 현재 연결된 Wi-Fi를 하나의 WIFI 이벤트로 전송한다.
+ */
+static int send_wifi_context(const Wifi *wifis,
+                             int wifi_count)
 {
-    int sock_create_ret = set_socket();
-    if(sock_create_ret == -1) { printf("[WIFI] socket setting failure.\n"); return 1;}
+    if (aggregator_sock_fd < 0) {
+        return -1;
+    }
 
+    if (wifi_count < 0) {
+        return -1;
+    }
 
-    int tfd = timerfd_create(CLOCK_MONOTONIC,0);
-    struct itimerspec ts = { .it_interval={30,0}, .it_value={30,0} };
-    timerfd_settime(tfd, 0, &ts, NULL);
+    if (wifi_count > WIFI_SCAN_MAX) {
+        wifi_count = WIFI_SCAN_MAX;
+    }
 
+    DGRAM_Event event;
+    memset(&event, 0, sizeof(event));
 
-    Wifi Wifis[WIFI_SCAN_MAX] = {0};
+    event.type = WIFI;
+    event.timestamp = time(NULL);
 
+    memcpy(event.data.wifi_context.Wifis,
+           wifis,
+           sizeof(Wifi) * wifi_count);
 
-    scan_wifi(Wifis);
-    uint64_t exp;
+    scan_connected_wifi(
+        &event.data.wifi_context.connected_Wifi,
+        wifis,
+        wifi_count
+    );
 
-    initscr(); /* ncurses(모니?�링?�면) ?�작*/
+    ssize_t result =
+        sendto(aggregator_sock_fd,
+               &event,
+               sizeof(event),
+               0,
+               (struct sockaddr *)&addr,
+               sizeof(addr));
+
+    if (result < 0) {
+        fprintf(stderr,
+                "WIFI sendto failed: %s\n",
+                strerror(errno));
+
+        return -1;
+    }
+
+    return 0;
+}
+
+/*
+ * 현재 연결된 Wi-Fi를 별도의 CONNECTED_WIFI 이벤트로 전송한다.
+ *
+ * 기존 Context Aggregator가 CONNECTED_WIFI 이벤트를 별도로
+ * 처리할 수 있으므로 병합 단계에서는 이 전송도 유지한다.
+ */
+static int send_connected_wifi_event(const Wifi *scanned_wifis,
+                                     int scanned_count)
+{
+    if (aggregator_sock_fd < 0) {
+        return -1;
+    }
+
+    DGRAM_Event event;
+    memset(&event, 0, sizeof(event));
+
+    event.type = CONNECTED_WIFI;
+    event.timestamp = time(NULL);
+
+    scan_connected_wifi(
+        &event.data.connected_Wifi,
+        scanned_wifis,
+        scanned_count
+    );
+
+    mvprintw(9,
+             0,
+             "===================== [CONNECTED WIFI] =====================");
+
+    if (event.data.connected_Wifi.bssid[0] == '\0') {
+        mvprintw(10,
+                 0,
+                 "(not connected)                                      ");
+    } else {
+        mvprintw(10,
+                 0,
+                 "BSSID: %s, SSID: %s, Signal: %d dBm",
+                 event.data.connected_Wifi.bssid,
+                 event.data.connected_Wifi.ssid,
+                 event.data.connected_Wifi.signal);
+    }
+
+    refresh();
+
+    ssize_t result =
+        sendto(aggregator_sock_fd,
+               &event,
+               sizeof(event),
+               0,
+               (struct sockaddr *)&addr,
+               sizeof(addr));
+
+    if (result < 0) {
+        fprintf(stderr,
+                "CONNECTED_WIFI sendto failed: %s\n",
+                strerror(errno));
+
+        return -1;
+    }
+
+    return 0;
+}
+
+/*============================ main =============================*/
+
+int main(void)
+{
+    if (set_socket() < 0) {
+        fprintf(stderr,
+                "[WIFI] socket setting failure\n");
+
+        return 1;
+    }
+
+    int timer_fd =
+        timerfd_create(CLOCK_MONOTONIC, 0);
+
+    if (timer_fd < 0) {
+        fprintf(stderr,
+                "timerfd_create failed: %s\n",
+                strerror(errno));
+
+        close(aggregator_sock_fd);
+        return 1;
+    }
+
+    struct itimerspec timer_spec = {
+        .it_interval = {30, 0},
+        .it_value = {1, 0}
+    };
+
+    if (timerfd_settime(timer_fd,
+                        0,
+                        &timer_spec,
+                        NULL) < 0) {
+        fprintf(stderr,
+                "timerfd_settime failed: %s\n",
+                strerror(errno));
+
+        close(timer_fd);
+        close(aggregator_sock_fd);
+        return 1;
+    }
+
+    Wifi wifis[WIFI_SCAN_MAX];
+    memset(wifis, 0, sizeof(wifis));
+
+    uint64_t expiration_count = 0;
+
+    initscr();
+    noecho();
 
     int ticks = 0;
-    /* 30�?마다 wifi ?�캔 결과 ?�기 ( wpa ?�정?�로 30�?마다 refresh ?�게 ?�전 ?�정 ?�요)*/
-    while(1)
-    {
-        /* 모니?�링 ??출력, ?�동 ?��? ?�인??/
-        struct tm *t = localtime(&(time_t){time(NULL)});
-        mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d  WIFI event :%.*s", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec, ticks%20, "||||||||||||");
+
+    while (1) {
+        time_t current_time = time(NULL);
+        struct tm *local_time = NULL;
+
+        if (current_time != (time_t)-1) {
+            local_time = localtime(&current_time);
+        }
+
+        if (local_time != NULL) {
+            mvprintw(0,
+                     0,
+                     "%02d-%02d %02d:%02d:%02d  WIFI event: %.*s",
+                     local_time->tm_mon + 1,
+                     local_time->tm_mday,
+                     local_time->tm_hour,
+                     local_time->tm_min,
+                     local_time->tm_sec,
+                     ticks % 20,
+                     "||||||||||||||||||||");
+        } else {
+            mvprintw(0,
+                     0,
+                     "TIME ERROR  WIFI event: %.*s",
+                     ticks % 20,
+                     "||||||||||||||||||||");
+        }
+
         ticks++;
-        if(ticks > 2000000000) ticks = 0;
+
+        if (ticks > 2000000000) {
+            ticks = 0;
+        }
+
         refresh();
 
-        /*?��? wifi ?��? 반환*/
-        int n = scan_wifi(Wifis);
-        if( n == -1) /* wifi scan failed.*/
-        {
+        int wifi_count =
+            scan_wifi(wifis);
+
+        if (wifi_count < 0) {
+            endwin();
+
+            fprintf(stderr,
+                    "[WIFI] Wi-Fi scan failed\n");
+
+            close(timer_fd);
+            close(aggregator_sock_fd);
+
             return 1;
         }
 
-        /*?�송*/
-        DGRAM_Event sent_data = {0};
-        sent_data.type = WIFI;
-        int copy_count = n > WIFI_SCAN_MAX ? WIFI_SCAN_MAX : n;
-        memcpy(sent_data.data.wifi_context.Wifis, Wifis, sizeof(Wifi) * copy_count);
-        scan_connected_wifi(&sent_data.data.wifi_context.connected_Wifi, Wifis, copy_count);
+        /*
+         * 주변 Wi-Fi 목록과 연결 Wi-Fi를 함께 담은 WIFI 이벤트 전송
+         */
+        if (send_wifi_context(wifis,
+                              wifi_count) < 0) {
+            endwin();
 
-        sendto(aggregator_sock_fd,&sent_data,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr, sizeof(addr));
+            close(timer_fd);
+            close(aggregator_sock_fd);
 
-        /*?�결??wifi ?�송*/
-        DGRAM_Event connected_wifi;
-        connected_wifi.type = CONNECTED_WIFI;
-
-        if(get_connected_wifi(&connected_wifi.data.connected_Wifi) !=0) //?�결??WIFI ?�기
-        {
-            memset(&connected_wifi.data.connected_Wifi,0,sizeof(Wifi)); //?�결??AP?�을 ??0?�로 set
+            return 1;
         }
 
-        /*모니?�링 ??�?출력*/
-        /*?�결 AP ?�면 출력*/
-        mvprintw(9,0,"===================== [CONNECTED WIFI] =====================");
-        if(connected_wifi.data.connected_Wifi.bssid[0] == '\0')
-            mvprintw(10,0,"(not connected)");
-        else
-            mvprintw(10,0,"  BSSID: %s, SSID: %s",
-                connected_wifi.data.connected_Wifi.bssid,
-                connected_wifi.data.connected_Wifi.ssid);
-        refresh();
+        /*
+         * 기존 Aggregator 호환을 위한 CONNECTED_WIFI 이벤트 전송
+         */
+        if (send_connected_wifi_event(wifis,
+                                      wifi_count) < 0) {
+            endwin();
 
-        sendto(aggregator_sock_fd,&connected_wifi,sizeof(DGRAM_Event),0,(struct sockaddr*) &addr, sizeof(addr));
+            close(timer_fd);
+            close(aggregator_sock_fd);
 
+            return 1;
+        }
 
+        /*
+         * timerfd에서 다음 주기까지 대기한다.
+         * EINTR 발생 시 다시 read한다.
+         */
+        ssize_t read_result;
 
+        do {
+            read_result =
+                read(timer_fd,
+                     &expiration_count,
+                     sizeof(expiration_count));
+        } while (read_result < 0 &&
+                 errno == EINTR);
 
-        read(tfd,&exp,sizeof(exp)); /*30sec wait*/
+        if (read_result != (ssize_t)sizeof(expiration_count)) {
+            endwin();
 
+            fprintf(stderr,
+                    "timerfd read failed: %s\n",
+                    strerror(errno));
+
+            close(timer_fd);
+            close(aggregator_sock_fd);
+
+            return 1;
+        }
     }
+
+    /* while(1)이므로 일반적으로 도달하지 않는다. */
     endwin();
+
+    close(timer_fd);
+    close(aggregator_sock_fd);
+
+    return 0;
 }
-
-
-
-
-
-/*
-명령?�로 ?�캔??결과 ?�시
-
-user@user-virtual-machine:~/CAAFS$ sudo wpa_cli scan_results
-Selected interface 'wlxfc23cdf565fc'
-bssid / frequency / signal level / flags / ssid
-0c:96:cd:bc:60:e2       5240    -56     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS][FILS]   KT_GiGA_5G_60DF
-12:96:cd:bc:60:e2       5240    -56     [WPA2-PSK-CCMP][ESS][FILS]      KT_GiGA_Mesh_60DF
-1e:96:cd:bc:60:e2       5240    -56     [WPA-PSK-CCMP+TKIP][WPA2-PSK-CCMP+TKIP][WPS][ESS][FILS]
-38:f4:5e:1d:67:20       5765    -61     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_5G_671C
-3a:f4:5e:4d:67:1f       5765    -61     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS]
-1c:ec:72:24:60:d0       5240    -70     [WPA2-PSK-CCMP][WPS][ESS]       KT_GiGA_Mesh_60DF
-50:46:ae:c1:64:69       2432    -48     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_6465
-12:96:cd:bc:60:e3       2432    -60     [WPA2-PSK-CCMP][ESS][FILS]      KT_GiGA_Mesh_60DF
-0c:96:cd:bc:60:e3       2432    -60     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS][FILS]   KT_GiGA_60DF
-1c:ec:72:04:33:9f       2432    -62     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_339C
-12:09:a5:40:38:cf       2457    -68     [WPA2-PSK-CCMP][ESS]
-50:46:ae:c1:64:68       5240    -80     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_5G_6465
-38:f4:5e:1d:67:1f       2452    -78     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_671C
-04:09:a5:40:38:ce       5745    -79     [WPA2-PSK-CCMP][WPS][ESS]       SK_WiFiGIGA38CC_5G
-da:e3:5e:e8:cc:f4       2462    -74     [WPA2-PSK-CCMP][ESS]    [LG_CookTop]ccf4
-1c:ec:72:04:33:a0       5805    -84     [WPA-PSK-CCMP][WPA2-PSK-CCMP][WPS][ESS] KT_GiGA_5G_339C
-22:ec:72:04:33:a0       5805    -85     [WPA-PSK-CCMP][WPA2-PSK-CCMP][ESS]
-22:09:a5:40:38:ce       5745    -79     [WPA2-PSK-CCMP][ESS]
-04:09:a5:40:38:cf       2457    -72     [WPA2-PSK-CCMP][WPS][ESS]       SK_WiFiGIGA38CC_2.4G
-1c:39:29:0e:9f:d8       2462    -76     [WPA2-PSK-CCMP][WPS][ESS]       AT_401_RAC_056905_WW_9fd8
-0c:96:cd:03:38:65       2452    -84     [WPA2-PSK-CCMP][WPS][ESS]       SK_WiFiGIGA3862_2.4G
-62:46:ae:c1:64:68       5240    -80     [WPA-PSK-CCMP+TKIP][WPA2-PSK-CCMP+TKIP][WPS][ESS]
-b4:a9:4f:5c:4b:26       2447    -78     [WPA-PSK-CCMP+TKIP][WPA2-PSK-CCMP+TKIP][WPS][ESS]       KT_GiGA_2G_Wave2_4B22
-1c:39:29:16:1b:1b       2462    -82     [WPA2-PSK-CCMP][WPS][ESS]       AT_401_PAC_910604_WW_1b1b
-
-*/
-
-
-
-
-
-
-
-

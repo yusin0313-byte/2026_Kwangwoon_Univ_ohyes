@@ -50,16 +50,24 @@ static void send_table(void)
 
     DGRAM_Event ev;
     memset(&ev, 0, sizeof(ev));
+
     ev.type = DEVICE;
+    ev.timestamp = time(NULL);
     ev.data.Devices.count = dev_table_count;
 
     for (int i = 0; i < dev_table_count; i++) {
         ev.data.Devices.list[i] = dev_table[i].info;
     }
 
-    if (sendto(aggregator_sock_fd, &ev, sizeof(ev), 0,
-            (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        fprintf(stderr, "device sendto failed: %s\n", strerror(errno));
+    if (sendto(aggregator_sock_fd,
+               &ev,
+               sizeof(ev),
+               0,
+               (struct sockaddr *)&addr,
+               sizeof(addr)) < 0) {
+        fprintf(stderr,
+                "device sendto failed: %s\n",
+                strerror(errno));
     }
 }
 

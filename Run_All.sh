@@ -23,6 +23,7 @@ cleanup() {
     # backend/frontend 종료
     pkill -f api_server.py 2>/dev/null
     pkill -f vite 2>/dev/null
+    pkill -f external_app.py 2>/dev/null
 
     # 3. 열린 gnome-terminal 창 종료
     for pid in "${TERM_PIDS[@]}"; do
@@ -94,13 +95,25 @@ ip route show default         # 동글만 남았는지 확인용 출력
 # === 수집기와 FUSE 실행 ================================================================================================
 
 
-gnome-terminal --window --zoom=0.7 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; echo '[종료됨] Enter로 창 닫기'; read" &
+gnome-terminal --window --zoom=0.5 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; echo '[종료됨] Enter로 창 닫기'; read" &
 
 
 gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make caafs_daemon && sudo ./caafs_daemon $MOUNT -f -s -d -o allow_other; echo '[종료됨] Enter로 창 닫기'; read" &
 
 
 read -p "fuse 비밀번호 입력 완료 후 Enter..."
+
+# === External App 실행 ==================================================
+# 접근 거부(deny)/읽기전용 위반 팝업 표시, auto_run 정책 자동 실행 담당.
+# fuse 데몬이 백업 디렉토리(/tmp/fuse_root)를 먼저 만들어야 하므로 fuse 이후에 실행.
+# external_app.py 내부에서 "../include/caafs_socket.h"를 상대경로로 읽으므로 src/ 안에서 실행해야 함.
+
+gnome-terminal --window --zoom=0.6 --title="external" \
+-- bash -c "
+cd src &&
+python3 external_app.py;
+echo '[종료됨] Enter로 창 닫기';
+read" &
 
 # === Backend API 실행 ==================================================
 
@@ -226,9 +239,9 @@ done
 
 
 
-wmctrl -r aggregator -e 0,0,0,480,580
+wmctrl -r aggregator -e 0,0,0,480,1000
 
-wmctrl -r process    -e 0,0,585,480,290
+wmctrl -r process    -e 0,0,1005,480,290
 
 wmctrl -r fuse       -e 0,485,0,735,290
 
@@ -249,7 +262,10 @@ echo "Frontend : http://127.0.0.1:5173"
 echo "Mount    : $MOUNT"
 echo "======================================"
 
-
+sleep 5
+echo ""
+echo "[FUSE 마운트 확인] ls -la $MOUNT"
+ls -la "$MOUNT"
 
 sleep infinity
 

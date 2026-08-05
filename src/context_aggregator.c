@@ -1,22 +1,25 @@
 #define _DEFAULT_SOURCE
+
 #include "context_aggregator.h"
 #include "shm_context.h"
 #include "caafs_socket.h"
 #include "caafs_struct.h"
 
-DIR* POLICY_DIR = NULL;
+DIR *POLICY_DIR = NULL;
 
-int aggregator_init()
+/*=========================== 기본 초기화 ===========================*/
+
+int aggregator_init(void)
 {
     return 0;
 }
 
-/*=========================== socket dgram =================================*/
+/*=========================== Socket DGRAM ===========================*/
 
-int aggregator_sock_fd = -1;
-struct sockaddr_un addr;
+static int aggregator_sock_fd = -1;
+static struct sockaddr_un addr;
 
-int set_socket_env()
+static int set_socket_env(void)
 {
     unlink(AGGREGATOR_SOCKET);
 
@@ -25,164 +28,373 @@ int set_socket_env()
 
     aggregator_sock_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
 
+    if (aggregator_sock_fd < 0) {
+        fprintf(stderr,
+                "[SOCKET] socket failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+
     addr.sun_family = AF_UNIX;
-    strcpy(addr.sun_path, AGGREGATOR_SOCKET);
+
+    snprintf(addr.sun_path,
+             sizeof(addr.sun_path),
+             "%s",
+             AGGREGATOR_SOCKET);
+
+    if (bind(aggregator_sock_fd,
+             (struct sockaddr *)&addr,
+             sizeof(addr)) < 0) {
+        fprintf(stderr,
+                "[SOCKET] bind failed: %s\n",
+                strerror(errno));
+
+        close(aggregator_sock_fd);
+        aggregator_sock_fd = -1;
+
+        return -1;
+    }
 
     return 0;
 }
 
-/*=========================== shared mem =================================*/
+/*=========================== Shared Memory ===========================*/
 
-static sem_t* shm_sema;
-static Context* curr_context;
+static sem_t *shm_sema = NULL;
+static Context *curr_context = NULL;
 
-void shm_init()
+static int shm_init(void)
 {
     fprintf(stdout, "shm settings.\n");
 
-    int fd_shm = shm_open(SHM_NAME, O_CREAT | O_RDWR, 0600);
+    int fd_shm =
+        shm_open(SHM_NAME,
+                 O_CREAT | O_RDWR,
+                 0600);
+
+    if (fd_shm < 0) {
+        fprintf(stderr,
+                "[SHM] shm_open failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
 
     size_t shm_size = sizeof(Context);
-    ftruncate(fd_shm, shm_size);
 
-    curr_context = mmap(NULL, shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_shm, 0);
+    if (ftruncate(fd_shm, (off_t)shm_size) < 0) {
+        fprintf(stderr,
+                "[SHM] ftruncate failed: %s\n",
+                strerror(errno));
+
+        close(fd_shm);
+        return -1;
+    }
+
+    curr_context =
+        mmap(NULL,
+             shm_size,
+             PROT_READ | PROT_WRITE,
+             MAP_SHARED,
+             fd_shm,
+             0);
+
+    if (curr_context == MAP_FAILED) {
+        fprintf(stderr,
+                "[SHM] mmap failed: %s\n",
+                strerror(errno));
+
+        curr_context = NULL;
+        close(fd_shm);
+
+        return -1;
+    }
+
     memset(curr_context, 0, shm_size);
 
-    shm_sema = sem_open(SEM_NAME, O_CREAT, 0600, 1);
+    shm_sema =
+        sem_open(SEM_NAME,
+                 O_CREAT,
+                 0600,
+                 1);
+
+    if (shm_sema == SEM_FAILED) {
+        fprintf(stderr,
+                "[SHM] sem_open failed: %s\n",
+                strerror(errno));
+
+        shm_sema = NULL;
+
+        munmap(curr_context, shm_size);
+        curr_context = NULL;
+
+        close(fd_shm);
+        return -1;
+    }
 
     close(fd_shm);
 
     fprintf(stdout, "shm settings ended.\n");
+
+    return 0;
 }
 
-void shm_update_bt(BTDevice* new_context_bt)
+/*=========================== BT ===========================*/
+
+static void shm_update_bt(BTDevice *new_context_bt,
+                          time_t updated_at)
 {
-    sem_wait(shm_sema);
-
-    memcpy(curr_context->bt, new_context_bt, sizeof(BTDevice) * MAX_BT_DEVICE);
-
-    mvprintw(1, 0, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
-
-    for (size_t i = 0; i < MAX_BT_DEVICE; i++)
-    {
-        if (new_context_bt[i].rssi == 0) break;
-
-        mvprintw(2 + i, 0,
-            "MAC: %s, RSSI: %d",
-            curr_context->bt[i].mac,
-            curr_context->bt[i].rssi);
+    if (new_context_bt == NULL ||
+        curr_context == NULL ||
+        shm_sema == NULL) {
+        return;
     }
 
-    mvprintw(2 + MAX_BT_DEVICE, 0, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
+    sem_wait(shm_sema);
+
+    memcpy(curr_context->bt,
+           new_context_bt,
+           sizeof(BTDevice) * MAX_BT_DEVICE);
+
+    curr_context->bt_updated_at = updated_at;
+
+    mvprintw(1,
+             0,
+             "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
+
+    for (int i = 0; i < MAX_BT_DEVICE; i++) {
+        if (new_context_bt[i].rssi == 0) {
+            break;
+        }
+
+        mvprintw(2 + i,
+                 0,
+                 "MAC: %s, RSSI: %d",
+                 curr_context->bt[i].mac,
+                 curr_context->bt[i].rssi);
+    }
+
+    mvprintw(2 + MAX_BT_DEVICE,
+             0,
+             "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
 
     sem_post(shm_sema);
+
     refresh();
 }
 
-void shm_update_connected_bt(BTDevice* new_connected_bt)
+static void shm_update_connected_bt(BTDevice *new_connected_bt,
+                                    time_t updated_at)
 {
+    if (new_connected_bt == NULL ||
+        curr_context == NULL ||
+        shm_sema == NULL) {
+        return;
+    }
+
     sem_wait(shm_sema);
 
-    memset(curr_context->connected_bt, 0, sizeof(curr_context->connected_bt));
-    memcpy(curr_context->connected_bt, new_connected_bt, sizeof(BTDevice) * MAX_CONNECTED_BT);
+    memset(curr_context->connected_bt,
+           0,
+           sizeof(curr_context->connected_bt));
 
-    mvprintw(2 + MAX_BT_DEVICE, 0, "=============== CONNECTED BT ===============");
-    for (int i = 0; i < MAX_CONNECTED_BT; i++)
-    {
-        if (curr_context->connected_bt[i].mac[0] == '\0') break;
-        mvprintw(3 + MAX_BT_DEVICE + i, 0,
+    memcpy(curr_context->connected_bt,
+           new_connected_bt,
+           sizeof(BTDevice) * MAX_CONNECTED_BT);
+
+    curr_context->connected_bt_updated_at = updated_at;
+
+    mvprintw(2 + MAX_BT_DEVICE,
+             0,
+             "=============== CONNECTED BT ===============");
+
+    for (int i = 0; i < MAX_CONNECTED_BT; i++) {
+        if (curr_context->connected_bt[i].mac[0] == '\0') {
+            break;
+        }
+
+        mvprintw(3 + MAX_BT_DEVICE + i,
+                 0,
                  "MAC: %s, NAME: %s",
                  curr_context->connected_bt[i].mac,
                  curr_context->connected_bt[i].name);
     }
 
     sem_post(shm_sema);
+
     refresh();
 }
 
-void shm_update_wifi(Wifi* new_context_wifi, Wifi* connected_wifi)
+/*=========================== WIFI ===========================*/
+
+static void shm_update_wifi(Wifi *new_context_wifi,
+                            Wifi *connected_wifi,
+                            time_t updated_at)
 {
+    if (new_context_wifi == NULL ||
+        curr_context == NULL ||
+        shm_sema == NULL) {
+        return;
+    }
+
     sem_wait(shm_sema);
 
-    memset(curr_context->Wifis, 0, sizeof(curr_context->Wifis));
-    memcpy(curr_context->Wifis, new_context_wifi, sizeof(Wifi) * WIFI_CONTEXT_NEEDED);
-    memset(&curr_context->connected_Wifi, 0, sizeof(curr_context->connected_Wifi));
-    if (connected_wifi != NULL && connected_wifi->signal != 0)
-    {
-        memcpy(&curr_context->connected_Wifi, connected_wifi, sizeof(Wifi));
+    memset(curr_context->Wifis,
+           0,
+           sizeof(curr_context->Wifis));
+
+    memcpy(curr_context->Wifis,
+           new_context_wifi,
+           sizeof(Wifi) * WIFI_CONTEXT_NEEDED);
+
+    curr_context->wifi_updated_at = updated_at;
+
+    memset(&curr_context->connected_Wifi,
+           0,
+           sizeof(curr_context->connected_Wifi));
+
+    if (connected_wifi != NULL &&
+        connected_wifi->bssid[0] != '\0') {
+        memcpy(&curr_context->connected_Wifi,
+               connected_wifi,
+               sizeof(Wifi));
+
+        /*
+         * WIFI 이벤트 안에 포함된 연결 Wi-Fi도 갱신했으므로
+         * 동일한 timestamp를 사용한다.
+         */
+        curr_context->connected_wifi_updated_at = updated_at;
     }
 
-    for (size_t i = 0; i < WIFI_CONTEXT_NEEDED; i++)
-    {
-        if (new_context_wifi[i].signal == 0) break;
+    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
+        if (new_context_wifi[i].signal == 0) {
+            break;
+        }
 
-        mvprintw(3 + MAX_BT_DEVICE + i, 0,
-            "MAC(BSSID): %s, Signal: %d, SSID: %s",
-            new_context_wifi[i].bssid,
-            new_context_wifi[i].signal,
-            new_context_wifi[i].ssid);
+        mvprintw(3 + MAX_BT_DEVICE + i,
+                 0,
+                 "MAC(BSSID): %s, Signal: %d, SSID: %s",
+                 new_context_wifi[i].bssid,
+                 new_context_wifi[i].signal,
+                 new_context_wifi[i].ssid);
     }
 
-    mvprintw(3 + MAX_BT_DEVICE * 2, 0, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
+    mvprintw(3 + MAX_BT_DEVICE * 2,
+             0,
+             "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
 
     sem_post(shm_sema);
+
     refresh();
 }
 
-void shm_update_connected_wifi(Wifi* connected_wifi)
+static void shm_update_connected_wifi(Wifi *connected_wifi,
+                                      time_t updated_at)
 {
+    if (connected_wifi == NULL ||
+        curr_context == NULL ||
+        shm_sema == NULL) {
+        return;
+    }
+
     sem_wait(shm_sema);
 
-    memset(&curr_context->connected_Wifi, 0, sizeof(curr_context->connected_Wifi));
-    if (connected_wifi != NULL)
-    {
-        memcpy(&curr_context->connected_Wifi, connected_wifi, sizeof(Wifi));
-    }
+    memset(&curr_context->connected_Wifi,
+           0,
+           sizeof(curr_context->connected_Wifi));
 
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 1, 0, "=============== CONNECTED WIFI ===============");
-    if (curr_context->connected_Wifi.bssid[0] == '\0')
-    {
-        mvprintw(3 + MAX_BT_DEVICE * 2 + 2, 0, "(not connected)");
-    }
-    else
-    {
-        mvprintw(3 + MAX_BT_DEVICE * 2 + 2, 0,
+    memcpy(&curr_context->connected_Wifi,
+           connected_wifi,
+           sizeof(Wifi));
+
+    curr_context->connected_wifi_updated_at = updated_at;
+
+    mvprintw(3 + MAX_BT_DEVICE * 2 + 1,
+             0,
+             "=============== CONNECTED WIFI ===============");
+
+    if (curr_context->connected_Wifi.bssid[0] == '\0') {
+        mvprintw(3 + MAX_BT_DEVICE * 2 + 2,
+                 0,
+                 "(not connected)");
+    } else {
+        mvprintw(3 + MAX_BT_DEVICE * 2 + 2,
+                 0,
                  "BSSID: %s, SSID: %s",
                  curr_context->connected_Wifi.bssid,
                  curr_context->connected_Wifi.ssid);
     }
 
     sem_post(shm_sema);
+
     refresh();
 }
 
-void shm_update_gateway(Gateway* gateway)
+/*=========================== GATEWAY ===========================*/
+
+static void shm_update_gateway(Gateway *gateway,
+                               time_t updated_at)
 {
+    if (gateway == NULL ||
+        curr_context == NULL ||
+        shm_sema == NULL) {
+        return;
+    }
+
     sem_wait(shm_sema);
 
-    memcpy(&curr_context->GW, gateway, sizeof(Gateway));
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 4, 0,
+    memcpy(&curr_context->GW,
+           gateway,
+           sizeof(Gateway));
+
+    curr_context->gateway_updated_at = updated_at;
+
+    mvprintw(3 + MAX_BT_DEVICE * 2 + 4,
+             0,
              "Gateway MAC: %s, subnet: %s, vpn: %d",
              curr_context->GW.gw_mac,
              curr_context->GW.subnet,
              curr_context->GW.tun0);
 
     sem_post(shm_sema);
+
     refresh();
 }
 
-void shm_update_device(DeviceTable* devices)
+/*=========================== DEVICE ===========================*/
+
+static void shm_update_device(DeviceTable *devices,
+                              time_t updated_at)
 {
+    if (devices == NULL ||
+        curr_context == NULL ||
+        shm_sema == NULL) {
+        return;
+    }
+
     sem_wait(shm_sema);
 
-    memcpy(&curr_context->Devices, devices, sizeof(DeviceTable));
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 6, 0,
+    memcpy(&curr_context->Devices,
+           devices,
+           sizeof(DeviceTable));
+
+    curr_context->device_updated_at = updated_at;
+
+    mvprintw(3 + MAX_BT_DEVICE * 2 + 6,
+             0,
              "=============== DEVICE (%d) ===============",
              curr_context->Devices.count);
 
-    for (int i = 0; i < curr_context->Devices.count && i < MAX_DEV_SHOW; i++)
-    {
-        mvprintw(3 + MAX_BT_DEVICE * 2 + 7 + i, 0,
+    int print_count = curr_context->Devices.count;
+
+    if (print_count > MAX_DEV_SHOW) {
+        print_count = MAX_DEV_SHOW;
+    }
+
+    for (int i = 0; i < print_count; i++) {
+        mvprintw(3 + MAX_BT_DEVICE * 2 + 7 + i,
+                 0,
                  "[%s] %s | %s | %s",
                  curr_context->Devices.list[i].subsystem,
                  curr_context->Devices.list[i].name,
@@ -191,15 +403,24 @@ void shm_update_device(DeviceTable* devices)
     }
 
     sem_post(shm_sema);
+
     refresh();
 }
 
-void shm_update_process(ProcessContext* new_context_process)
+/*=========================== PROCESS ===========================*/
+
+static void shm_update_process(ProcessContext *new_context_process,
+                               time_t updated_at)
 {
+    if (new_context_process == NULL ||
+        curr_context == NULL ||
+        shm_sema == NULL) {
+        return;
+    }
+
     sem_wait(shm_sema);
 
-    if (new_context_process->start_index == 0)
-    {
+    if (new_context_process->start_index == 0) {
         memset(&curr_context->process,
                0,
                sizeof(ProcessSharedContext));
@@ -208,196 +429,352 @@ void shm_update_process(ProcessContext* new_context_process)
     int start = new_context_process->start_index;
     int count = new_context_process->count;
 
-    if (start < 0 || start >= MAX_PROCESS_CONTEXT)
-    {
+    if (start < 0 ||
+        start >= MAX_PROCESS_CONTEXT) {
         sem_post(shm_sema);
         return;
     }
 
-    if (start + count > MAX_PROCESS_CONTEXT)
-    {
+    if (count < 0) {
+        count = 0;
+    }
+
+    if (count > PROCESS_BATCH_SIZE) {
+        count = PROCESS_BATCH_SIZE;
+    }
+
+    if (start + count > MAX_PROCESS_CONTEXT) {
         count = MAX_PROCESS_CONTEXT - start;
     }
 
-    if (count > 0)
-    {
+    if (count > 0) {
         memcpy(&curr_context->process.list[start],
                new_context_process->list,
                sizeof(ProcessInfo) * count);
     }
 
-    if (new_context_process->is_last)
-    {
+    if (new_context_process->is_last) {
         int total = new_context_process->total_count;
 
-        if (total > MAX_PROCESS_CONTEXT)
-        {
+        if (total < 0) {
+            total = 0;
+        }
+
+        if (total > MAX_PROCESS_CONTEXT) {
             total = MAX_PROCESS_CONTEXT;
         }
 
         curr_context->process.count = total;
+
+        /*
+         * 전체 배치 수신이 완료된 시점을
+         * 프로세스 문맥의 최종 갱신 시각으로 저장한다.
+         */
+        curr_context->process_updated_at = updated_at;
     }
 
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 1, 0,
+    mvprintw(3 + MAX_BT_DEVICE * 2 + 1,
+             0,
              "=============== PROCESS ===============");
 
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 2, 0,
+    mvprintw(3 + MAX_BT_DEVICE * 2 + 2,
+             0,
              "Total Process: %d",
              curr_context->process.count);
 
-    for (int i = 0; i < curr_context->process.count && i < 10; i++)
-    {
-        mvprintw(3 + MAX_BT_DEVICE * 2 + 3 + i, 0,
+    int print_count = curr_context->process.count;
+
+    if (print_count > 10) {
+        print_count = 10;
+    }
+
+    for (int i = 0; i < print_count; i++) {
+        mvprintw(3 + MAX_BT_DEVICE * 2 + 3 + i,
+                 0,
                  "PID: %d, NAME: %s",
                  curr_context->process.list[i].pid,
                  curr_context->process.list[i].name);
     }
 
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 14, 0,
+    mvprintw(3 + MAX_BT_DEVICE * 2 + 14,
+             0,
              "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
 
     sem_post(shm_sema);
+
     refresh();
 }
 
-/*end of the context_aggregator*/
-void aggregator_destroy()
+/*=========================== 종료 처리 ===========================*/
+
+static void aggregator_destroy(void)
 {
+    if (curr_context != NULL) {
+        munmap(curr_context, sizeof(Context));
+        curr_context = NULL;
+    }
+
+    if (shm_sema != NULL) {
+        sem_close(shm_sema);
+        shm_sema = NULL;
+    }
+
+    if (aggregator_sock_fd >= 0) {
+        close(aggregator_sock_fd);
+        aggregator_sock_fd = -1;
+    }
+
+    unlink(AGGREGATOR_SOCKET);
+
     printf("[AGGREGATOR] Ended.\n");
-    return;
 }
 
-/*=========================================== main =================================================*/
+/*=========================== 이벤트 처리 ===========================*/
 
-int main()
+static void handle_event(const DGRAM_Event *recv_data)
 {
-    if (aggregator_init() == 1) return 1;
+    if (recv_data == NULL) {
+        return;
+    }
 
-    char* cwd = getcwd(NULL, 0);
-    fprintf(stdout, "CWD: %s\n", cwd);
+    switch (recv_data->type) {
+        case BT:
+            shm_update_bt(
+                (BTDevice *)recv_data->data.bt,
+                recv_data->timestamp
+            );
+            break;
 
-    if (cwd == NULL)
-    {
-        fprintf(stderr, "[MAIN] getcwd failed.\n");
+        case CONNECTED_BT:
+            shm_update_connected_bt(
+                (BTDevice *)recv_data->data.connected_bt,
+                recv_data->timestamp
+            );
+            break;
+
+        case WIFI:
+            shm_update_wifi(
+                (Wifi *)recv_data->data.wifi_context.Wifis,
+                (Wifi *)&recv_data->data.wifi_context.connected_Wifi,
+                recv_data->timestamp
+            );
+            break;
+
+        case CONNECTED_WIFI:
+            shm_update_connected_wifi(
+                (Wifi *)&recv_data->data.connected_Wifi,
+                recv_data->timestamp
+            );
+            break;
+
+        case GATEWAY:
+            shm_update_gateway(
+                (Gateway *)&recv_data->data.GW,
+                recv_data->timestamp
+            );
+            break;
+
+        case DEVICE:
+            shm_update_device(
+                (DeviceTable *)&recv_data->data.Devices,
+                recv_data->timestamp
+            );
+            break;
+
+        case PROCESS:
+            shm_update_process(
+                (ProcessContext *)&recv_data->data.process,
+                recv_data->timestamp
+            );
+            break;
+
+        default:
+            fprintf(stderr,
+                    "[EPOLL] unidentified data type: %d\n",
+                    recv_data->type);
+            break;
+    }
+}
+
+/*=========================== main ===========================*/
+
+int main(void)
+{
+    if (aggregator_init() != 0) {
         return 1;
     }
+
+    char *cwd = getcwd(NULL, 0);
+
+    if (cwd == NULL) {
+        fprintf(stderr,
+                "[MAIN] getcwd failed: %s\n",
+                strerror(errno));
+        return 1;
+    }
+
+    fprintf(stdout,
+            "CWD: %s\n",
+            cwd);
 
     free(cwd);
 
-    if (set_socket_env() != 0)
-    {
-        fprintf(stderr, "[MAIN] set_socket_env failed.\n");
+    if (set_socket_env() != 0) {
+        fprintf(stderr,
+                "[MAIN] set_socket_env failed.\n");
         return 1;
     }
 
-    bind(aggregator_sock_fd, (struct sockaddr*)&addr, sizeof(addr));
+    if (shm_init() != 0) {
+        fprintf(stderr,
+                "[MAIN] shm_init failed.\n");
 
-    shm_init();
-
-    int fd_epoll = epoll_create(1024);
-
-    if (fd_epoll == -1)
-    {
-        printf("[MAIN] epoll creation Failed.\n");
+        aggregator_destroy();
         return 1;
     }
 
-    struct epoll_event register_events[10];
-    register_events[0].events = EPOLLIN;
-    register_events[0].data.fd = aggregator_sock_fd;
+    int fd_epoll = epoll_create1(0);
 
-    epoll_ctl(fd_epoll, EPOLL_CTL_ADD, aggregator_sock_fd, &register_events[0]);
+    if (fd_epoll < 0) {
+        fprintf(stderr,
+                "[MAIN] epoll creation failed: %s\n",
+                strerror(errno));
+
+        aggregator_destroy();
+        return 1;
+    }
+
+    struct epoll_event register_event;
+    memset(&register_event, 0, sizeof(register_event));
+
+    register_event.events = EPOLLIN;
+    register_event.data.fd = aggregator_sock_fd;
+
+    if (epoll_ctl(fd_epoll,
+                  EPOLL_CTL_ADD,
+                  aggregator_sock_fd,
+                  &register_event) < 0) {
+        fprintf(stderr,
+                "[MAIN] epoll_ctl failed: %s\n",
+                strerror(errno));
+
+        close(fd_epoll);
+        aggregator_destroy();
+        return 1;
+    }
 
     struct epoll_event events[10];
 
     initscr();
+    noecho();
+    curs_set(0);
 
     int ticks = 0;
 
-    while (1)
-    {
-        int event_cnt = 0;
-
-        if (ticks % 5 == 0)
-        {
+    while (1) {
+        if (ticks % 5 == 0) {
             time_t now = time(NULL);
-            struct tm* t = localtime(&now);
+            struct tm *local_time = NULL;
 
-            mvprintw(0, 0,
-                "%04d-%02d-%02d %02d:%02d:%02d",
-                t->tm_year + 1900,
-                t->tm_mon + 1,
-                t->tm_mday,
-                t->tm_hour,
-                t->tm_min,
-                t->tm_sec);
+            if (now != (time_t)-1) {
+                local_time = localtime(&now);
+            }
 
-            if (ticks > 2000000000) ticks = 0;
+            if (local_time != NULL) {
+                mvprintw(0,
+                         0,
+                         "%04d-%02d-%02d %02d:%02d:%02d",
+                         local_time->tm_year + 1900,
+                         local_time->tm_mon + 1,
+                         local_time->tm_mday,
+                         local_time->tm_hour,
+                         local_time->tm_min,
+                         local_time->tm_sec);
+            } else {
+                mvprintw(0,
+                         0,
+                         "TIME ERROR");
+            }
         }
 
         ticks++;
+
+        if (ticks > 2000000000) {
+            ticks = 0;
+        }
+
         refresh();
 
-        event_cnt = epoll_wait(fd_epoll, events, 10, -1);
+        int event_count =
+            epoll_wait(fd_epoll,
+                       events,
+                       10,
+                       -1);
 
-        if (event_cnt == -1)
-        {
-            fprintf(stderr, "[EPOLL] epoll_wait failed.\n");
+        if (event_count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            endwin();
+
+            fprintf(stderr,
+                    "[EPOLL] epoll_wait failed: %s\n",
+                    strerror(errno));
+
+            close(fd_epoll);
+            aggregator_destroy();
+
             return 1;
         }
 
-        for (size_t i = 0; i < event_cnt; i++)
-        {
-            if (events[i].data.fd == aggregator_sock_fd)
-            {
-                DGRAM_Event recv_data;
+        for (int i = 0; i < event_count; i++) {
+            if (events[i].data.fd != aggregator_sock_fd) {
+                continue;
+            }
 
+            DGRAM_Event recv_data;
+            memset(&recv_data, 0, sizeof(recv_data));
+
+            ssize_t received =
                 recvfrom(aggregator_sock_fd,
-                    &recv_data,
-                    sizeof(DGRAM_Event),
-                    0,
-                    NULL,
-                    NULL);
+                         &recv_data,
+                         sizeof(recv_data),
+                         0,
+                         NULL,
+                         NULL);
 
-                if (recv_data.type == BT)
-                {
-                    shm_update_bt(recv_data.data.bt);
-                }
-                else if (recv_data.type == CONNECTED_BT)
-                {
-                    shm_update_connected_bt(recv_data.data.connected_bt);
-                }
-                else if (recv_data.type == WIFI)
-                {
-                    shm_update_wifi(recv_data.data.wifi_context.Wifis,
-                                    &recv_data.data.wifi_context.connected_Wifi);
-                }
-                else if (recv_data.type == CONNECTED_WIFI)
-                {
-                    shm_update_connected_wifi(&recv_data.data.connected_Wifi);
-                }
-                else if (recv_data.type == GATEWAY)
-                {
-                    shm_update_gateway(&recv_data.data.GW);
-                }
-                else if (recv_data.type == DEVICE)
-                {
-                    shm_update_device(&recv_data.data.Devices);
-                }
-                else if (recv_data.type == PROCESS)
-                {
-                    shm_update_process(&recv_data.data.process);
-                }
+            if (received < 0) {
+                fprintf(stderr,
+                        "[SOCKET] recvfrom failed: %s\n",
+                        strerror(errno));
+                continue;
             }
-            else
-            {
-                fprintf(stderr, "[EPOLL] unidentified data.\n");
+
+            if (received != (ssize_t)sizeof(DGRAM_Event)) {
+                fprintf(stderr,
+                        "[SOCKET] invalid event size: %zd, expected: %zu\n",
+                        received,
+                        sizeof(DGRAM_Event));
+                continue;
             }
+
+            /*
+             * 이전 감지기와 호환할 필요가 있다면 timestamp가 0일 수 있다.
+             * 이 경우 Aggregator 수신 시각으로 대체한다.
+             */
+            if (recv_data.timestamp == 0) {
+                recv_data.timestamp = time(NULL);
+            }
+
+            handle_event(&recv_data);
         }
     }
 
     endwin();
-    close(aggregator_sock_fd);
+
+    close(fd_epoll);
+
     aggregator_destroy();
 
     return 0;
