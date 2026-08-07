@@ -1,2 +1,0 @@
-# 2026_Kwangwoon_Univ_ohyes
-2026_Kwangwoon_Univ_ohyes
