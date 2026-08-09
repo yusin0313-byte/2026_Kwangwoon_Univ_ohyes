@@ -184,19 +184,41 @@ dpkg -l python3-nautilus 2>/dev/null | grep -q '^ii' \
     || bad "python3-nautilus 미설치"
 
 # ---------------------------------------------------------------------------
-sec "10. xattr trusted 네임스페이스 (정책 저장)"
+sec "10. xattr user 네임스페이스 (정책 저장)"
+# 정책은 user.cafs.policy 에 저장된다.
+#   src/fuse_passthrough.c:384   lgetxattr(..., "user.cafs.policy", ...)
+#   src/backend/api_server.py:25 XATTR_KEY = "user.cafs.policy"
+# trusted.* 가 아니므로 sudo 는 불필요하다(API 서버도 sudo 없이 쓴다).
+# 대신 user.* 는 tmpfs 에서 커널 6.6 미만이면 지원되지 않으므로,
+# /tmp 가 아니라 실제 백업 디렉터리를 대상으로 검사해야 의미가 있다.
+BACKING_DIR="${CAAFS_ROOT_DIR:-/tmp/fuse_root}"
 if ! command -v setfattr >/dev/null; then
     bad "setfattr 없음 → sudo apt install attr"
 else
-    TF=$(mktemp)
-    if sudo setfattr -n trusted.caafs.probe -v 1 "$TF" 2>/dev/null; then
-        ok "trusted.* 쓰기 가능 (CAP_SYS_ADMIN 확보)"
-        sudo setfattr -x trusted.caafs.probe "$TF" 2>/dev/null
+    # 이 스크립트는 시스템 상태를 바꾸지 않는다 → 백업 디렉터리를 만들지 않고,
+    # 없으면 그 상위 디렉터리에서 대신 검사한다(대리 검사임을 WARN 으로 알림).
+    if [[ -d "$BACKING_DIR" ]]; then
+        PROBE_DIR="$BACKING_DIR"
     else
-        bad "trusted.* 쓰기 실패 — 파일시스템 xattr 지원 확인"
+        PROBE_DIR="$(dirname "$BACKING_DIR")"
+        warn "$BACKING_DIR 아직 없음(caafs_daemon 최초 실행 시 생성) → $PROBE_DIR 로 대리 검사"
     fi
-    echo "         (/tmp fstype: $(stat -f -c %T "$(dirname "$TF")") — 실제 대상 FS 기준 재확인 필요)"
-    rm -f "$TF"
+
+    PROBE_FS=$(stat -f -c %T "$PROBE_DIR" 2>/dev/null || echo unknown)
+    XPROBE="$PROBE_DIR/.caafs_xattr_probe.$$"
+
+    if : > "$XPROBE" 2>/dev/null; then
+        if setfattr -n user.cafs.policy -v probe "$XPROBE" 2>/dev/null; then
+            ok "user.cafs.policy 쓰기 가능 ($PROBE_DIR, fstype $PROBE_FS)"
+            setfattr -x user.cafs.policy "$XPROBE" 2>/dev/null
+        else
+            bad "user.* xattr 쓰기 실패 — $PROBE_DIR (fstype $PROBE_FS) 가 user 네임스페이스 미지원"
+            echo "         (tmpfs 는 커널 6.6+ 에서만 user.* 지원. 22.04 기본 커널은 5.15)"
+        fi
+        rm -f "$XPROBE"
+    else
+        bad "$PROBE_DIR 에 파일 생성 불가 — 경로/권한 확인"
+    fi
 fi
 
 # ---------------------------------------------------------------------------

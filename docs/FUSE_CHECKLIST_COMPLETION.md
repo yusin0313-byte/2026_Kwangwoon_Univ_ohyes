@@ -236,11 +236,11 @@ deny, read_only, auto_run, show
 - [ ] auto_close가 LibreOffice/Evince/Gedit 등 실제 시연 앱에서 대상 문서를 창 단위로 닫는지 확인한다. 시연 환경에 `wmctrl`이 설치되어 있는지 먼저 확인한다.
 - [x] ~~Wi-Fi/BT/process/network/device 조건이 붙은 auto_run의 기대 동작을 요구사항으로 확정한다.~~ 전 문맥 AND 평가로 구현·검증 완료.
 - [x] `show`를 같은 노드와 조상 노드의 제한 정책을 무효화하는 최우선 명시적 허용 예외로 확정했다.
-- [ ] 여러 정책이 동시에 일치할 때 현재의 첫 비허용 규칙 우선이 의도와 맞는지 확인한다. (미해결)
+- [x] ~~여러 정책이 동시에 일치할 때 현재의 첫 비허용 규칙 우선이 의도와 맞는지 확인한다.~~ **해결됨** — 작성 순서가 아니라 위험도 순위(`show` 4 > `deny`/`hide` 3 > `read_only` 2 > `auto_run` 1)로 고른다. `policy_severity()`(`src/fuse_passthrough.c:346`)와 `evaluate_policy_node()`(`:376`, 선택 로직 `:418-461`). 노드 간에는 `resolve_policy()`(`:482`)가 가장 가까운 노드를 우선한다.
 - [ ] CLI 설정기를 유지한다면 11필드 형식과 독립 `auto_close` 액션을 WEB/API와 통일한다. (미해결)
 - [ ] `/api/policies`가 직속 파일만 조회하는 현재 범위가 요구사항과 맞는지 확인한다. (미해결)
 - [ ] Ubuntu에서 한글 UI/로그 인코딩과 xattr 지원 파일시스템을 확인한다. (미해결)
-- [ ] 죽은 코드 `legacy_context_monitor_thread`(`src/external_app.py:333-370`) 삭제 여부를 결정한다. (신규)
+- [ ] 죽은 코드 `legacy_context_monitor_thread`(`src/external_app.py:347`) 삭제 여부를 결정한다. (미해결)
 
 ## 6. 남은 위험과 우선순위
 
@@ -250,7 +250,7 @@ deny, read_only, auto_run, show
 | ~~P0~~ **해결** | 자동실행이 시간 외 문맥을 무시 | `src/external_app.py:279-329`, 단위 테스트 통과 | 실제 문맥 변화(Wi-Fi 전환 등)로 시연 확인 권장 |
 | P1 | auto_close 안정성 | 창 추적 우선 종료로 개선(`4530a4d`), 단 `wmctrl` 미설치·창 특정 실패 시 여전히 `pkill -f` best-effort | 실제 발표 앱 1~2개로 종료 범위 확인, `wmctrl` 설치 여부 사전 점검 |
 | P1 | `show` 의미 | `POLICY_SHOW` override 구현 | 부모 제한을 무효화하는 명시적 허용으로 설명 |
-| P1 | 복수 정책 충돌 | 첫 비허용 평가 결과 즉시 반환 (변경 없음) | 데모 정책 순서를 고정하고 충돌 규칙을 문서에 명시 |
+| ~~P1~~ **해결** | 복수 정책 충돌 | 위험도 순위로 선택 — `policy_severity()`(`src/fuse_passthrough.c:346`), `evaluate_policy_node()`(`:418-461`). 노드 간에는 `resolve_policy()`(`:482`)가 가장 가까운 노드 우선 | 데모 시 우선순위 규칙(`show` > `deny` > `read_only` > `auto_run`)을 설명에 포함 |
 | P2 | CLI/WEB 스키마 불일치 | CLI 11필드, WEB/API 9/10필드 (변경 없음) | 발표 경로를 WEB 설정기로 한정하거나 CLI를 legacy로 표시 |
 | P2 | 정책 조회 비재귀 | `/api/policies`는 `os.listdir` 사용 (변경 없음) | 데모 대상 파일을 선택한 단일 폴더에 배치 |
 | P2 | 죽은 코드 잔존 | `legacy_context_monitor_thread`가 미사용 상태로 남음 | 실수 재연결 방지를 위해 삭제 권장 (기능 영향 없음) |

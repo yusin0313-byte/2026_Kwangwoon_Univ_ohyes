@@ -122,13 +122,19 @@ EOF
 #
 #  B-5. Python 의존성 — 루트 requirements.txt 에 백엔드(flask, flask-cors,
 #       posix-ipc)와 CLI(rich, inquirerpy) 몫이 모두 핀 버전으로 포함됨. 확인 완료.
-#       src/requirements.txt 는 존재 시 추가 설치(PROJECT_OVERVIEW 5.1 이 언급).
+#       src/requirements.txt 는 현재 저장소에 없음. 45행의 [[ -e ]] 가드로 건너뛴다.
+#       [출처: requirements.txt, Doc/claude/의존성_패키지_목록.md 2절]
 #
 #  B-6. make 기본 타깃이 context_aggregator / caafs_daemon 둘 다 생성.
-#       타깃 명시 불필요. [출처: PROJECT_OVERVIEW.md 5.2]
+#       타깃 명시 불필요. [출처: Makefile:30 `all: $(TARGET_CTX) $(TARGET_FUSE)`]
 #
-#  B-7. attr — setfattr / getfattr 제공. xattr trusted.* 네임스페이스에
-#       정책을 저장·확인하는 데 필요. 기본 설치에 없어 명시적으로 추가.
+#  B-7. attr — setfattr / getfattr 제공. 정책은 user.* 네임스페이스의
+#       user.cafs.policy 에 저장·확인한다(trusted.* 아님 → sudo 불필요).
+#       [출처: src/fuse_passthrough.c:384, src/backend/api_server.py:25]
+#       기본 설치에 없어 명시적으로 추가.
+#       주의: user.* 는 tmpfs 에서 커널 6.6+ 부터만 지원된다. 백업 경로
+#       /tmp/fuse_root 가 tmpfs 위에 있으면 22.04 기본 커널(5.15)에서 실패한다.
+#       CHECK.sh 10절이 실제 백업 디렉터리에서 이를 점검한다.
 #
 # [C] 미검증 / 실행 시 주의
 #

@@ -7,8 +7,9 @@
 이 저장소에서 작업할 때는 아래 규칙을 반드시 지킨다.
 
 1. **답변은 한국어로.** 코드 식별자, 명령어, 기술 용어(예: FUSE, xattr, semaphore)는 원문 그대로 사용해도 됨.
-2. **프로젝트 실행 명령은 직접 실행하지 않는다.** `make`, `npm run ...`, `python3 ...`, `./sulchi.sh`,
-   `Test2.sh`, `Detector_test.sh` 등 빌드/실행/테스트에 해당하는 명령은 제안만 하고 사용자가 직접 실행한다.
+2. **프로젝트 실행 명령은 직접 실행하지 않는다.** `make`, `npm run ...`, `python3 ...`, `SETUP.sh`,
+   `CHECK.sh`, `test.sh`, `Run_All.sh`, `Detector_test.sh` 등 빌드/설치/실행/테스트에 해당하는
+   명령은 제안만 하고 사용자가 직접 실행한다.
    파일 백업 등 보조 작업(`mkdir`, `cp`)에 한해 Bash 사용 가능.
 3. **git/GitHub 관련 명령어는 일체 사용하지 않는다.** `git status`/`diff`/`log`/`commit`/`push` 등 모두 금지.
    변경 이력 확인이 필요하면 파일 diff를 직접 비교하거나 사용자에게 요청한다.
@@ -41,6 +42,20 @@ CAAFS(Context-Aware Fuse File System)는 사용자의 실시간 문맥(연결된
 소스 코드 주석과 커밋 메시지 대부분이 한국어로 작성되어 있다. 광운대학교 팀 프로젝트다
 (README: `2026_Kwangwoon_Univ_ohyes`).
 
+## 환경 세팅 (신규 PC/VM에서 1회)
+
+```bash
+bash SETUP.sh    # Ubuntu 22.04 기준 apt/pip/npm 의존성 설치 + fuse.conf 설정 + 최초 빌드
+bash CHECK.sh    # 데모 직전 장치·환경 점검 (읽기 전용, 시스템 상태 변경 없음)
+```
+
+`SETUP.sh`는 `build-essential`, `pkg-config`, `libglib2.0-dev`, `libfuse3-dev`, `fuse3`,
+`libudev-dev`, `libncurses-dev`, `wmctrl`, `python3-tk`, `python3-nautilus`, `attr` 등을
+설치하고 Node 22 확인, `/etc/fuse.conf`의 `user_allow_other` 추가, Nautilus 확장 배치까지 한다.
+`CHECK.sh`는 빌드 산출물·필수 명령·`pkg-config` 모듈·FUSE·무선·BT·IPC 잔존물·포트·xattr 지원
+여부를 점검하고 PASS/WARN/FAIL로 요약한다. 동글과 유선 인터페이스명은 `CAAFS_DONGLE` /
+`CAAFS_WIRED_IF` 환경변수로 덮어쓸 수 있다.
+
 ## 빌드
 
 전체를 한 번에 빌드하는 최상위 빌드 시스템은 없다 — 컴포넌트별로 따로 빌드해야 한다.
@@ -54,8 +69,8 @@ make clean
 make -C detector
 make -C detector clean
 
-# 전체 빌드 확인만 수행(데몬, 감지기, 백엔드 문법, 프론트엔드)
-./sulchi.sh check
+# 전체 빌드 + 자동 테스트 확인(데몬, 감지기, C/Python 테스트, 프론트엔드)
+./test.sh check
 
 # 백엔드(Python, 빌드 단계 없음) — 문법 검사만
 python3 -m py_compile src/backend/api_server.py
@@ -66,25 +81,47 @@ cd src/frontend && npm install && npm run build
 
 빌드 의존성: `gio-2.0`, `fuse3`(libfuse3 대신 libfuse2가 설치된 경우 `Makefile` 상단 주석을 참고해
 `fuse`로 변경), `libudev`, `ncurses`. libfuse 3.16.2를 소스에서 빌드하는 방법은 `libfuse_설치.txt`,
-apt 패키지 목록은 `sulchi.sh`를 참고. Python 의존성은 `requirements.txt`(루트)와
-`src/requirements.txt`(백엔드/CLI가 공유 메모리를 읽는 데 필요한 `posix-ipc` 추가)로 나뉘어 있다.
+apt 패키지 목록은 `SETUP.sh:24-26`과 `Doc/claude/의존성_패키지_목록.md`를 참고.
+Python 의존성은 루트 `requirements.txt` 하나로 관리된다(`src/requirements.txt`는 존재하지 않음).
 
-자동화된 테스트는 없다(테스트 프레임워크나 CI가 구성되어 있지 않음). `Detector_test.sh` / `Test2.sh`는
-대화형으로 수동 실행하는 스크립트로(WiFi 자격증명 입력을 요구하고, 컴포넌트마다 gnome-terminal 창을
-띄우며, 실제 WiFi 동글이 필요함) — 비대화형으로 실행을 시도하지 말 것.
+## 테스트
+
+자동 테스트가 존재한다(CI는 없음). 루트 `Makefile`에 타겟이 정의되어 있다.
+
+```bash
+make test          # test-c + test-python 전부
+make test-c        # tests/c 의 C 테스트 (make -C tests/c test)
+make test-python   # python3 -m unittest discover -s tests -p 'test_*.py' -v
+./test.sh check    # 빌드 + 위 자동 테스트 + 프론트엔드 빌드까지 한 번에
+```
+
+- `tests/test_api_server.py` — 정책 직렬화, 파일 탐색, 정책 CRUD, 적용 정책 미리보기, 컨텍스트 API
+- `tests/test_external_app.py` — `auto_run` 등록/갱신, 문맥 매칭, `auto_close`, 컨텍스트 API 오류 처리
+- `tests/c/test_fuse_policy.c` — `policy_eval_line()`의 정책 문자열·문맥 판정
+- `tests/c/test_fuse_integration.c` — 실제 xattr 기반 폴더 상속과 변경 콜백 차단 로직
+- `tests/c/test_detectors.c` — 하드웨어 없이 검증 가능한 detector 순수 로직
+
+하드웨어가 필요한 확인은 `tests/manual/`(수동 체크리스트, `check_auto_run_scope.sh`)로 분리되어 있다.
+`Detector_test.sh` / `Run_All.sh`는 대화형으로 수동 실행하는 스크립트로(WiFi 자격증명 입력을 요구하고,
+컴포넌트마다 gnome-terminal 창을 띄우며, 실제 WiFi 동글이 필요함) — 비대화형으로 실행을 시도하지 말 것.
 
 ## 전체 스택 실행
 
-`sulchi.sh run`은 전체를 빌드한 뒤 각 컴포넌트를 별도 터미널(gnome-terminal 또는
+`./test.sh run`은 전체를 빌드한 뒤 각 컴포넌트를 별도 터미널(gnome-terminal 또는
 x-terminal-emulator)로 실행한다. 순서는 `context_aggregator` → `caafs_daemon`(FUSE 마운트, sudo 필요)
 → `src/backend/api_server.py` → 프론트엔드 dev 서버 → 감지기들이다. `/etc/fuse.conf`에
 `user_allow_other`가 있어야 한다. 환경변수: `CAAFS_MOUNT_DIR`(기본값 `/tmp/fuse_mount`),
 `PORT`(API, 기본값 5000), `FRONTEND_PORT`(기본값 5173).
 
-`Test2.sh`는 같은 실행 순서의 더 오래되고 하드웨어에 더 종속적인 버전이다 — 추가로 데모용 WiFi
-동글을 가짜 게이트웨이로 설정하고(인터페이스명 `wlx90de803214ba`가 하드코딩됨), 트래픽을 그쪽으로
-강제하기 위해 기본 NIC(`ens33`)를 비활성화하며, `wmctrl`로 창을 배치한다. 실행 전에 동글 인터페이스명을
-로컬 환경에 맞게 수정해야 한다.
+`./test.sh webui`는 GUI 터미널 없이 aggregator·FUSE·API·프론트엔드만 헤드리스로 띄운다(감지기와
+`external_app.py`는 제외 — 실제 하드웨어가 필요하므로 문맥이 비어 있는 것이 정상). `./test.sh stop`으로
+정리한다.
+
+`Run_All.sh`는 같은 실행 순서의 하드웨어 종속 데모 버전이다 — 추가로 데모용 WiFi 동글을 가짜
+게이트웨이로 설정하고(인터페이스명 `wlx90de803214ba`가 하드코딩됨), 트래픽을 그쪽으로 강제하기 위해
+기본 NIC(`ens33`)를 비활성화하며, `wmctrl`로 창을 배치한다. 실행 전에 동글 인터페이스명을 로컬 환경에
+맞게 수정해야 한다. `external_app.py`는 `../include/caafs_socket.h`를 상대경로로 읽으므로 반드시
+`src/` 안에서 실행해야 한다.
 
 `make_clean.sh`는 FUSE 마운트를 해제하고 빌드 산출물을 정리한다(현재 이 체크아웃에는 존재하지 않는
 `external_module/` 디렉토리도 대상에 포함되어 있는데, 이 단계는 실패해도 무해하게 넘어감).
@@ -108,12 +145,20 @@ x-terminal-emulator)로 실행한다. 순서는 `context_aggregator` → `caafs_
   `DGRAM_Event`로 만들어 aggregator 소켓에 `sendto()`한다. `process_detector`는 의도적으로 권한 없이
   실행된다 — `/proc/PID/exe`를 읽기 때문에 현재 사용자가 소유한 프로세스만 볼 수 있으며, root 데몬을
   보려면 sudo로 실행하도록 바꿔야 한다.
-- **`src/fuse_passthrough.c`** → 바이너리 `caafs_daemon`. 실제 백업 디렉토리(`rootdir = "/tmp/fuse_root"`,
-  하드코딩됨) 위에 마운트되는 FUSE3 passthrough 파일시스템. aggregator가 소유한 공유 메모리 세그먼트에
-  읽기 전용으로 붙는다. `readdir`/`open`/`write`가 호출될 때마다 대상 파일의 `user.cafs.policy` xattr을
-  읽어 현재 공유 메모리 문맥과 대조 평가하고, 다음 중 하나를 반환한다: 허용(0), 목록에서 숨김(1),
-  접근 거부(`-EACCES`, 2), 읽기 전용 강제(3, `O_RDONLY`가 아닌 열기/쓰기를 차단). 거부되거나 읽기 전용
-  제한에 걸린 접근은 Unix 데이터그램 소켓(`EXT_SOCK_PATH`, `/tmp/caafs_ext_sock`)을 통해
+- **`src/fuse_passthrough.c`** → 바이너리 `caafs_daemon`(`src/policy_eval.c`와 함께 링크됨). 실제 백업
+  디렉토리(`rootdir = "/tmp/fuse_root"`, 하드코딩됨) 위에 마운트되는 FUSE3 passthrough 파일시스템.
+  aggregator가 소유한 공유 메모리 세그먼트에 읽기 전용으로 붙는다. `readdir`/`open`/`write` 등이
+  호출될 때마다 대상 파일의 `user.cafs.policy` xattr을 읽어 현재 공유 메모리 문맥과 대조 평가한다.
+  평가는 두 단계다:
+  - `evaluate_policy_node()` — 한 노드(파일/폴더)에 등록된 여러 정책 줄을 평가하고
+    `policy_severity()` 순위(`show` 4 > `deny`/`hide` 3 > `read_only` 2 > `auto_run` 1)로 하나를 고른다.
+  - `resolve_policy()` — 대상 경로 → 부모 → 루트 순으로 올라가며 가장 가까운 유효 정책을 찾는다
+    (폴더 정책 상속). `show`/`auto_run`은 차단 상태가 아니므로 자식의 그 정책만으로 부모의
+    `deny`/`read_only` 상속이 취소되지는 않는다.
+
+  결과 코드는 `include/policy_eval.h`의 `enum PolicyStatus`다: `POLICY_ALLOW`(0), `POLICY_HIDE`(1),
+  `POLICY_DENY`(2), `POLICY_READ_ONLY`(3), `POLICY_DENY_HIDE`(4), `POLICY_SHOW`(5),
+  `POLICY_AUTO_RUN`(6). 거부되거나 읽기 전용 제한에 걸린 접근은 Unix 데이터그램 소켓(`EXT_SOCK_PATH`, `/tmp/caafs_ext_sock`)을 통해
   `src/external_app.py`로도 전달되어 데스크톱 팝업을 띄우며, 공유 메모리 문맥이 바뀔 때마다
   `/tmp/caafs.sock`으로 `"r"` 데이터그램을 보내 `caafs_refresh.py`(Nautilus 확장)가 파일 관리자 창을
   자동 새로고침하게 만든다.
@@ -127,8 +172,9 @@ x-terminal-emulator)로 실행한다. 순서는 `context_aggregator` → `caafs_
 - **`policy-manager/Policy_CLI/cli_configurator.py`** → 독립 실행되는 터미널(rich/InquirerPy) 정책
   편집기. `Context` 구조체를 자체적으로, 더 오래된 `ctypes` 버전으로 미러링하고 있다 — **현재
   `connected_bt` 필드가 빠져 있고 `process`/`connected_Wifi` 순서도
-  `caafs_struct.h`/`api_server.py`와 다르다**는 점에 주의. 구조체 레이아웃의 또 다른 근거로 삼지 말고
-  구식/미동기화된 클라이언트로 취급할 것.
+  `caafs_struct.h`/`api_server.py`와 다르다**는 점에 주의. 정책 쪽도 `auto_close`를 독립 액션으로
+  제공하고 11필드 문자열을 생성해 WEB/API의 4액션·9/10필드 형식과 어긋난다. 구조체 레이아웃이나 정책
+  포맷의 근거로 삼지 말고 구식/미동기화된 클라이언트로 취급할 것.
 - **`caafs_refresh.py`** → GNOME 파일(Nautilus) 파이썬 확장. `/tmp/caafs.sock`을 감시하다가 FUSE
   데몬으로부터 알림을 받으면 마운트 URI 하위에서 열려 있는 창에 `reload` 액션을 발생시킨다.
 
@@ -144,27 +190,48 @@ x-terminal-emulator)로 실행한다. 순서는 `context_aggregator` → `caafs_
   FUSE 데몬의 외부 팝업용 소켓(`EXT_SOCK_PATH`)을 정의한다.
 - **`include/shm_context.h`**는 `SHM_NAME`/`SEM_NAME`을 정의하며, aggregator(writer),
   `caafs_daemon`(reader), `api_server.py`(reader), `cli_configurator.py`(reader)가 동일하게 사용한다.
-- **`include/action_event.h`**는 `ActionEvent`/`ActionType`을 정의하며, 현재는 C 쪽에서만 사용된다.
+- **`include/policy_eval.h`**는 `enum PolicyStatus`와 `policy_eval_line()`을 선언한다. 구현은
+  `src/policy_eval.c`에 있고 `caafs_daemon`과 `tests/c/test_fuse_policy.c`가 함께 사용한다.
+- **`include/action_event.h`**는 `ActionEvent`/`ActionType`을 정의하지만 **현재 어느 소스에서도
+  include하지 않는다**(미사용 헤더).
 
 ### 정책 포맷 (`user.cafs.policy` xattr)
 
-파이프(`|`)로 구분되며, 개별 백업 파일에 줄바꿈으로 구분된 규칙 한 줄씩 설정된다:
+파이프(`|`)로 구분되며, 개별 백업 파일에 줄바꿈으로 구분된 규칙 한 줄씩 설정된다. **현재 정식
+포맷은 9필드(옵션 포함 시 10필드)다** — `api_server.py`의 `format_policy_string()`이 항상 이 형태로
+직렬화한다:
 
 ```
-rule_id|start_hour[,start...]|end_hour[,end...]|wifi_bssid[,...]|bt_mac[,...]|[process_path[,...]|]action[|auto_close]
+rule_id|start|end|wifi|bt|process|network|device|action[|option]
 ```
 
-- 필드 6개 = 프로세스 조건 없음(`process`는 `X`로 간주); 필드 7개 = 프로세스 조건 포함; 8번째 필드
-  (`true`/`false`)는 `auto_close`이며 `action=auto_run`일 때만 의미가 있다(FUSE 데몬이 아니라
-  `external_app.py`의 `ContextRegistry`가 해석함).
-- 어느 조건 필드든 `X`(또는 빈 값)이면 "제약 없음" / 항상 매칭됨을 뜻한다.
+| 필드 | 의미 | 값 예시 |
+|---|---|---|
+| `start` / `end` | 시(hour) 범위, 쉼표로 여러 구간 | `9,13` / `12,18` |
+| `wifi` | 주변 WiFi BSSID 목록 | `aa:bb:cc:dd:ee:ff` |
+| `bt` | 주변 블루투스 MAC 목록 | `11:22:33:44:55:66` |
+| `process` | 실행 중 프로세스 경로 목록 | `/usr/bin/chrome` |
+| `network` | 접두어 있는 네트워크 조건 | `gw:<mac>`, `subnet:<cidr>`, `vpn:on`/`vpn:off`, `connected_wifi:<bssid>` |
+| `device` | 연결 장치 조건 | `device:<subsystem>:<model>:<serial>:<name>` |
+| `action` | `deny` / `read_only` / `auto_run` / `show` | — |
+| `option` | `true`/`false`. `deny`면 `hide`, `auto_run`이면 `auto_close` | — |
+
+- **공식 액션은 4가지**(`api_server.py`의 `VALID_ACTIONS`): `deny`, `read_only`, `auto_run`, `show`.
+  `hide`와 `auto_close`는 독립 액션이 아니라 10번째 `option` 필드로 표현되는 옵션이다. 예전 액션
+  문자열 `hide`는 `deny` + `hide=true`로 해석된다.
+- `show`는 명시적 허용이며, 부모 폴더의 제한 상속을 현재 노드에서 끊는 override 역할을 한다.
+- 어느 조건 필드든 `X`(또는 빈 값)이면 "제약 없음" / 항상 매칭됨을 뜻한다. 조건들은 전부 **AND**로
+  결합된다.
 - 시간 범위는 넘어갈 수 있다: `start > end`이면 `hour >= start || hour <= end`로 매칭한다(밤을 넘기는
   범위).
-- `action`은 부분 문자열로 매칭된다(`hide`, `deny`, `read_only`, `auto_run`) — C
-  (`fuse_passthrough.c`의 `evaluate_policy_line`)와 Python(`api_server.py`의 `parse_policy_string`)
-  양쪽이 이 포맷을 각자 독립적으로 파싱하므로, 포맷을 바꾸면 둘 다 호환되게 맞춰야 한다.
-- 예전 4필드(`rule_id|start|end|action`) 포맷도 하위 호환을 위해 FUSE 데몬의 파서와
-  `external_app.py`에서 여전히 인식된다.
+- 하위 호환: 4 / 6 / 7 / 8필드 옛 포맷도 여전히 파싱된다. 7필드는 마지막 값이 `true`/`false`인지에
+  따라 `...|process|action` 인지 `...|action|option` 인지 구분한다.
+- 이 포맷은 **세 곳에서 각각 독립적으로 파싱된다** — C의 `src/policy_eval.c`
+  (`policy_eval_line()`, FUSE 데몬과 C 테스트가 공유), Python의 `api_server.py`
+  (`parse_policy_string()` / `format_policy_string()`), 그리고 `external_app.py`의
+  `ContextRegistry._parse_policy()`. 포맷을 바꾸면 셋 다 맞춰야 한다.
+- `auto_run` / `auto_close`는 FUSE 데몬이 아니라 `external_app.py`가 집행한다(마운트 경로를 주기적으로
+  재스캔 → 전 문맥 AND 평가 → `xdg-open`, 종료 시 `wmctrl`로 해당 창 우선 종료).
 
 ### IPC 요약
 
@@ -178,7 +245,7 @@ rule_id|start_hour[,start...]|end_hour[,end...]|wifi_bssid[,...]|bt_mac[,...]|[p
 
 ### 로그
 
-`sulchi.sh`로 실행하면 컴포넌트별 런타임 로그가 `log/*.log`에 남는다(`aggregator`, `api_server`,
-`bt_detector_dbus`, `dev_detector`, `frontend`, `fuse`, `gateway_detector`, `wifi_detector`).
+`./test.sh webui` / `./test.sh run`으로 실행하면 컴포넌트별 런타임 로그가 `.webui_test/logs/*.log`에
+남고(PID는 `.webui_test/pids/`), `Run_All.sh`는 로그 파일 대신 각 gnome-terminal 창에 직접 출력한다.
 `caafs_daemon`은 추가로 `fuse_passthrough.c`의 `write_log()`/`log_result()`를 통해 작업 디렉토리의
 `fuse_log.txt`에 시스템 콜 단위의 구조화된 로그를 남긴다.

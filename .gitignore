@@ -20,6 +20,9 @@ external_module/ext_helper
 
 /Claude/
 
+# Claude Code 개인 설정 (커밋하지 않음)
+.claude/settings.local.json
+
 /log/
 # Runtime logs
 *.log
