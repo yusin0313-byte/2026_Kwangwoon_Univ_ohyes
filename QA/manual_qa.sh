@@ -52,6 +52,29 @@ C_GREEN=$'\033[32m'; C_RED=$'\033[31m'; C_YELLOW=$'\033[33m'; C_CYAN=$'\033[36m'
 hr()  { printf '%s\n' "────────────────────────────────────────────────────────────"; }
 say() { printf '%s\n' "$*"; }
 
+# ---------------------------------------------------------------------------
+# 터미널 상태 보호
+# ---------------------------------------------------------------------------
+# context_aggregator 는 ncurses 를 쓰고, test.sh webui 는 그걸 `script` 로 띄운다.
+# 그 과정에서 **이 터미널의 설정이 망가진 채 복구되지 않는 일이 있다** —
+# echo 가 꺼져 입력한 글자가 안 보이고, ONLCR 이 꺼져 출력이 계단처럼 밀리며,
+# canonical 모드가 풀려 Enter 를 쳐도 read 가 안 받는다.
+#
+# 그래서 시작할 때 원래 설정을 저장해 두고, 사람에게 뭔가 물어보기 직전마다 되돌린다.
+TTY_STATE=""
+if [ -e /dev/tty ]; then
+    TTY_STATE="$(stty -g </dev/tty 2>/dev/null)"
+fi
+
+restore_tty() {
+    [ -e /dev/tty ] || return 0
+    if [ -n "$TTY_STATE" ]; then
+        stty "$TTY_STATE" </dev/tty 2>/dev/null
+    else
+        stty sane </dev/tty 2>/dev/null
+    fi
+}
+
 # 절 제목. 무엇을/왜/시간을 같이 보여줘 "이걸 왜 하는지"를 잊지 않게 한다.
 section() {
     local num="$1" title="$2" what="$3" why="$4" time="$5"
@@ -78,6 +101,7 @@ note() {
 
 # Enter 를 기다린다. 판정이 필요 없는 "확인만 하면 되는" 단계에 쓴다.
 pause() {
+    restore_tty                     # 남이 망가뜨린 터미널을 되돌린 뒤에 묻는다
     printf '%s  [Enter] 로 계속%s ' "$C_DIM" "$C_RESET"
     read -r _ </dev/tty
 }
@@ -92,6 +116,8 @@ record() {
 #   ask <절> <항목이름> <할 것> <통과 조건> [실패시 안내]
 ask() {
     local section_id="$1" name="$2" todo="$3" pass_cond="$4" on_fail="${5:-}"
+
+    restore_tty                     # 입력이 안 보이거나 Enter 가 안 먹는 걸 막는다
 
     printf '\n%s□ %s%s\n' "$C_BOLD" "$name" "$C_RESET"
     [ -n "$todo" ]      && printf '    할 것 : %s\n' "$todo"
@@ -206,6 +232,9 @@ show_fixtures() {
 # 정리 — 정상 종료든 Ctrl-C 든 반드시 돈다
 # ===========================================================================
 cleanup() {
+    # Ctrl+C 로 빠져나가도 터미널은 멀쩡한 상태로 돌려준다.
+    restore_tty
+
     # 마운트를 통해 지운다. 마운트가 이미 내려갔으면 백업 경로에서 직접 지운다.
     if [ -d "$WORK_MOUNT" ]; then
         rm -rf "$WORK_MOUNT" 2>/dev/null
@@ -338,6 +367,7 @@ else
     note "자동 검사가 실패했다" \
          "수동 확인을 계속해도 결과를 믿기 어렵다." \
          "QA/.last_report.md 를 먼저 해결하는 편이 낫다."
+    restore_tty
     printf '  그래도 계속하겠나? [y/N] '
     read -r go </dev/tty
     case "$go" in
@@ -367,17 +397,27 @@ if [ "$USE_STACK" -eq 1 ]; then
     else
         auto_result 2 "스택 기동" "FAIL" "test.sh webui 가 실패했다"
     fi
+    # webui 는 aggregator 를 script(의사 터미널)로 띄운다. 그 여파로 이 터미널이
+    # raw 모드로 남는 일이 있어 바로 되돌린다.
+    restore_tty
 else
     auto_result 2 "스택 기동" "SKIP" "--no-stack"
 fi
 
+WEBUI_LOGS="$REPO_ROOT/.webui_test/logs"
+
 say ""
 say "  Web UI : http://127.0.0.1:${FRONTEND_PORT}"
 say "  API    : http://127.0.0.1:${API_PORT}/api/context"
-say "  로그   : .webui_test/logs/"
+say "  마운트 : $MOUNT"
+say "  로그   : $WEBUI_LOGS/"
+say ""
+say "  로그는 저장소 안의 숨김 폴더다(앞에 점). 이렇게 보면 된다:"
+say "      ls $WEBUI_LOGS/"
+say "      tail -n +1 $WEBUI_LOGS/*.log     ← 4개 한꺼번에"
 
 ask 2 "4개 서비스가 전부 떴다" \
-    "터미널 출력과 .webui_test/logs/*.log 를 본다" \
+    "위 tail 명령으로 로그 4개를 본다" \
     "aggregator / FUSE / API / frontend 넷 다 기동, 로그에 에러 없음" \
     "어느 로그의 어느 줄인지 적어둔다" || true
 fi
@@ -504,6 +544,7 @@ if [ "$ABORTED" -eq 0 ]; then
     hr
     say "  §5 부터는 실물이 필요하다 — WiFi 동글 / 블루투스 기기 / USB 메모리"
     say ""
+    restore_tty
     printf '  하드웨어가 연결돼 있나?  %s[1]%s 예, 계속한다   %s[0]%s 아니오, 여기서 끝낸다 > ' \
         "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
     read -r hw </dev/tty

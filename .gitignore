@@ -31,8 +31,3 @@ fuse_log.txt
 
 # test.sh webui mode state (logs, pids)
 .webui_test/
-
-# QA 실행 산출물 (실행할 때마다 새로 생김 — 커밋 대상 아님)
-QA/.last_report.md
-QA/.last_manual_report.md
-QA/.artifacts/
