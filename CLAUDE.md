@@ -105,6 +105,39 @@ make test-python   # python3 -m unittest discover -s tests -p 'test_*.py' -v
 `Detector_test.sh` / `Run_All.sh`는 대화형으로 수동 실행하는 스크립트로(WiFi 자격증명 입력을 요구하고,
 컴포넌트마다 gnome-terminal 창을 띄우며, 실제 WiFi 동글이 필요함) — 비대화형으로 실행을 시도하지 말 것.
 
+### QA 체계 (`QA/`)
+
+`tests/`가 함수 단위를 보는 반면, `QA/`는 **실제로 FUSE를 마운트하고 문맥을 바꿔가며**
+정책이 동작하는지 확인한다. `tests/`를 대체하지 않고 그 위에 얹는다
+(`QA/run_qa.sh`가 내부에서 `make test`를 호출한다).
+
+```bash
+make qa            # 빌드 + 단위 테스트 + e2e 시나리오 → QA/.last_report.md
+make qa-e2e        # e2e 만
+make qa-list       # 테스트 대상 커버리지 요약
+make qa-manual     # 수동 QA 진행 도우미(대화형) → QA/.last_manual_report.md
+bash QA/e2e/02_wifi_deny_hide.sh --only 3    # 케이스 하나만 재현
+bash QA/manual_qa.sh --from 5                # 수동 QA 를 §5 부터
+```
+
+| 파일 | 역할 |
+|---|---|
+| `QA/테스트_매트릭스.md` | 모듈·기능 89개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
+| `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
+| `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다 |
+| `QA/tools/qa_lib.sh` | e2e 공통 함수(마운트·assert·집계) |
+| `QA/e2e/01~07_*.sh` | 시나리오별 자동 검증 |
+
+주의사항:
+
+- **`context_aggregator`와 `fake_context.py`를 동시에 띄우면 안 된다.** 둘 다 공유 메모리
+  writer라 서로 덮어쓴다. `run_qa.sh`가 사전 점검에서 막는다.
+- e2e는 `sudo` 없이 데몬을 띄운다(사용자 권한이면 `allow_other`가 불필요). 마운트 지점은
+  `mktemp -d`, 백업은 `/tmp/fuse_root/.qa_<PID>/` 하위만 쓰고 `trap`으로 항상 정리한다.
+- 알려진 결함(F-1 등)은 `qa_known_fail` 래퍼로 감싸 **KNOWN-FAIL로 집계**한다. 종료 코드에
+  영향을 주지 않으며, 누가 고치면 `★ FIXED`로 알려준다. **`FAIL 0`이면 통과다.**
+
 ## 전체 스택 실행
 
 `./test.sh run`은 전체를 빌드한 뒤 각 컴포넌트를 별도 터미널(gnome-terminal 또는

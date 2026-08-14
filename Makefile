@@ -25,7 +25,7 @@ TARGET_FUSE := caafs_daemon
 
 # =====================================================================
 
-.PHONY: all clean test test-c test-python
+.PHONY: all clean test test-c test-python qa qa-e2e qa-list qa-manual
 
 all: $(TARGET_CTX) $(TARGET_FUSE)
 
@@ -53,3 +53,26 @@ test-python:
 	python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 test: all test-c test-python
+
+# =====================================================================
+# QA — 실제로 FUSE 를 마운트해 정책 동작까지 확인한다.
+# 단위 테스트(test)와 달리 caafs_daemon 을 띄우므로 시간이 더 걸린다.
+# 자세한 내용은 QA/README.md
+# =====================================================================
+
+# 빌드 + 단위 테스트 + e2e 시나리오. 결과는 QA/.last_report.md 에도 남는다.
+qa:
+	bash QA/run_qa.sh
+
+# e2e 시나리오만 (빌드·단위 테스트 생략)
+qa-e2e:
+	bash QA/run_qa.sh e2e
+
+# 테스트 대상 커버리지 요약
+qa-list:
+	bash QA/run_qa.sh --list
+
+# 수동 QA 진행 도우미. 자동으로 되는 건 스크립트가 하고 사람은 판정만 한다.
+# 대화형이라 반드시 사람이 직접 실행해야 한다.  결과는 QA/.last_manual_report.md
+qa-manual:
+	bash QA/manual_qa.sh
