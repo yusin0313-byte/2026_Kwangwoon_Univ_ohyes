@@ -96,6 +96,7 @@ void print_context(Context *ctx)
 /*=========================== LOGGING =================================*/
 
 static const char *rootdir = "/tmp/fuse_root";
+#define POLICY_XATTR_NAME "user.cafs.policy"
 
 static void make_fullpath(char fullpath[PATH_MAX], const char *path)
 {
@@ -215,21 +216,15 @@ static void shm_attach(void)
     close(fd_shm);
 }
 
-static Context *shm_read(void)
+static int shm_snapshot(Context *out_context)
 {
-    if (shm_context == NULL || shm_sema == NULL) {
-        return NULL;
+    if (out_context == NULL || shm_context == NULL || shm_sema == NULL) {
+        return -1;
     }
-
-    /*
-     * 현재 구조에서는 공유 메모리 주소 자체를 반환한다.
-     * 호출 이후 다른 프로세스가 값을 바꿀 수 있다는 점은 주의해야 한다.
-     */
-    sem_wait(shm_sema);
-    Context *temp_context = shm_context;
-    sem_post(shm_sema);
-
-    return temp_context;
+    if (sem_wait(shm_sema) == -1) return -1;
+    memcpy(out_context, shm_context, sizeof(Context));
+    if (sem_post(shm_sema) == -1) return -1;
+    return 0;
 }
 
 static int notify_external(const char *opcode, const char *path)
@@ -271,11 +266,11 @@ static void *ctx_watch(void *arg)
     memset(&prev, 0, sizeof(prev));
 
     while (1) {
-        Context *current = shm_read();
+        Context current;
 
-        if (current != NULL) {
-            if (memcmp(current, &prev, sizeof(Context)) != 0) {
-                prev = *current;
+        if (shm_snapshot(&current) == 0) {
+            if (memcmp(&current, &prev, sizeof(Context)) != 0) {
+                prev = current;
 
                 write_log("[FUSE] Context changed. Sending refresh signal.");
 
@@ -347,11 +342,12 @@ static int policy_severity(int status)
 {
     switch (status) {
         case POLICY_SHOW:
+            return 5;
+
+        case POLICY_DENY_HIDE:
             return 4;
 
         case POLICY_DENY:
-        case POLICY_DENY_HIDE:
-        case POLICY_HIDE:
             return 3;
 
         case POLICY_READ_ONLY:
@@ -378,24 +374,31 @@ static int evaluate_policy_node(const char *path, char *out_action)
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    char policy_buf[4096];
+    errno = 0;
+    ssize_t policy_size = lgetxattr(fullpath, POLICY_XATTR_NAME, NULL, 0);
+    if (policy_size < 0) {
+        if (errno == ENODATA || errno == ENOTSUP) return POLICY_ALLOW;
+        write_log("[POLICY_NODE] xattr size lookup failed path=%s errno=%d msg=%s",
+                  path, errno, strerror(errno));
+        return POLICY_DENY;
+    }
+    if (policy_size == 0) return POLICY_ALLOW;
 
-    ssize_t result = lgetxattr(fullpath,
-                               "user.cafs.policy",
-                               policy_buf,
-                               sizeof(policy_buf) - 1);
-
-    if (result <= 0) {
-        return POLICY_ALLOW;
+    char *policy_buf = malloc((size_t)policy_size + 1);
+    if (policy_buf == NULL) {
+        write_log("[POLICY_NODE] allocation failed path=%s", path);
+        return POLICY_DENY;
     }
 
+    ssize_t result = lgetxattr(fullpath, POLICY_XATTR_NAME,
+                               policy_buf, (size_t)policy_size);
+    if (result < 0) {
+        write_log("[POLICY_NODE] xattr read failed path=%s errno=%d msg=%s",
+                  path, errno, strerror(errno));
+        free(policy_buf);
+        return POLICY_DENY;
+    }
     policy_buf[result] = '\0';
-
-    char raw_policy[4096];
-    snprintf(raw_policy,
-             sizeof(raw_policy),
-             "%s",
-             policy_buf);
 
     int current_hour = get_current_hour();
 
@@ -403,23 +406,27 @@ static int evaluate_policy_node(const char *path, char *out_action)
         write_log("[POLICY_NODE] time lookup failed path=%s",
                   path);
 
-        /*
-         * 현재 구현은 시간 조회에 실패하면
-         * 해당 노드의 정책 전체를 적용하지 않는다.
-         */
-        return POLICY_ALLOW;
+        /* 시간 조건이 없는 규칙은 계속 평가한다. */
     }
 
     write_log("[POLICY_NODE] path=%s hour=%d raw_xattr=%s",
               path,
               current_hour,
-              raw_policy);
+              policy_buf);
 
     int best_status = POLICY_ALLOW;
     int best_rank = 0;
 
     char best_action[64];
     memset(best_action, 0, sizeof(best_action));
+
+    Context context_snapshot;
+    const Context *context = NULL;
+    if (shm_snapshot(&context_snapshot) == 0) {
+        context = &context_snapshot;
+    } else {
+        write_log("[POLICY_NODE] context snapshot failed path=%s", path);
+    }
 
     char *line_saveptr = NULL;
     char *line = strtok_r(policy_buf,
@@ -432,8 +439,6 @@ static int evaluate_policy_node(const char *path, char *out_action)
         if (line[0] != '\0') {
             char local_action[64];
             memset(local_action, 0, sizeof(local_action));
-
-            Context *context = shm_read();
 
             int status = policy_eval_line(line,
                                           current_hour,
@@ -472,6 +477,7 @@ static int evaluate_policy_node(const char *path, char *out_action)
                   best_action);
     }
 
+    free(policy_buf);
     return best_status;
 }
 
@@ -498,6 +504,10 @@ static int resolve_policy(const char *path,
         *matched_at_self = false;
     }
 
+    int fallback_status = POLICY_ALLOW;
+    char fallback_action[64] = {0};
+    bool fallback_at_self = false;
+
     for (int depth = 0; depth < 1024; depth++) {
         char local_action[64];
         memset(local_action, 0, sizeof(local_action));
@@ -505,7 +515,10 @@ static int resolve_policy(const char *path,
         int status = evaluate_policy_node(current_path,
                                           local_action);
 
-        if (status != POLICY_ALLOW) {
+        if (status == POLICY_SHOW ||
+            status == POLICY_DENY ||
+            status == POLICY_DENY_HIDE ||
+            status == POLICY_HIDE) {
             snprintf(out_action,
                      64,
                      "%s",
@@ -526,6 +539,14 @@ static int resolve_policy(const char *path,
             return status;
         }
 
+        /* 부가 정책은 부모의 접근 차단을 해제하지 않는다. */
+        if ((status == POLICY_READ_ONLY || status == POLICY_AUTO_RUN) &&
+            fallback_status == POLICY_ALLOW) {
+            fallback_status = status;
+            fallback_at_self = (depth == 0);
+            snprintf(fallback_action, sizeof(fallback_action), "%s", local_action);
+        }
+
         if (strcmp(current_path, "/") == 0) {
             break;
         }
@@ -543,8 +564,15 @@ static int resolve_policy(const char *path,
         }
     }
 
-    write_log("[POLICY_RESOLVE] target=%s matched=none status=0",
-              path);
+    if (fallback_status != POLICY_ALLOW) {
+        snprintf(out_action, 64, "%s", fallback_action);
+        if (matched_at_self != NULL) *matched_at_self = fallback_at_self;
+        write_log("[POLICY_RESOLVE] target=%s matched=fallback status=%d action=%s",
+                  path, fallback_status, fallback_action);
+        return fallback_status;
+    }
+
+    write_log("[POLICY_RESOLVE] target=%s matched=none status=0", path);
 
     return POLICY_ALLOW;
 }
@@ -705,9 +733,21 @@ static int caf_getattr(const char *path,
 
     if (result == -1) {
         result = -errno;
-    } else {
-        result = 0;
+        log_result("getattr", path, result);
+        return result;
     }
+
+    char action[64] = {0};
+    bool matched_at_self = false;
+    int status = resolve_policy(path, action, &matched_at_self);
+    bool hidden = (status == POLICY_HIDE || status == POLICY_DENY_HIDE) &&
+                  !(S_ISDIR(stbuf->st_mode) && matched_at_self);
+    if (hidden) {
+        write_log("[HIDE] op=getattr path=%s", path);
+        return -ENOENT;
+    }
+
+    result = 0;
 
     log_result("getattr", path, result);
 
@@ -718,6 +758,15 @@ static int caf_opendir(const char *path,
                        struct fuse_file_info *fi)
 {
     (void)fi;
+
+    char action[64] = {0};
+    bool matched_at_self = false;
+    int status = resolve_policy(path, action, &matched_at_self);
+    if ((status == POLICY_HIDE || status == POLICY_DENY_HIDE) &&
+        !matched_at_self) {
+        write_log("[HIDE] op=opendir path=%s", path);
+        return -ENOENT;
+    }
 
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
@@ -852,12 +901,12 @@ static int caf_readdir(const char *path,
 
     closedir(directory);
 
-    Context *current_context = shm_read();
+    Context current_context;
 
     fprintf(stdout, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
 
-    if (current_context != NULL) {
-        print_context(current_context);
+    if (shm_snapshot(&current_context) == 0) {
+        print_context(&current_context);
     }
 
     fprintf(stdout, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
@@ -1120,6 +1169,16 @@ static int caf_read(const char *path,
                     off_t offset,
                     struct fuse_file_info *fi)
 {
+    char action[64] = {0};
+    int policy_status = resolve_policy(path, action, NULL);
+    if (policy_status == POLICY_DENY ||
+        policy_status == POLICY_DENY_HIDE) {
+        write_log("[BLOCK] op=read path=%s status=%d action=%s",
+                  path, policy_status, action);
+        notify_external("DENY_ACCESS", path);
+        return -EACCES;
+    }
+
     int fd = (int)fi->fh;
 
     ssize_t result = pread(fd,
@@ -1354,6 +1413,14 @@ static int caf_setxattr(const char *path,
                         size_t size,
                         int flags)
 {
+    if (strcmp(name, POLICY_XATTR_NAME) == 0) {
+        write_log("[BLOCK] Policy xattr modification through mount path=%s", path);
+        return -EACCES;
+    }
+
+    int block_result = check_modification_policy("setxattr", path);
+    if (block_result != 0) return block_result;
+
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
@@ -1430,6 +1497,14 @@ static int caf_listxattr(const char *path,
 static int caf_removexattr(const char *path,
                            const char *name)
 {
+    if (strcmp(name, POLICY_XATTR_NAME) == 0) {
+        write_log("[BLOCK] Policy xattr removal through mount path=%s", path);
+        return -EACCES;
+    }
+
+    int block_result = check_modification_policy("removexattr", path);
+    if (block_result != 0) return block_result;
+
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
