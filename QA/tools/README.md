@@ -64,6 +64,14 @@ python3 QA/tools/fake_context.py --unlink
 | `--vpn on\|off` | `network` 의 `vpn:on` / `vpn:off` |
 | `--device <sub>:<model>:<serial>:<name>[,...]` | `device` |
 
+세부 조정용 옵션이 셋 더 있다. 평소에는 쓸 일이 없다.
+
+| 옵션 | 기본값 | 쓰는 때 |
+|---|---|---|
+| `--wifi-signal <int>` | `-40` | 신호 세기를 바꿔볼 때. **0 은 거부된다** (아래 주의 3) |
+| `--bt-rssi <int>` | `-35` | 〃 |
+| `--force` | — | `context_aggregator` 가 떠 있어도 강행 (권장하지 않음) |
+
 `--device`의 인자 형식은 **정책 문자열과 같은 순서**다.
 
 ```

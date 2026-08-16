@@ -6,8 +6,10 @@ cleanup() {
     echo ""
     echo "[cleanup] 종료 처리 중..."
 
-    # 1. FUSE 언마운트 (root로 마운트했으므로 sudo)
-    sudo umount "$MOUNT" 2>/dev/null
+    # 1. FUSE 언마운트
+    # 사용자 권한으로 마운트하므로 fusermount3 만으로 내려간다.
+    # sudo 는 예전(root 마운트) 잔존물 대비용 폴백이다.
+    fusermount3 -u "$MOUNT" 2>/dev/null || sudo umount "$MOUNT" 2>/dev/null
 
     # 2. 감지기·aggregator 프로세스 종료
     sudo pkill -f context_aggregator 2>/dev/null
@@ -64,8 +66,11 @@ ip route show default         # 동글만 남았는지 확인용 출력
 # === 수집기 및 FUSE 실행 ================================================================================================
 gnome-terminal --window --zoom=0.7 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; echo '[종료됨] Enter로 창 닫기'; read" &
 
-gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make caafs_daemon && sudo ./caafs_daemon $MOUNT -f -s -d -o allow_other; echo '[종료됨] Enter로 창 닫기'; read" &
-read -p "fuse 비밀번호 입력 완료 후 Enter..."
+# sudo 없이 띄운다 — root 로 띄우면 /tmp/fuse_root 의 파일이 root 소유가 되어
+# 일반 사용자로 도는 api_server 가 정책(xattr)을 못 쓴다.
+# 자세한 내용은 트러블슈팅/2026-08-16_웹UI_정책저장_500.md
+gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make caafs_daemon && ./caafs_daemon $MOUNT -f -s -d -o allow_other; echo '[종료됨] Enter로 창 닫기'; read" &
+read -p "fuse 창이 뜨고 마운트가 올라온 뒤 Enter..."
 
 
 # === 감지기 실행 ================================================================================================

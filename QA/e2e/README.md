@@ -16,7 +16,8 @@ pkill context_aggregator                        # 떠 있으면 문맥이 덮어
 ```bash
 bash QA/e2e/02_wifi_deny_hide.sh                # 하나만
 bash QA/e2e/02_wifi_deny_hide.sh --only 3       # 그 안의 케이스 3만
-for f in QA/e2e/*.sh; do bash "$f"; done        # 전부 (Phase 4의 run_qa.sh 가 대신할 예정)
+bash QA/run_qa.sh e2e                           # 전부 (집계·리포트까지 해 준다)
+for f in QA/e2e/*.sh; do bash "$f"; done        # 전부, 집계 없이 날것으로
 ```
 
 `sudo`는 필요 없다. 데몬을 사용자 권한으로 띄우므로 `allow_other`도 필요 없다.
@@ -82,9 +83,12 @@ for f in QA/e2e/*.sh; do bash "$f"; done        # 전부 (Phase 4의 run_qa.sh �
 
 ```
 마운트 지점   mktemp -d /tmp/caafs_qa_mount_XXXXXX   매 실행 새로, 끝나면 제거
-백업 경로     /tmp/fuse_root                         고정 (소스 수정 안 함)
+백업 경로     /tmp/fuse_root                         소스의 rootdir 과 같아야 한다
 작업 범위     /tmp/fuse_root/.qa_<PID>/              ← 여기서만 만들고 지운다
 ```
+
+백업 경로는 `CAAFS_ROOT_DIR` 로 바꿀 수 있다(`qa_lib.sh:29`). 다만 **소스에 하드코딩된
+`fuse_passthrough.c` 의 `rootdir` 과 같은 값이어야** 데몬이 같은 곳을 본다.
 
 - `/tmp/fuse_root` 아래의 **다른 파일은 읽지도 쓰지도 않는다.**
 - `trap ... EXIT INT TERM`으로 정상·비정상 종료 모두 언마운트하고 작업 폴더를 지운다.
@@ -128,5 +132,6 @@ fi
 qa_report
 ```
 
-쓸 수 있는 함수는 `QA/tools/qa_lib.sh` 상단 주석에 정리돼 있다.
+쓸 수 있는 함수는 `QA/tools/qa_lib.sh` 의 "단언(assert)" 절(`qa_lib.sh:346` 이하)에 있다.
+준비용 함수(`qa_mkdir`/`qa_mkfile`/`qa_set_policy`)는 그 위 "파일 · 정책 준비" 절이다.
 **추가했으면 `QA/테스트_매트릭스.md`의 상태도 갱신한다.**

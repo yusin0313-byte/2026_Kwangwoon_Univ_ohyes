@@ -11,6 +11,11 @@
 #   bash QA/manual_qa.sh --from 5     §5 부터 (스택을 이미 띄워둔 경우)
 #   bash QA/manual_qa.sh --no-stack   test.sh webui 를 건드리지 않음
 #
+# 도중에 그만둘 때
+#   Ctrl-C 로 언제든 나가도 된다. 만든 파일을 지우고, 이 스크립트가 띄운 스택도
+#   test.sh stop 으로 내린 뒤 종료한다. 사용자가 직접 띄운 스택(--no-stack, --from 5)은
+#   건드리지 않는다.
+#
 # 정본은 QA/수동_체크리스트.md 다. 이 스크립트는 그 문서를 순서대로 진행시켜 줄 뿐이다.
 #
 # set -e 를 쓰지 않는 이유
@@ -30,7 +35,13 @@ API_PORT="${PORT:-5000}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 
 # 이 실행이 만든 것만 지우려고 PID 로 이름을 구분한다.
-WORKNAME=".manual_qa_$$"
+#
+# ⚠ 이름 앞에 점을 붙이면 안 된다.
+#   api_server.py:350 의 파일 브라우저(GET /api/files)가
+#   `if not entry_name.startswith(".")` 로 숨김 항목을 걸러낸다.
+#   점을 붙이면 웹 UI 에서 대상 파일을 고를 수 없어 §3 을 할 수 없다.
+#   (e2e 는 셸로만 접근하므로 qa_lib.sh 쪽은 `.qa_$$` 로 숨겨도 무방하다)
+WORKNAME="QA_수동테스트_$$"
 WORK_BACKING="$BACKING/$WORKNAME"     # 정책(xattr)은 백업 실경로에 건다
 WORK_MOUNT="$MOUNT/$WORKNAME"         # 파일 생성/조회는 마운트를 통해 한다
 
@@ -101,6 +112,7 @@ note() {
 
 # Enter 를 기다린다. 판정이 필요 없는 "확인만 하면 되는" 단계에 쓴다.
 pause() {
+    [ "$ABORTED" -eq 1 ] && return 0      # 중단했으면 붙잡지 않는다
     restore_tty                     # 남이 망가뜨린 터미널을 되돌린 뒤에 묻는다
     printf '%s  [Enter] 로 계속%s ' "$C_DIM" "$C_RESET"
     read -r _ </dev/tty
@@ -116,6 +128,13 @@ record() {
 #   ask <절> <항목이름> <할 것> <통과 조건> [실패시 안내]
 ask() {
     local section_id="$1" name="$2" todo="$3" pass_cond="$4" on_fail="${5:-}"
+
+    # 이미 중단(q)했으면 아무것도 묻지 않고 조용히 빠진다.
+    #   호출부가 전부 `|| true` 로 감싸져 있어서 return 1 만으로는 중단이 전파되지 않는다.
+    #   (그렇다고 `|| true` 를 떼면 f/h/s 판정에서 set -e 없이도 흐름이 꼬인다)
+    #   그래서 "묻지 않는다"로 중단을 구현한다. 기록도 남기지 않는다 —
+    #   사람이 판정하지 않은 항목을 리포트에 넣으면 거짓말이 된다.
+    [ "$ABORTED" -eq 1 ] && return 0
 
     restore_tty                     # 입력이 안 보이거나 Enter 가 안 먹는 걸 막는다
 
@@ -139,7 +158,10 @@ ask() {
                  return 0 ;;
             h|H) record "$section_id" "$name" "HOLD"; return 0 ;;
             s|S) record "$section_id" "$name" "SKIP"; return 0 ;;
-            q|Q) ABORTED=1; return 1 ;;
+            q|Q) ABORTED=1
+                 printf '\n  %s중단한다. 여기까지의 결과로 리포트를 만든다.%s\n' \
+                     "$C_YELLOW" "$C_RESET"
+                 return 1 ;;
             *)   printf '    p / f / h / s / q 중 하나를 넣어라\n' ;;
         esac
     done
@@ -172,7 +194,7 @@ skip_section() {
 # 반드시 **마운트를 통해** 만든다. 그래야 FUSE 콜백(mkdir/create/write)이 실제로
 # 타고, fuse_log.txt 에도 기록이 남는다. (백업 경로에 직접 만들면 그게 안 된다)
 #
-#   QA_테스트/
+#   /tmp/fuse_mount/QA_수동테스트_<PID>/
 #   ├── 01_기본/          deny_대상.txt        ← 파일 deny 걸어볼 것
 #   │                     readonly_대상.txt    ← read_only 걸어볼 것
 #   ├── 02_폴더상속/      ← 이 폴더에 deny 를 건다
@@ -193,7 +215,9 @@ prepare_fixtures() {
         return 1
     fi
 
-    FIXTURE_ROOT="$WORK_MOUNT/QA_테스트"
+    # 작업 폴더 자체를 재료 루트로 쓴다. 한 단계 더 파면 웹 UI 에서
+    # 클릭을 한 번 더 해야 해서 번거롭기만 하다.
+    FIXTURE_ROOT="$WORK_MOUNT"
 
     mkdir -p "$FIXTURE_ROOT/01_기본"      2>/dev/null
     mkdir -p "$FIXTURE_ROOT/02_폴더상속"  2>/dev/null
@@ -231,19 +255,44 @@ show_fixtures() {
 # ===========================================================================
 # 정리 — 정상 종료든 Ctrl-C 든 반드시 돈다
 # ===========================================================================
+CLEANED=0             # cleanup 은 한 번만 돈다
+STACK_STARTED=0       # 이 스크립트가 test.sh webui 를 띄웠으면 1
+
 cleanup() {
+    [ "$CLEANED" -eq 1 ] && return 0
+    CLEANED=1
+
     # Ctrl+C 로 빠져나가도 터미널은 멀쩡한 상태로 돌려준다.
     restore_tty
 
-    # 마운트를 통해 지운다. 마운트가 이미 내려갔으면 백업 경로에서 직접 지운다.
+    # 만든 파일부터 지운다. 마운트가 살아 있을 때 해야 한다.
+    # 마운트가 이미 내려갔으면 백업 경로에서 직접 지운다.
     if [ -d "$WORK_MOUNT" ]; then
         rm -rf "$WORK_MOUNT" 2>/dev/null
     fi
     if [ -d "$WORK_BACKING" ]; then
         rm -rf "$WORK_BACKING" 2>/dev/null
     fi
+
+    # 우리가 띄운 스택이면 우리가 내린다.
+    # --no-stack 이나 --from 5 처럼 사용자가 직접 띄운 경우엔 건드리지 않는다.
+    if [ "$STACK_STARTED" -eq 1 ]; then
+        say "  스택을 내린다 (./test.sh stop)"
+        bash "$REPO_ROOT/test.sh" stop >/dev/null 2>&1
+    fi
 }
-trap cleanup EXIT INT TERM
+
+# Ctrl-C / kill 로 중단해도 정리하고 나간다.
+# INT 트랩은 핸들러가 끝나면 실행이 재개되므로 반드시 여기서 exit 해야 한다.
+on_interrupt() {
+    printf '\n'
+    say "  중단됨 — 만든 파일을 지우고 스택을 내린다."
+    cleanup
+    exit 130
+}
+
+trap cleanup EXIT
+trap on_interrupt INT TERM
 
 # ===========================================================================
 # 인자 처리
@@ -315,6 +364,10 @@ fi
 # CHECK.sh 도 xattr 을 보지만 마운트 쪽 경로를 본다. 여기서는 **정책이 실제로
 # 저장되는 백업 디렉터리**($BACKING)를 직접 시험한다. 둘은 다른 파일시스템일 수 있다.
 # 여기서 실패하면 정책 저장 자체가 통째로 안 된다.
+#
+# 단, 이건 "파일시스템이 xattr 을 지원하는가" 까지만 본다. 소유권 문제는 못 잡는다
+# (여기서 만든 파일은 이 스크립트 소유라 항상 성공한다). 소유권은 §2 의
+# "정책 쓰기 권한" 시험이 마운트를 통해 확인한다.
 mkdir -p "$BACKING" 2>/dev/null
 xattr_probe="$BACKING/.manual_qa_xattr_probe_$$"
 if : >"$xattr_probe" 2>/dev/null \
@@ -388,10 +441,10 @@ section 2 "기동" \
     "약 5분"
 
 if [ "$USE_STACK" -eq 1 ]; then
-    note "곧 sudo 비밀번호를 물어본다" \
-         "test.sh webui 가 FUSE 를 마운트하려면 sudo 가 필요하다." \
-         "스크립트가 대신 입력하지 않는다 — 직접 쳐야 한다."
     say "  ./test.sh webui 실행 중..."
+    # 성공이든 실패든 뭔가는 떴을 수 있으니, 시도한 시점부터 우리가 책임진다.
+    # 이제부터 Ctrl-C 로 나가도 cleanup 이 test.sh stop 까지 해준다.
+    STACK_STARTED=1
     if bash "$REPO_ROOT/test.sh" webui; then
         auto_result 2 "스택 기동" "PASS"
     else
@@ -402,6 +455,35 @@ if [ "$USE_STACK" -eq 1 ]; then
     restore_tty
 else
     auto_result 2 "스택 기동" "SKIP" "--no-stack"
+fi
+
+# --- 정책 쓰기 권한 시험 ------------------------------------------------------
+# §0 의 xattr 시험으로는 못 잡는 것이 있다.
+#
+# §0 은 백업 디렉터리에 파일을 **직접** 만들어 시험한다. 그 파일은 이 스크립트
+# 소유라 언제나 성공한다. 그런데 정작 정책이 걸릴 파일은 **마운트를 통해**
+# 만들어지고, 그건 데몬을 실행한 사용자 소유가 된다. 데몬을 sudo 로 띄우면
+# root 소유가 되어 일반 사용자로 도는 api_server 가 xattr 을 못 쓴다
+# (POST /api/policy 가 전부 500). 2026-08-16 에 §3 에서 이걸로 막혔다.
+#
+# 그래서 여기서는 실제와 같은 순서로 시험한다 — 마운트로 만들고, 백업 경로에 건다.
+if mountpoint -q "$MOUNT" 2>/dev/null; then
+    own_probe="정책쓰기시험_$$"
+    if : >"$MOUNT/$own_probe" 2>/dev/null; then
+        if setfattr -n user.cafs.policy -v "probe|X|X|X|X|X|X|X|deny" \
+                "$BACKING/$own_probe" 2>/dev/null; then
+            auto_result 2 "정책 쓰기 권한" "PASS" "마운트로 만든 파일에 정책을 걸 수 있다"
+        else
+            own_owner="$(stat -c '%U:%G' "$BACKING/$own_probe" 2>/dev/null)"
+            auto_result 2 "정책 쓰기 권한" "FAIL" \
+                "백업 파일 소유자가 ${own_owner:-확인불가} 다 — 데몬이 sudo 로 떴는지 확인. 트러블슈팅/2026-08-16_웹UI_정책저장_500.md"
+        fi
+        rm -f "$MOUNT/$own_probe" 2>/dev/null
+    else
+        auto_result 2 "정책 쓰기 권한" "SKIP" "마운트에 파일을 만들 수 없다"
+    fi
+else
+    auto_result 2 "정책 쓰기 권한" "SKIP" "$MOUNT 가 마운트돼 있지 않다"
 fi
 
 WEBUI_LOGS="$REPO_ROOT/.webui_test/logs"
@@ -432,7 +514,7 @@ section 3 "웹 UI" \
     "약 10분"
 
 if prepare_fixtures; then
-    auto_result 3 "테스트용 폴더·파일 준비" "PASS" "QA_테스트/ 6개 폴더"
+    auto_result 3 "테스트용 폴더·파일 준비" "PASS" "$WORKNAME/ 아래 6개 폴더"
     show_fixtures
 else
     auto_result 3 "테스트용 폴더·파일 준비" "SKIP" "$MOUNT 가 마운트돼 있지 않다"
@@ -443,10 +525,13 @@ say "  브라우저에서 http://127.0.0.1:${FRONTEND_PORT} 를 연다."
 ask 3 "대시보드가 로딩된다" \
     "위 주소 접속" "화면이 뜬다" || true
 
+# '실시간 문맥 대시보드' 의 ContextList 는 5개다 (App.jsx:418~).
+#   Wi-Fi / Bluetooth / Network / Devices / Processes
+# 위쪽 요약 숫자 카드는 5장이지만 그중 Policies 는 문맥이 아니라 정책 개수다.
 ask 3 "빈 문맥이 정상 표시된다" \
-    "문맥 카드 6종을 본다" \
-    "빈 상태로 정상 표시 (webui 모드는 감지기를 안 띄우므로 비어 있는 게 맞다)" \
-    "깨져 보이거나 에러가 나면 실패" || true
+    "'실시간 문맥 대시보드' 의 카드 5개를 본다 — Wi-Fi / Bluetooth / Network / Devices / Processes" \
+    "'감지된 ~가 없습니다' 안내 문구로 뜬다 (webui 모드는 감지기를 안 띄우므로 비어 있는 게 맞다)" \
+    "카드가 아예 안 그려지거나 undefined/NaN/에러 화면이면 실패. Processes 는 안 비어 있어도 정상" || true
 
 ask 3 "빈 목록 스캔에 에러가 없다" \
     "'정책 스캔 및 관리' → 폴더 선택 → 스캔" "목록이 비어도 에러가 안 난다" || true
@@ -505,7 +590,7 @@ if prepare_fixtures; then
     # 정책은 백업 경로에 건다 — 마운트를 통해 걸면 F-1(setxattr 무검사) 경로를 타서
     # 지금 확인하려는 것과 무관한 변수가 끼어든다.
     setfattr -n user.cafs.policy -v "r_log|X|X|X|X|X|X|X|deny" \
-        "$WORK_BACKING/QA_테스트/01_기본/deny_대상.txt" 2>/dev/null
+        "$WORK_BACKING/01_기본/deny_대상.txt" 2>/dev/null
 
     say ""
     say "  로그를 만들려고 몇 가지 조작을 한다:"
@@ -659,28 +744,23 @@ ask 5 "웹에서 만든 정책이 즉시 먹는다" \
 fi
 
 # ===========================================================================
-# §6. USB 차단 팝업 — 스크립트가 정책을 자동으로 만든다
+# §6. USB 문맥 → 정책 도달 — 스크립트가 정책을 자동으로 만든다
 # ===========================================================================
+#
+# 이 절의 목적은 하나다: **실물 USB 에서 온 device 문맥이 정책 판정까지 닿는가.**
+# 매트릭스 K1 의 device 축이고, §5-3(WiFi 축)의 형제 항목이다.
+#
+#     udev → dev_detector → aggregator → shm → daemon 의 device_matches()
+#           └──── 여기만 실물로 확인 가능 ────┘   └─ e2e 03 이 이미 본다 ─┘
+#
+# action 조합(deny/read_only/hide/show)은 e2e 03 이 가짜 문맥으로 전수 검증하므로
+# 여기서 반복하지 않는다. deny 는 판정이 도달했음을 보이는 수단일 뿐이다.
+# 차단 시 뜨는 팝업은 USB 와 무관한 별개 계층이라 §7-4 로 옮겼다.
 if [ "$ABORTED" -eq 0 ] && [ "$HAS_HARDWARE" -eq 1 ] && ! skip_section 6; then
-section 6 "USB 차단 팝업" \
-    "USB 를 꽂았을 때 device 정책이 발동하고 경고 팝업이 뜨는지" \
-    "실물 장치와 GUI 창이 필요하다" \
+section 6 "USB 문맥 → 정책 도달" \
+    "실물 USB 에서 온 device 문맥이 정책 판정까지 닿는지 (K1 의 device 축)" \
+    "자동 QA 는 가짜 device 값을 주입한다. udev → detector → aggregator 앞구간이 빠져 있다" \
     "약 5분 · USB 필요"
-
-# ⚠ external_app.py 는 반드시 src/ 안에서 실행해야 한다.
-#   내부에서 "../include/caafs_socket.h" 를 상대경로로 읽기 때문에
-#   저장소 루트에서 `python3 src/external_app.py` 로 띄우면 헤더를 못 찾는다.
-#   (Run_All.sh 도 `cd src && python3 external_app.py` 로 띄운다)
-note "팝업을 띄우는 건 external_app.py 다" \
-     "DISPLAY 가 있는 다른 터미널에서 아래를 통째로 붙여넣어라:" \
-     "" \
-     "  cd $REPO_ROOT/src && \\" \
-     "  CAAFS_DATA_ROOT=$BACKING \\" \
-     "  CAAFS_CONTEXT_API=http://127.0.0.1:${API_PORT}/api/context \\" \
-     "  python3 external_app.py" \
-     "" \
-     "cd src 를 빼먹으면 caafs_socket.h 를 못 찾고 죽는다."
-pause
 
 say "  USB 를 꽂아라. 꽂았으면 Enter."
 pause
@@ -730,23 +810,25 @@ if [ -n "$device_cond" ]; then
     # 9필드 정식 포맷. device 필드에만 조건을 넣고 나머지는 X(무제약).
     if setfattr -n user.cafs.policy \
             -v "r_usb|X|X|X|X|X|X|${device_cond}|deny" \
-            "$WORK_BACKING/QA_테스트/$usb_target" 2>/dev/null; then
+            "$WORK_BACKING/$usb_target" 2>/dev/null; then
         auto_result 6 "device 조건 정책 자동 생성" "PASS" "$usb_target"
         say ""
         say "  대상 파일: $FIXTURE_ROOT/$usb_target"
         say ""
 
-        ask 6 "USB 를 꽂으면 정책이 발동한다" \
+        ask 6 "USB 를 꽂으면 device 조건 정책이 발동한다" \
             "USB 를 꽂은 채 위 파일을 cat 한다" \
-            "Permission denied" || true
-
-        ask 6 "차단 경고 팝업이 뜬다" \
-            "같은 파일을 파일 관리자나 앱으로 열어본다" \
-            "경고 창이 뜨고 정책명·경로가 한글 안 깨지고 보인다" \
-            "창이 안 뜨면 external_app.py 가 떠 있는지, X11 인지 확인" || true
+            "Permission denied" \
+            "가짜 문맥에서는 되는데 실물에서만 안 되면 앞구간(dev_detector/aggregator) 문제다" || true
 
         ask 6 "USB 를 빼면 다시 열린다" \
-            "USB 를 뽑고 같은 파일을 cat" "정상적으로 읽힌다" || true
+            "USB 를 뽑고 같은 파일을 cat" "정상적으로 읽힌다" \
+            "장치 제거 이벤트가 문맥에 반영되지 않는 것 (C10)" || true
+
+        ask 6 "USB 로 나간 파일에는 정책이 없다" \
+            "위 파일을 USB 로 복사한 뒤 USB 쪽에서 getfattr -n user.cafs.policy" \
+            "정책이 없다" \
+            "FAT32 면 당연하다(xattr 미지원) — 결함이 아니라 매체 한계. 파일시스템을 같이 적어라" || true
     else
         auto_result 6 "device 조건 정책 자동 생성" "FAIL" "setfattr 실패"
     fi
@@ -768,6 +850,25 @@ section 7 "auto_run / auto_close" \
     "실제 GUI 앱과 창이 필요하다. 자동화 불가" \
     "약 15분 · USB + X11"
 
+# ⚠ external_app.py 는 반드시 src/ 안에서 실행해야 한다.
+#   내부에서 "../include/caafs_socket.h" 를 상대경로로 읽기 때문에
+#   저장소 루트에서 `python3 src/external_app.py` 로 띄우면 헤더를 못 찾는다.
+#   (Run_All.sh 도 `cd src && python3 external_app.py` 로 띄운다)
+#
+#   auto_run 집행과 차단 팝업(§7-4) 둘 다 이 프로세스가 한다.
+if [ "$IS_X11" -eq 1 ]; then
+    note "auto_run 과 팝업을 둘 다 external_app.py 가 한다" \
+         "DISPLAY 가 있는 다른 터미널에서 아래를 통째로 붙여넣어라:" \
+         "" \
+         "  cd $REPO_ROOT/src && \\" \
+         "  CAAFS_DATA_ROOT=$BACKING \\" \
+         "  CAAFS_CONTEXT_API=http://127.0.0.1:${API_PORT}/api/context \\" \
+         "  python3 external_app.py" \
+         "" \
+         "cd src 를 빼먹으면 caafs_socket.h 를 못 찾고 죽는다."
+    pause
+fi
+
 if [ "$IS_X11" -eq 0 ]; then
     auto_result 7 "auto_run / auto_close" "SKIP" "X11 세션이 아니다"
 elif [ -z "${device_cond:-}" ]; then
@@ -779,7 +880,7 @@ else
     # auto_run + auto_close=true. 집행은 FUSE 데몬이 아니라 external_app.py 가 한다.
     if setfattr -n user.cafs.policy \
             -v "r_auto|X|X|X|X|X|X|${device_cond}|auto_run|true" \
-            "$WORK_BACKING/QA_테스트/$auto_target" 2>/dev/null; then
+            "$WORK_BACKING/$auto_target" 2>/dev/null; then
         auto_result 7 "auto_run 정책 자동 생성" "PASS" "$auto_target (auto_close=true)"
     else
         auto_result 7 "auto_run 정책 자동 생성" "FAIL" "setfattr 실패"
@@ -819,6 +920,41 @@ else
         "LibreOffice / Evince / gedit 로 각각 해본다" "셋 다 열리고 닫힌다" \
         "다 못 해봤으면 h(보류)" || true
 fi
+
+# --- 7-4. 팝업 --------------------------------------------------------------
+# auto_run 과는 별개 계층이다. 팝업은 external_app.py:454 show_popup() 이
+# DENY/hide/read_only opcode 를 받아 띄우는 "ACCESS DENIED" 창이고, 그 opcode 는
+# FUSE 데몬이 차단하는 순간 notify_external() 로 보낸다 (fuse_passthrough.c:579).
+# 차단 사유가 시간이든 WiFi 든 USB 든 똑같이 뜬다 — 그래서 device_cond 에 의존하지 않는다.
+if [ "$IS_X11" -eq 1 ]; then
+    prepare_fixtures
+    popup_target="01_기본/deny_대상.txt"
+
+    # §4 에서 이미 걸었을 수 있지만 --from 7 로 바로 들어온 경우를 위해 다시 건다.
+    if setfattr -n user.cafs.policy -v "r_popup|X|X|X|X|X|X|X|deny" \
+            "$WORK_BACKING/$popup_target" 2>/dev/null; then
+        auto_result 7 "팝업 확인용 deny 정책 자동 생성" "PASS" "$popup_target"
+    else
+        auto_result 7 "팝업 확인용 deny 정책 자동 생성" "FAIL" "setfattr 실패"
+    fi
+
+    say ""
+    say "  대상 파일: $FIXTURE_ROOT/$popup_target"
+    say ""
+
+    ask 7 "deny 접근 시 팝업이 뜬다" \
+        "위 파일을 파일 관리자나 앱으로 열어본다" \
+        "'ACCESS DENIED' 창이 뜬다" \
+        "안 뜨면 external_app.py 가 떠 있는지 확인 (H8 / E17 / K2)" || true
+
+    ask 7 "read_only 쓰기 시에도 팝업이 뜬다" \
+        "read_only 로 막힌 파일에 쓰기를 시도한다" \
+        "같은 창이 뜨고 opcode 가 read_only_BLOCK 이다" || true
+
+    ask 7 "팝업 문구에 정책명·경로가 한글 안 깨지고 나온다" \
+        "위 창의 두 줄을 읽는다" \
+        "[발동된 정책] 과 [타겟 경로] 가 그대로 읽힌다" || true
+fi
 fi
 
 # ===========================================================================
@@ -842,17 +978,15 @@ fi
 # ===========================================================================
 # 정리 — 스택을 내리고 뒷정리가 됐는지 자동 확인
 # ===========================================================================
-if [ "$USE_STACK" -eq 1 ] && [ "$FROM_SECTION" -le 2 ]; then
+if [ "$STACK_STARTED" -eq 1 ]; then
     printf '\n'
     hr
     say "  정리"
     hr
 
-    # 만든 파일부터 지운다 (마운트가 살아 있을 때 해야 한다)
+    # 파일 삭제 + test.sh stop 을 한 번에 한다.
+    # 중단(Ctrl-C)했을 때 도는 것과 똑같은 함수다 — 정리 경로는 하나만 둔다.
     cleanup
-
-    say "  ./test.sh stop 실행 중..."
-    bash "$REPO_ROOT/test.sh" stop >/dev/null 2>&1
 
     # 이 두 항목은 스택을 내린 뒤에만 확인할 수 있어 맨 마지막으로 옮겼다.
     if mount | grep -q "$MOUNT"; then

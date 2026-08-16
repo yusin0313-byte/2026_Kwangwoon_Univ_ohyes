@@ -122,7 +122,7 @@ bash QA/manual_qa.sh --from 5                # 수동 QA 를 §5 부터
 
 | 파일 | 역할 |
 |---|---|
-| `QA/테스트_매트릭스.md` | 모듈·기능 89개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/테스트_매트릭스.md` | 모듈·기능 91개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
 | `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
 | `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다 |
@@ -141,10 +141,19 @@ bash QA/manual_qa.sh --from 5                # 수동 QA 를 §5 부터
 ## 전체 스택 실행
 
 `./test.sh run`은 전체를 빌드한 뒤 각 컴포넌트를 별도 터미널(gnome-terminal 또는
-x-terminal-emulator)로 실행한다. 순서는 `context_aggregator` → `caafs_daemon`(FUSE 마운트, sudo 필요)
+x-terminal-emulator)로 실행한다. 순서는 `context_aggregator` → `caafs_daemon`(FUSE 마운트)
 → `src/backend/api_server.py` → 프론트엔드 dev 서버 → 감지기들이다. `/etc/fuse.conf`에
 `user_allow_other`가 있어야 한다. 환경변수: `CAAFS_MOUNT_DIR`(기본값 `/tmp/fuse_mount`),
 `PORT`(API, 기본값 5000), `FRONTEND_PORT`(기본값 5173).
+
+**`caafs_daemon`은 `sudo` 없이 띄운다**(2026-08-16 변경). root로 띄우면 데몬이 백업
+디렉토리에 만드는 파일이 전부 root 소유가 되고, 일반 사용자로 도는 `api_server.py`가
+거기에 `user.cafs.policy` xattr을 쓰지 못한다(`user.*` xattr은 파일 소유자만 설정
+가능 — `POST /api/policy`가 전부 500). 마운트 자체에 root는 필요 없고(`fusermount3`이
+setuid), `-o allow_other`도 `/etc/fuse.conf`의 `user_allow_other`로 일반 사용자가 쓸 수
+있다. 감지기 중 `wifi_detector`만 `wpa_cli` 때문에 여전히 sudo가 필요하며, 감지기는
+마운트를 건드리지 않으므로 데몬 권한과 무관하다.
+경위는 `트러블슈팅/2026-08-16_웹UI_정책저장_500.md`.
 
 `./test.sh webui`는 GUI 터미널 없이 aggregator·FUSE·API·프론트엔드만 헤드리스로 띄운다(감지기와
 `external_app.py`는 제외 — 실제 하드웨어가 필요하므로 문맥이 비어 있는 것이 정상). `./test.sh stop`으로
