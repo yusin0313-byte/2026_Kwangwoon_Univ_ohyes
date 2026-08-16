@@ -518,7 +518,8 @@ static int resolve_policy(const char *path,
         if (status == POLICY_SHOW ||
             status == POLICY_DENY ||
             status == POLICY_DENY_HIDE ||
-            status == POLICY_HIDE) {
+            status == POLICY_HIDE) ||
+            status == POLICY_AUTO_RUN) {
             snprintf(out_action,
                      64,
                      "%s",
@@ -539,8 +540,8 @@ static int resolve_policy(const char *path,
             return status;
         }
 
-        /* 부가 정책은 부모의 접근 차단을 해제하지 않는다. */
-        if ((status == POLICY_READ_ONLY || status == POLICY_AUTO_RUN) &&
+        /* READ_ONLY는 부모의 접근 차단 여부를 계속 확인한다. */
+        if (status == POLICY_READ_ONLY &&
             fallback_status == POLICY_ALLOW) {
             fallback_status = status;
             fallback_at_self = (depth == 0);
