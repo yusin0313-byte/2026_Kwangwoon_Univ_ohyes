@@ -25,6 +25,18 @@ bash QA/run_qa.sh [all|unit|e2e|--list]      # 기본값 all
 bash QA/manual_qa.sh [--from N] [--no-stack]
 ```
 
+> **`--from 3` 이상으로 들어갈 때는 스택을 직접 띄워야 한다.** 스택 기동은 §2 안에 있어서
+> §2 를 건너뛰면 아무것도 안 뜬다. `--no-stack` 은 "이미 띄워뒀다" 는 뜻이지
+> "안 띄워도 된다" 가 아니다.
+>
+> ```bash
+> ./test.sh webui
+> bash QA/manual_qa.sh --from 3 --no-stack
+> ./test.sh stop                              # 직접 내린다
+> ```
+>
+> 안 띄우고 들어가면 §3 은 묻지 않고 SKIP 한다.
+
 부분 재현:
 
 ```bash

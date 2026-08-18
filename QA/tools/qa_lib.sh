@@ -157,10 +157,15 @@ qa_setup() {
     local launcher=()
     [ "${QA_USE_SUDO:-0}" = "1" ] && launcher=(sudo)
 
-    # fuse_log.txt 는 데몬의 작업 디렉터리에 생기므로 artifacts 안에서 띄운다.
+    # fuse_log.txt 위치를 CAAFS_LOG_FILE 로 못 박는다.
+    # 데몬은 시작 시점의 디렉터리를 기본값으로 쓰는데(init_log_path()),
+    # 예전에는 libfuse 의 chdir("/") 때문에 cd 를 걸어도 / 로 새 나갔다
+    # — 트러블슈팅/2026-08-18_fuse_log가_루트에_쌓인다.md
     (
         cd "$QA_ARTIFACTS" || exit 1
-        exec "${launcher[@]}" "$QA_ROOT/caafs_daemon" "$QA_MOUNT" -f -s
+        # env 로 넘긴다 — sudo 는 기본적으로 환경변수를 지운다
+        exec "${launcher[@]}" env CAAFS_LOG_FILE="$QA_ARTIFACTS/fuse_log.txt" \
+            "$QA_ROOT/caafs_daemon" "$QA_MOUNT" -f -s
     ) >"$QA_ARTIFACTS/daemon.log" 2>&1 &
     QA_DAEMON_PID=$!
 

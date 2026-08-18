@@ -28,6 +28,7 @@ external_module/ext_helper
 *.log
 out.log
 fuse_log.txt
+fuse_log.txt.1
 
 # test.sh webui mode state (logs, pids)
 .webui_test/

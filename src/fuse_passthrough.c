@@ -102,11 +102,66 @@ static void make_fullpath(char fullpath[PATH_MAX], const char *path)
     snprintf(fullpath, PATH_MAX, "%s%s", rootdir, path);
 }
 
+/* 로그 파일 경로.
+   libfuse 의 fuse_daemonize() 는 -f(포그라운드)를 줘도 chdir("/") 를 한다.
+   그래서 fopen("fuse_log.txt") 처럼 상대 경로를 쓰면 로그가 / 에 쌓인다.
+   init_log_path() 가 fuse_main 에 들어가기 전에 절대 경로로 굳혀 둔다. */
+#define LOG_BASENAME "/fuse_log.txt"   /* getcwd() 뒤에 붙일 파일명 */
+#define PREV_SUFFIX   ".1"              /* 직전 실행 로그에 붙일 꼬리 */
+
+static char log_path[PATH_MAX] = "fuse_log.txt";
+
+static void init_log_path(void)
+{
+    const char *env = getenv("CAAFS_LOG_FILE");
+
+    if (env != NULL && env[0] != '\0') {
+        /* 실행 스크립트가 위치를 못 박고 싶을 때 쓴다 */
+        snprintf(log_path, sizeof(log_path), "%s", env);
+    } else {
+        char cwd[PATH_MAX];
+
+        /* 아직 chdir("/") 전이므로 여기서 읽은 값이 '데몬을 띄운 디렉터리' 다.
+           snprintf("%s/...") 로 붙이면 -Wformat-truncation 이 걸리므로
+           길이를 먼저 확인하고 직접 이어 붙인다. */
+        if (getcwd(cwd, sizeof(cwd)) != NULL) {
+            size_t cwd_len = strlen(cwd);
+
+            if (cwd_len + sizeof(LOG_BASENAME) <= sizeof(log_path)) {
+                memcpy(log_path, cwd, cwd_len);
+                memcpy(log_path + cwd_len, LOG_BASENAME, sizeof(LOG_BASENAME));
+            }
+        }
+    }
+
+    /* 실행마다 새로 시작한다. 직전 것만 .1 로 한 세대 남긴다.
+       예전에는 계속 append 라 실행 경계가 없고 파일이 무한정 커졌다. */
+    char prev_path[PATH_MAX];
+    size_t log_len = strlen(log_path);
+
+    if (log_len + sizeof(PREV_SUFFIX) <= sizeof(prev_path)) {
+        memcpy(prev_path, log_path, log_len);
+        memcpy(prev_path + log_len, PREV_SUFFIX, sizeof(PREV_SUFFIX));
+        rename(log_path, prev_path);   /* 파일이 없으면 그냥 실패한다 — 무해 */
+    }
+}
+
 static void write_log(const char *fmt, ...)
 {
-    FILE *fp = fopen("fuse_log.txt", "a");
+    FILE *fp = fopen(log_path, "a");
 
     if (fp == NULL) {
+        /* 한 번만 알린다. 예전에는 조용히 return 해서
+           로그가 안 남고 있다는 사실 자체를 아무도 몰랐다. */
+        static int warned = 0;
+
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr,
+                    "[caafs] 로그 파일을 못 엽니다: %s (%s)\n",
+                    log_path,
+                    strerror(errno));
+        }
         return;
     }
 
@@ -263,12 +318,21 @@ static int notify_external(const char *opcode, const char *path)
     return -1;
 }
 
+/* Nautilus 새로고침 신호의 최소 간격(초).
+   문맥은 0.2초마다 확인하지만 그 속도로 화면을 새로고침하면
+   파일 관리자에서 더블클릭이 씹힌다. 바뀐 사실은 바로 기록해 두고,
+   신호만 이 간격으로 몰아서 한 번 보낸다. */
+#define REFRESH_MIN_INTERVAL_SEC 3
+
 static void *ctx_watch(void *arg)
 {
     (void)arg;
 
     Context prev;
     memset(&prev, 0, sizeof(prev));
+
+    int pending = 0;        /* 보낼 새로고침이 밀려 있는가 */
+    time_t last_sent = 0;   /* 마지막으로 보낸 시각 */
 
     while (1) {
         Context *current = shm_read();
@@ -277,17 +341,31 @@ static void *ctx_watch(void *arg)
             if (memcmp(current, &prev, sizeof(Context)) != 0) {
                 prev = *current;
 
-                write_log("[FUSE] Context changed. Sending refresh signal.");
+                /* 변화 자체는 빠짐없이 남긴다 */
+                write_log("[FUSE] Context changed.");
 
-                if (refresh_fd >= 0) {
-                    sendto(refresh_fd,
-                           "r",
-                           1,
-                           0,
-                           (struct sockaddr *)&refresh_addr,
-                           sizeof(refresh_addr));
-                }
+                pending = 1;
             }
+        }
+
+        /* 밀린 변화가 있고 간격이 지났으면 한 번만 보낸다.
+           3초 안에 열 번 바뀌어도 pending 이 남아 있어 놓치지 않는다. */
+        time_t now = time(NULL);
+
+        if (pending && (now - last_sent) >= REFRESH_MIN_INTERVAL_SEC) {
+            write_log("[FUSE] Sending refresh signal.");
+
+            if (refresh_fd >= 0) {
+                sendto(refresh_fd,
+                       "r",
+                       1,
+                       0,
+                       (struct sockaddr *)&refresh_addr,
+                       sizeof(refresh_addr));
+            }
+
+            pending = 0;
+            last_sent = now;
         }
 
         usleep(200000);
@@ -1484,6 +1562,9 @@ static const struct fuse_operations caf_oper = {
 int main(int argc, char *argv[])
 {
     umask(0);
+
+    /* fuse_main 안에서 chdir("/") 이 일어나기 전에 로그 경로를 굳힌다 */
+    init_log_path();
 
     return fuse_main(argc,
                      argv,

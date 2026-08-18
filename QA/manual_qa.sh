@@ -132,6 +132,10 @@ record() {
 EVIDENCE_DIR="$QA_DIR/.last_manual_evidence"
 EVIDENCE_N=0
 
+# §7 에서 USB 뽑기 전후 창 목록을 담아 둔다. cleanup 이 지운다.
+WINDOWS_BEFORE="$(mktemp -t caafs_qa_win_before.XXXXXX)"
+WINDOWS_AFTER="$(mktemp -t caafs_qa_win_after.XXXXXX)"
+
 collect_evidence() {
     local section_id="$1" name="$2"
 
@@ -320,6 +324,8 @@ cleanup() {
         rm -rf "$WORK_BACKING" 2>/dev/null
     fi
 
+    rm -f "$WINDOWS_BEFORE" "$WINDOWS_AFTER" 2>/dev/null
+
     # 우리가 띄운 스택이면 우리가 내린다.
     # --no-stack 이나 --from 5 처럼 사용자가 직접 띄운 경우엔 건드리지 않는다.
     if [ "$STACK_STARTED" -eq 1 ]; then
@@ -332,9 +338,76 @@ cleanup() {
 # INT 트랩은 핸들러가 끝나면 실행이 재개되므로 반드시 여기서 exit 해야 한다.
 on_interrupt() {
     printf '\n'
-    say "  중단됨 — 만든 파일을 지우고 스택을 내린다."
+    ABORTED=1
+    say "  중단됨 — 여기까지의 판정을 리포트에 남기고 정리한다."
+    write_report
     cleanup
+    say "  리포트: $REPORT"
     exit 130
+}
+
+# 리포트를 파일로 쓴다. 정상 종료와 Ctrl-C 양쪽에서 부른다.
+# 예전에는 이 코드가 스크립트 맨 끝에만 있어서 Ctrl-C 로 나가면
+# 그때까지의 판정이 통째로 사라졌다.
+REPORT_WRITTEN=0
+
+write_report() {
+    [ "$REPORT_WRITTEN" -eq 1 ] && return 0
+    REPORT_WRITTEN=1
+
+    pass_count=0; fail_count=0; hold_count=0; skip_count=0
+    for row in "${RESULTS[@]:-}"; do
+        [ -z "$row" ] && continue
+        case "${row##*|}" in
+            PASS) pass_count=$((pass_count + 1)) ;;
+            FAIL) fail_count=$((fail_count + 1)) ;;
+            HOLD) hold_count=$((hold_count + 1)) ;;
+            SKIP) skip_count=$((skip_count + 1)) ;;
+        esac
+    done
+
+    started_at="$(date '+%Y-%m-%d %H:%M:%S')"
+
+    {
+        printf '# CAAFS 수동 QA 결과\n\n'
+        printf '| 항목 | 값 |\n|---|---|\n'
+        printf '| 실행 시각 | %s |\n' "$started_at"
+        printf '| 호스트 | %s |\n' "$(uname -srm 2>/dev/null || echo unknown)"
+        printf '| 세션 | %s |\n' "${XDG_SESSION_TYPE:-unknown}"
+        printf '| 하드웨어 | %s |\n' \
+            "$([ "$HAS_HARDWARE" -eq 1 ] && echo '연결됨' || echo '없음 — §5~8 건너뜀')"
+        [ "$ABORTED" -eq 1 ] && printf '| 비고 | **중간에 중단됨 — 여기까지만 기록됨** |\n'
+        printf '\n## 요약\n\n'
+        printf '| 통과 | 실패 | 보류 | 건너뜀 |\n|---|---|---|---|\n'
+        printf '| %d | %d | %d | %d |\n\n' \
+            "$pass_count" "$fail_count" "$hold_count" "$skip_count"
+
+        printf '## 항목별\n\n'
+        printf '| 절 | 항목 | 결과 |\n|---|---|---|\n'
+        for row in "${RESULTS[@]:-}"; do
+            [ -z "$row" ] && continue
+            section_id="${row%%|*}"
+            rest="${row#*|}"
+            name="${rest%|*}"
+            verdict="${rest##*|}"
+            if [ "$verdict" = "NOTE" ]; then
+                printf '| | %s | |\n' "$name"
+            else
+                printf '| §%s | %s | %s |\n' "$section_id" "$name" "$verdict"
+            fi
+        done
+
+        printf '\n## 다음에 할 것\n\n'
+        if [ "$fail_count" -gt 0 ]; then
+            printf -- '- **실패 %d건**을 먼저 본다. 위 표에서 FAIL 행과 그 아래 사유 줄을 확인.\n' "$fail_count"
+        else
+            printf -- '- 실패 없음.\n'
+        fi
+        [ "$hold_count" -gt 0 ] && \
+            printf -- '- 보류 %d건은 다음 리허설에서 다시 시도한다.\n' "$hold_count"
+        printf -- '- 자동 검사 쪽 결과는 `QA/.last_report.md`.\n'
+        printf -- '- 항목 설명 정본은 `QA/수동_체크리스트.md`.\n'
+    } >"$REPORT"
 }
 
 trap cleanup EXIT
@@ -594,8 +667,18 @@ else
 fi
 
 # 로그의 에러 줄. 있으면 그 줄만 보여준다.
+#
+# caafs_daemon 은 -d 로 떠서 처리한 요청을 전부 찍는다. 그중 실패 응답 줄이
+#     unique: 46, error: -13 (Permission denied)
+# 꼴이라 'error:' 에 걸린다. 이건 전부 정상이다:
+#     -38 ENOSYS  구현 안 한 콜백 — FUSE 가 알아서 넘어간다
+#     -2  ENOENT  없는 파일 조회
+#     -13 EACCES  우리 deny 정책이 제대로 막은 것
+# 그래서 'unique: N, error:' 꼴은 빼고 본다. 진짜 문제는 파이썬 예외나 기동 실패다.
 log_errs="$(grep -inE 'traceback|^error|error:|exception|failed to' \
-              "$WEBUI_LOGS"/*.log 2>/dev/null | head -n 10 || true)"
+              "$WEBUI_LOGS"/*.log 2>/dev/null \
+            | grep -vE 'unique: [0-9]+, error:' \
+            | head -n 10 || true)"
 if [ -n "$log_errs" ]; then
     auto_result 2 "로그에 에러 없음" "FAIL" "아래 줄 확인"
     printf '%s\n' "$log_errs" | sed 's|^|      |'
@@ -613,6 +696,29 @@ section 3 "웹 UI" \
     "프론트엔드 자동 테스트가 없다. 화면은 전부 사람이 봐야 한다" \
     "약 10분"
 
+# 스택 기동은 §2 안에 있다. --from 3 이나 --no-stack 으로 들어오면 아무것도
+# 안 떠 있는데, 예전에는 그 상태로 "대시보드가 로딩된다" 부터 13개를 물어봤다.
+WEBUI_UP=1
+if ! curl -fsS -o /dev/null "http://127.0.0.1:${API_PORT}/api/context" 2>/dev/null; then
+    WEBUI_UP=0
+elif ! curl -fsS -o /dev/null "http://127.0.0.1:${FRONTEND_PORT}/" 2>/dev/null; then
+    WEBUI_UP=0
+fi
+
+if [ "$WEBUI_UP" -eq 0 ]; then
+    auto_result 3 "웹 UI 가 떠 있다" "SKIP" "API 또는 프론트엔드가 응답하지 않는다"
+    say ""
+    say "  §3 을 건너뛴다 — 화면이 없으면 물어볼 게 없다."
+    say "  먼저 스택을 띄우고 다시 들어온다:"
+    say ""
+    say "      ./test.sh webui"
+    say "      bash QA/manual_qa.sh --from 3 --no-stack"
+    say ""
+    say "  (--no-stack 이면 끝나고 ./test.sh stop 도 직접 해야 한다)"
+    say ""
+fi
+
+if [ "$WEBUI_UP" -eq 1 ]; then
 if prepare_fixtures; then
     auto_result 3 "테스트용 폴더·파일 준비" "PASS" "$WORKNAME/ 아래 6개 폴더"
     show_fixtures
@@ -701,6 +807,7 @@ ask 3 "삭제가 실제 xattr 까지 반영된다" \
     "해당 rule_id 줄만 빠져 있다" \
     "화면에서만 사라지고 xattr 에 남으면 정책이 계속 살아 있는 것 — 심각" || true
 fi
+fi
 
 # ===========================================================================
 # §4. FUSE 로그 — 스크립트가 재료를 만들고 사람이 로그를 본다
@@ -731,25 +838,27 @@ if prepare_fixtures; then
     say "      · deny 파일 열기 시도      (op=open → [BLOCK], 여기서 막히는 게 정상)"
     say ""
 
-    # write_log() 가 fopen("fuse_log.txt", "a") 로 **상대 경로** 에 쓴다
-    # (fuse_passthrough.c:107). 그래서 파일은 데몬의 작업 디렉터리에 생긴다.
-    # 저장소 루트라고 단정하지 말고 /proc 으로 실제 위치를 찾는다.
-    fuse_pid="$(pgrep -f 'caafs_daemon' | head -n 1)"
-    fuse_cwd=""
-    [ -n "$fuse_pid" ] && fuse_cwd="$(readlink -f "/proc/$fuse_pid/cwd" 2>/dev/null)"
-    FUSE_LOG="${fuse_cwd:-$REPO_ROOT}/fuse_log.txt"
+    # 로그 위치. 데몬은 CAAFS_LOG_FILE 을 쓰고, 없으면 데몬을 띄운 디렉터리를 쓴다
+    # (init_log_path(), fuse_passthrough.c). libfuse 가 chdir("/") 를 하므로
+    # /proc/<pid>/cwd 는 항상 / 로 나온다 — 그걸 믿으면 안 된다.
+    # test.sh 는 CAAFS_LOG_FILE 을 저장소 루트로 못 박아 둔다.
+    FUSE_LOG="${CAAFS_LOG_FILE:-$REPO_ROOT/fuse_log.txt}"
 
-    if [ -f "$FUSE_LOG" ]; then
-        auto_result 4 "fuse_log.txt 존재" "PASS" "$FUSE_LOG"
+    # '파일이 있냐' 로 보면 안 된다. 예전 실행이 남긴 파일이 조건을 통과해 버린다.
+    # 데몬은 실행마다 로그를 새로 시작하므로(직전 것은 .1) 비어 있지 않으면
+    # 이번 실행이 쓴 것이다. 경위는 트러블슈팅/2026-08-18_수동QA_로그항목_오판.md
+    if [ -s "$FUSE_LOG" ]; then
+        auto_result 4 "데몬이 로그를 쓰고 있다" "PASS" "$FUSE_LOG"
         note "이제 fuse_log.txt 를 볼 차례다" \
              "    tail -30 $FUSE_LOG"
     else
-        auto_result 4 "fuse_log.txt 존재" "FAIL" \
-            "${FUSE_LOG} 가 없다 — 데몬 작업 디렉터리: ${fuse_cwd:-알 수 없음}"
-        note "로그 파일을 못 찾았다" \
-             "write_log() 가 상대 경로에 쓰기 때문에 데몬을 어디서 띄웠느냐에 따라 위치가 달라진다." \
-             "직접 찾으려면:" \
-             "    ls -l /proc/\$(pgrep -f caafs_daemon)/cwd"
+        auto_result 4 "데몬이 로그를 쓰고 있다" "FAIL" \
+            "${FUSE_LOG} 가 없거나 비었다 — 데몬이 로그를 못 남기고 있다"
+        note "로그를 못 남기고 있다" \
+             "데몬이 로그 파일을 못 열면 stderr 에 한 줄 남긴다. 거기부터 본다:" \
+             "    grep caafs $REPO_ROOT/.webui_test/logs/fuse.log" \
+             "옛 잔존물이 남아 있을 수 있다 — 2026-08-18 이전에는 / 에 쌓였다:" \
+             "    ls -l /fuse_log.txt"
     fi
     pause
 
@@ -847,6 +956,26 @@ note "감지기까지 띄워야 한다" \
      "wifi_detector 는 sudo 로 떠야 한다(스캔 권한)."
 pause
 
+# 감지기가 안 떠 있으면 §5 는 물어볼 게 없다. webui 모드는 aggregator·FUSE·API·
+# 프론트엔드만 띄운다 — 감지기는 없다. 그런데도 'aggregator TUI 를 본다' 를
+# 물어보고 있었다. 없으면 묻지 말고 건너뛴다.
+detector_count="$(pgrep -c -f 'detector/(wifi|bt|process|gateway|dev)_detector' 2>/dev/null || true)"
+if [ "${detector_count:-0}" -gt 0 ]; then
+    DETECTORS_UP=1
+    auto_result 5 "감지기가 떠 있다" "PASS" "${detector_count}개"
+else
+    DETECTORS_UP=0
+    auto_result 5 "감지기가 떠 있다" "SKIP" "감지기 프로세스가 없다"
+    say ""
+    say "  §5 나머지를 건너뛴다 — 물어봐야 답할 수 있는 게 없다."
+    say "  위 명령으로 감지기를 띄운 뒤 이렇게 다시 들어온다:"
+    say ""
+    say "      bash QA/manual_qa.sh --from 5 --no-stack"
+    say ""
+fi
+
+
+if [ "$DETECTORS_UP" -eq 1 ]; then
 ask 5 "aggregator 5개 구역이 채워진다" \
     "aggregator TUI 를 본다" \
     "WiFi / BT / Gateway / Device / Process 에 값이 들어온다" || true
@@ -887,6 +1016,7 @@ ask 5 "웹에서 만든 정책이 즉시 먹는다" \
     "웹 UI 에서 정책을 만들고 바로 마운트에서 그 파일을 연다" \
     "즉시 막힌다" \
     "발표에서 보여줄 바로 그 장면이고 자동 검증이 없다(K4). 반드시 확인할 것" || true
+fi
 fi
 
 # ===========================================================================
@@ -1049,22 +1179,106 @@ else
     ask 7 "USB 를 빼면 그 창만 닫힌다" \
         "USB 를 뽑는다" "10초 이내에 그 창만 닫힌다" || true
 
+    # 사람이 창 목록을 외울 수 없다. 뽑기 전후로 wmctrl -l 을 찍어 비교해 준다.
+    # auto_close 가 자기 창만 닫았는지, pkill 폴백으로 남의 창까지 죽였는지
+    # 이 목록 차이로 바로 보인다 (external_app.py:271 의 pkill -f <경로>).
+    if command -v wmctrl >/dev/null 2>&1; then
+        say ""
+        say "  USB 를 꽂아 대상 파일이 열린 상태로 만든 뒤 Enter 를 눌러라."
+        say "  (터미널·브라우저 같은 무관한 창도 몇 개 띄워 둔다)"
+        pause
+        wmctrl -l > "$WINDOWS_BEFORE" 2>/dev/null || true
+        say "  창 $(wc -l < "$WINDOWS_BEFORE")개를 기록했다."
+        say ""
+        say "  이제 USB 를 뽑아라. 10초쯤 기다린 뒤 Enter."
+        pause
+        wmctrl -l > "$WINDOWS_AFTER" 2>/dev/null || true
+
+        closed_windows="$(comm -23 \
+            <(sort "$WINDOWS_BEFORE") <(sort "$WINDOWS_AFTER") 2>/dev/null || true)"
+        if [ -z "$closed_windows" ]; then
+            say "  닫힌 창이 없다."
+        else
+            say "  닫힌 창:"
+            printf '%s
+' "$closed_windows" | sed 's|^|      |'
+        fi
+        say ""
+    fi
+
     ask 7 "무관한 창이 같이 죽지 않는다  ⚠ 가장 중요" \
-        "터미널·브라우저를 띄워둔 채로 USB 를 뽑는다" \
-        "그것들은 멀쩡하다" \
-        "여기서 실패하면 시연에서 사고가 난다 (pkill 폴백까지 내려간 것)" || true
+        "위에 뜬 '닫힌 창' 목록을 본다" \
+        "대상 파일을 연 창 하나만 있다 (없어도 통과 — 폴백 없이 넘어간 것)" \
+        "터미널·브라우저 같은 무관한 창이 목록에 있으면 실패. pkill 폴백까지 내려간 것이다" || true
+
+    # external_app.py 가 닫을 때마다 무엇으로 닫았는지 한 줄 찍는다(:275).
+    #   closed via window 0x..   → 자기가 연 창을 정확히 지목해 닫았다 (정상)
+    #   closed via process fallback → 창 추적 실패. pkill -f <파일경로> 로 내려갔다(:272)
+    # 아래 두 항목은 그 줄을 같이 보고 판정해야 원인을 안다.
+    note "external_app.py 터미널을 같이 봐라" \
+         "USB 를 뺄 때 이런 줄이 나온다:" \
+         "" \
+         "    [auto_close] closed via window 0x02: /tmp/fuse_mount/.../자동실행_대상.txt" \
+         "    [auto_close] closed via process fallback: ..." \
+         "" \
+         "process fallback 이면 창을 못 찾아 pkill 로 내려간 것이다."
+    pause
 
     ask 7 "내가 먼저 연 창은 안 죽는다" \
         "같은 파일을 직접 먼저 열어둔 뒤 USB 를 꽂았다 뺀다" \
-        "내가 연 창은 살아 있다" || true
+        "내가 연 창은 살아 있고, auto_run 이 연 창은 닫힌다" \
+        "둘 다 남으면 실패 — auto_close 가 자기 창도 못 닫은 것이다. 위 [auto_close] 줄을 적어라" || true
 
     ask 7 "뺐다 다시 꽂으면 또 열린다" \
         "USB 를 뽑았다가 다시 꽂는다" \
-        "다시 열린다 (창이 2개가 되는지 포커스만 가는지도 같이 적어라)" || true
+        "다시 열린다" \
+        "창이 2개가 되는지 포커스만 가는지 같이 적어라" || true
 
-    ask 7 "앱 종류별 확인" \
-        "LibreOffice / Evince / gedit 로 각각 해본다" "셋 다 열리고 닫힌다" \
-        "다 못 해봤으면 h(보류)" || true
+    # xdg-open 은 확장자(MIME)로 앱을 고른다. 종류를 바꾸면 다른 앱이 뜬다.
+    # LibreOffice 는 창 제목이 파일명과 달라 wmctrl 매칭이 자주 실패한다 —
+    # 이 항목이 노리는 지점이 거기다.
+    #
+    # 파일은 사람이 갖다 놓고(빈 파일을 .pdf 로 만들면 Evince 가 안 연다),
+    # 정책은 스크립트가 건다. 사람이 setfattr 을 칠 일은 없다.
+    say ""
+    say "  다른 확장자 파일을 이 폴더에 복사해라:"
+    say ""
+    say "      cp <아무 PDF>  $FIXTURE_ROOT/05_자동실행/"
+    say "      cp <아무 ODT>  $FIXTURE_ROOT/05_자동실행/"
+    say ""
+    say "  찾기 귀찮으면 이런 게 시스템에 있다:"
+    say "      find /usr/share -name '*.pdf' 2>/dev/null | head -3"
+    say ""
+    say "  복사했으면 Enter. 정책은 스크립트가 알아서 건다."
+    pause
+
+    ext_n=0
+    ext_list=""
+    for extra in "$WORK_BACKING/05_자동실행/"*; do
+        [ -f "$extra" ] || continue
+        case "$extra" in *자동실행_대상.txt) continue ;; esac
+        getfattr -n user.cafs.policy "$extra" >/dev/null 2>&1 && continue
+        ext_n=$((ext_n + 1))
+        if setfattr -n user.cafs.policy \
+                -v "r_auto_ext${ext_n}|X|X|X|X|X|X|${device_cond}|auto_run|true" \
+                "$extra" 2>/dev/null; then
+            ext_list="${ext_list}${ext_list:+, }$(basename "$extra")"
+        fi
+    done
+
+    if [ "$ext_n" -eq 0 ]; then
+        auto_result 7 "다른 확장자 파일에 정책 생성" "SKIP" "05_자동실행/ 에 추가된 파일이 없다"
+    else
+        auto_result 7 "다른 확장자 파일에 정책 생성" "PASS" "$ext_list"
+        say ""
+        say "  이제 USB 를 꽂았다 뺐다 하면서 세 파일이 다 열리고 닫히는지 본다."
+        say ""
+    fi
+
+    ask 7 "확장자를 바꿔도 열리고 닫힌다" \
+        "USB 를 꽂아 전부 열리는지 보고, 뺐을 때 전부 닫히는지 본다" \
+        "정책을 건 파일이 전부 열리고, 전부 닫힌다" \
+        "파일을 안 갖다 놨으면 h(보류). 특정 앱만 안 닫히면 그 앱 이름을 적어라 — wmctrl 창 매칭 실패다" || true
 fi
 
 # --- 7-4. 팝업 --------------------------------------------------------------
@@ -1116,9 +1330,12 @@ ask 8 "자동 새로고침된다" \
     "파일 관리자로 $MOUNT 를 열어둔 채 문맥을 바꾼다" \
     "창이 저절로 갱신된다" || true
 
+# 2026-08-18: 새로고침 신호를 최소 3초 간격으로 바꿨다
+# (fuse_passthrough.c 의 REFRESH_MIN_INTERVAL_SEC). 그 전에는 0.2초마다 보냈다.
 ask 8 "새로고침이 너무 잦지 않다" \
-    "그 창에서 파일을 더블클릭해본다" "더블클릭이 씹히지 않는다" \
-    "현재 알려진 문제다. 씹히면 예상된 결과이니 그대로 기록" || true
+    "그 창에서 파일을 더블클릭해본다 (감지기가 떠 있어야 의미가 있다)" \
+    "더블클릭이 씹히지 않는다" \
+    "아직 씹히면 REFRESH_MIN_INTERVAL_SEC 을 더 늘리거나 받는 쪽에서도 막아야 한다" || true
 fi
 
 # ===========================================================================
@@ -1142,10 +1359,30 @@ if [ "$STACK_STARTED" -eq 1 ]; then
         auto_result "2-정리" "끄면 마운트가 사라진다" "PASS"
     fi
 
-    leftover="$(pgrep -c -f 'caafs_daemon|context_aggregator' 2>/dev/null || true)"
-    if [ "${leftover:-0}" -gt 0 ]; then
+    # 5종 전부 본다. 예전에는 caafs_daemon 과 context_aggregator 만 세서
+    # api_server / 프론트엔드 / external_app 이 남아 있어도 숫자에 안 잡혔다.
+    leftover_names=""
+    leftover_total=0
+    for entry in \
+        "caafs_daemon:caafs_daemon" \
+        "context_aggregator:context_aggregator" \
+        "api_server:src/backend/api_server.py" \
+        "external_app:src/external_app.py" \
+        "frontend:vite|npm run dev" \
+        "detectors:detector/(wifi|bt|process|gateway|dev)_detector"
+    do
+        entry_name="${entry%%:*}"
+        entry_pattern="${entry#*:}"
+        entry_count="$(pgrep -c -f "$entry_pattern" 2>/dev/null || true)"
+        if [ "${entry_count:-0}" -gt 0 ]; then
+            leftover_total=$((leftover_total + entry_count))
+            leftover_names="${leftover_names}${leftover_names:+, }${entry_name}(${entry_count})"
+        fi
+    done
+
+    if [ "$leftover_total" -gt 0 ]; then
         auto_result "2-정리" "잔존 프로세스가 없다" "FAIL" \
-            "${leftover}개 남음 — pkill context_aggregator"
+            "${leftover_total}개 남음 — ${leftover_names} · ./test.sh stop 을 다시 돌린다"
     else
         auto_result "2-정리" "잔존 프로세스가 없다" "PASS"
     fi
@@ -1154,59 +1391,7 @@ fi
 # ===========================================================================
 # 리포트
 # ===========================================================================
-pass_count=0; fail_count=0; hold_count=0; skip_count=0
-for row in "${RESULTS[@]:-}"; do
-    [ -z "$row" ] && continue
-    case "${row##*|}" in
-        PASS) pass_count=$((pass_count + 1)) ;;
-        FAIL) fail_count=$((fail_count + 1)) ;;
-        HOLD) hold_count=$((hold_count + 1)) ;;
-        SKIP) skip_count=$((skip_count + 1)) ;;
-    esac
-done
-
-started_at="$(date '+%Y-%m-%d %H:%M:%S')"
-
-{
-    printf '# CAAFS 수동 QA 결과\n\n'
-    printf '| 항목 | 값 |\n|---|---|\n'
-    printf '| 실행 시각 | %s |\n' "$started_at"
-    printf '| 호스트 | %s |\n' "$(uname -srm 2>/dev/null || echo unknown)"
-    printf '| 세션 | %s |\n' "${XDG_SESSION_TYPE:-unknown}"
-    printf '| 하드웨어 | %s |\n' \
-        "$([ "$HAS_HARDWARE" -eq 1 ] && echo '연결됨' || echo '없음 — §5~8 건너뜀')"
-    [ "$ABORTED" -eq 1 ] && printf '| 비고 | **중간에 중단됨(q)** |\n'
-    printf '\n## 요약\n\n'
-    printf '| 통과 | 실패 | 보류 | 건너뜀 |\n|---|---|---|---|\n'
-    printf '| %d | %d | %d | %d |\n\n' \
-        "$pass_count" "$fail_count" "$hold_count" "$skip_count"
-
-    printf '## 항목별\n\n'
-    printf '| 절 | 항목 | 결과 |\n|---|---|---|\n'
-    for row in "${RESULTS[@]:-}"; do
-        [ -z "$row" ] && continue
-        section_id="${row%%|*}"
-        rest="${row#*|}"
-        name="${rest%|*}"
-        verdict="${rest##*|}"
-        if [ "$verdict" = "NOTE" ]; then
-            printf '| | %s | |\n' "$name"
-        else
-            printf '| §%s | %s | %s |\n' "$section_id" "$name" "$verdict"
-        fi
-    done
-
-    printf '\n## 다음에 할 것\n\n'
-    if [ "$fail_count" -gt 0 ]; then
-        printf -- '- **실패 %d건**을 먼저 본다. 위 표에서 FAIL 행과 그 아래 사유 줄을 확인.\n' "$fail_count"
-    else
-        printf -- '- 실패 없음.\n'
-    fi
-    [ "$hold_count" -gt 0 ] && \
-        printf -- '- 보류 %d건은 다음 리허설에서 다시 시도한다.\n' "$hold_count"
-    printf -- '- 자동 검사 쪽 결과는 `QA/.last_report.md`.\n'
-    printf -- '- 항목 설명 정본은 `QA/수동_체크리스트.md`.\n'
-} >"$REPORT"
+write_report
 
 printf '\n'
 printf '%s\n' "════════════════════════════════════════════════════════════"

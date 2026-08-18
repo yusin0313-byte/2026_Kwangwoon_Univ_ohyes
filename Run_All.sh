@@ -105,7 +105,8 @@ gnome-terminal --window --zoom=0.5 --title="aggregator" -- bash -c "make context
 # 마운트에 root 는 필요 없다(fusermount3 이 setuid). -o allow_other 도 /etc/fuse.conf 의
 # user_allow_other 로 일반 사용자가 쓸 수 있다.
 # 자세한 내용은 트러블슈팅/2026-08-16_웹UI_정책저장_500.md
-gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make caafs_daemon && ./caafs_daemon $MOUNT -f -s -d -o allow_other; echo '[종료됨] Enter로 창 닫기'; read" &
+# CAAFS_LOG_FILE 로 로그 위치를 못 박는다 — 트러블슈팅/2026-08-18_fuse_log가_루트에_쌓인다.md
+gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make caafs_daemon && CAAFS_LOG_FILE='$PWD/fuse_log.txt' ./caafs_daemon $MOUNT -f -s -d -o allow_other; echo '[종료됨] Enter로 창 닫기'; read" &
 
 
 # 비밀번호 입력이 없어졌지만, 마운트가 올라올 때까지는 기다려야 한다.

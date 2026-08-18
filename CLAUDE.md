@@ -203,7 +203,13 @@ setuid), `-o allow_other`도 `/etc/fuse.conf`의 `user_allow_other`로 일반 �
   `POLICY_AUTO_RUN`(6). 거부되거나 읽기 전용 제한에 걸린 접근은 Unix 데이터그램 소켓(`EXT_SOCK_PATH`, `/tmp/caafs_ext_sock`)을 통해
   `src/external_app.py`로도 전달되어 데스크톱 팝업을 띄우며, 공유 메모리 문맥이 바뀔 때마다
   `/tmp/caafs.sock`으로 `"r"` 데이터그램을 보내 `caafs_refresh.py`(Nautilus 확장)가 파일 관리자 창을
-  자동 새로고침하게 만든다.
+  자동 새로고침하게 만든다. 문맥 감시(`ctx_watch()`)는 0.2초마다 돌지만 **새로고침 신호는
+  최소 3초 간격**으로 몰아서 보낸다(`REFRESH_MIN_INTERVAL_SEC`) — 그 속도로 reload 하면
+  파일 관리자에서 더블클릭이 씹힌다. 변화 자체는 매번 `fuse_log.txt`에 남는다.
+  **이 지연이 정책 반영을 늦추지는 않는다.** 정책 집행은 매 syscall마다 하므로 문맥이
+  바뀐 순간부터 `deny`/`read_only`가 걸린다. 늦게 따라오는 것은 `hide` 걸린 항목이
+  목록에서 사라지는 **화면**뿐이고, 그 사이 그 파일을 클릭해도 `deny`가 같이 걸려 있어
+  막힌다. 그래서 간격을 짧게 잡을 이유가 없다.
 - **`src/backend/api_server.py`** → Flask API(`CAAFS_FILE_ROOT` 환경변수로 탐색 가능한 루트를 지정,
   기본값 `/tmp/fuse_mount`). 같은 공유 메모리 `Context` 구조체를 `ctypes`로 재구현해 실시간 문맥을
   읽고(`GET /api/context`), 마운트된 디렉토리를 탐색하며(`GET /api/files`, `CAAFS_FILE_ROOT`를 벗어나는
@@ -282,12 +288,17 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
 | `/caafs_context` + `/caafs_sema` | POSIX 공유 메모리 + 이름 있는 세마포어 | aggregator가 씀 → daemon/api_server/CLI가 읽음 |
 | `/tmp/aggregator_sock.sock` | Unix `SOCK_DGRAM` | 감지기들 → aggregator |
 | `/tmp/caafs_ext_sock` | Unix `SOCK_DGRAM` | `caafs_daemon` → `external_app.py` (거부/읽기전용 팝업) |
-| `/tmp/caafs.sock` | Unix `SOCK_DGRAM` | `caafs_daemon` → `caafs_refresh.py` (문맥 변경 시 Nautilus 자동 새로고침) |
+| `/tmp/caafs.sock` | Unix `SOCK_DGRAM` | `caafs_daemon` → `caafs_refresh.py` (문맥 변경 시 Nautilus 자동 새로고침, 최소 3초 간격) |
 | `user.cafs.policy` xattr | 백업 파일의 파일시스템 xattr | `api_server.py`/CLI가 씀, `caafs_daemon`과 `external_app.py`가 읽음 |
 
 ### 로그
 
 `./test.sh webui` / `./test.sh run`으로 실행하면 컴포넌트별 런타임 로그가 `.webui_test/logs/*.log`에
 남고(PID는 `.webui_test/pids/`), `Run_All.sh`는 로그 파일 대신 각 gnome-terminal 창에 직접 출력한다.
-`caafs_daemon`은 추가로 `fuse_passthrough.c`의 `write_log()`/`log_result()`를 통해 작업 디렉토리의
-`fuse_log.txt`에 시스템 콜 단위의 구조화된 로그를 남긴다.
+`caafs_daemon`은 추가로 `fuse_passthrough.c`의 `write_log()`/`log_result()`를 통해
+`fuse_log.txt`에 시스템 콜 단위의 구조화된 로그를 남긴다. 위치는 `CAAFS_LOG_FILE` 환경변수로
+정하고, 없으면 **데몬을 띄운 디렉터리**를 쓴다(`init_log_path()`가 `fuse_main` 진입 전에 절대
+경로로 굳힌다 — libfuse가 `chdir("/")`를 하므로 상대 경로를 쓰면 `/`로 새 나간다).
+`test.sh`/`Run_All.sh`/`qa_lib.sh`는 전부 `CAAFS_LOG_FILE`을 명시한다. 로그는 **실행할 때마다
+새로 시작**하고 직전 것은 `fuse_log.txt.1`로 남는다. 경위는
+`트러블슈팅/2026-08-18_fuse_log가_루트에_쌓인다.md`.
