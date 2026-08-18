@@ -180,7 +180,10 @@ function App() {
     if (!targetFile) return;
 
     const suggestedRoot = file?.type === "directory" ? targetFile : parentDirectory(targetFile);
-    setScanPath((current) => current.trim() || suggestedRoot);
+    // 대상을 고르면 아래 정책 목록이 보는 폴더도 같이 옮긴다.
+    // 예전에는 scanPath 가 비어 있을 때만 채워서, 한 번 다른 폴더를 스캔해두면
+    // 그 값이 계속 남았다 -> 저장이 400 으로 막혔다.
+    setScanPath(suggestedRoot);
     setPolicyForm((current) => ({
       ...current,
       target_file: targetFile,
@@ -197,7 +200,10 @@ function App() {
     }
 
     const ruleId = policyForm.rule_id.trim() || createRuleId(targetFile);
-    const policyRoot = scanPath.trim() || parentDirectory(targetFile);
+    // 정책 저장 범위(policy_root)는 '지금 보고 있는 폴더'가 아니라 '대상이 있는 폴더'다.
+    // scanPath 를 쓰면 다른 폴더를 보는 중일 때 서버가 400 target_outside_policy_root 로 거부한다
+    // (api_server.py:538). 대상이 폴더여도 부모를 주면 검사를 통과한다.
+    const policyRoot = parentDirectory(targetFile);
     const payload = {
       ...policyForm,
       target_file: targetFile,
@@ -636,10 +642,9 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
               <File className="h-4 w-4 shrink-0 text-sky-300" />
             )}
             <span className={form.target_file ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1 truncate text-slate-500"}>
+              {/* 저장은 더 이상 스캔 폴더에 묶여 있지 않다. 스캔 폴더를 먼저 고르라는 안내를 뺀다 */}
               {form.target_file ||
-                (policyRoot
-                  ? `서버에서 정책 대상 ${targetKind === "directory" ? "폴더" : "파일"} 선택`
-                  : "먼저 스캔 폴더를 선택하세요.")}
+                `서버에서 정책 대상 ${targetKind === "directory" ? "폴더" : "파일"} 선택`}
             </span>
           </button>
         </label>

@@ -124,6 +124,53 @@ record() {
     RESULTS+=("${section_id}|${name}|${verdict}")
 }
 
+# 실패했을 때 증거를 모은다.
+#
+# 예전에는 사람에게 "실패 사유를 한 줄로" 물었다. 그건 QA 하는 사람이 할 일이 아니다 —
+# 원인을 알면 QA 를 돌릴 게 아니라 고치러 갔을 것이다. QA 는 증상을 모으는 일이다.
+# 그래서 f 를 누르면 스크립트가 알아서 모은다. 사람은 키 하나만 누른다.
+EVIDENCE_DIR="$QA_DIR/.last_manual_evidence"
+EVIDENCE_N=0
+
+collect_evidence() {
+    local section_id="$1" name="$2"
+
+    # 이번 실행의 첫 실패면 지난 실행 산출물을 지운다.
+    # 안 지우면 어느 실행의 증거인지 알 수 없다.
+    [ "$EVIDENCE_N" -eq 0 ] && rm -rf "$EVIDENCE_DIR" 2>/dev/null
+
+    EVIDENCE_N=$((EVIDENCE_N + 1))
+    mkdir -p "$EVIDENCE_DIR" 2>/dev/null || return 0
+
+    # 파일 이름에 항목 이름을 그대로 쓰면 공백·슬래시로 깨진다. 번호만 쓴다.
+    local out
+    out="$(printf '%s/%02d_§%s.txt' "$EVIDENCE_DIR" "$EVIDENCE_N" "$section_id")"
+
+    {
+        printf '항목   : §%s %s\n' "$section_id" "$name"
+        printf '시각   : %s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+        printf '작업폴더: %s\n' "$WORK_BACKING"
+
+        printf '\n===== 정책(xattr) 현황 =====\n'
+        getfattr -R -d -m user.cafs.policy "$WORK_BACKING" 2>&1 \
+            || printf '(읽을 수 없음)\n'
+
+        printf '\n===== API /api/policies =====\n'
+        curl -sG --data-urlencode "path=$WORK_MOUNT" \
+             "http://127.0.0.1:${API_PORT}/api/policies" 2>&1 \
+            || printf '(API 응답 없음)\n'
+
+        printf '\n===== 로그 (각 파일 마지막 50줄) =====\n'
+        for log in "$REPO_ROOT"/.webui_test/logs/*.log; do
+            [ -f "$log" ] || continue
+            printf '\n--- %s ---\n' "$(basename "$log")"
+            tail -n 50 "$log" 2>&1
+        done
+    } >"$out" 2>&1
+
+    printf '    %s증거 저장: %s%s\n' "$C_DIM" "${out#$REPO_ROOT/}" "$C_RESET"
+}
+
 # 사람에게 판정을 묻는다.
 #   ask <절> <항목이름> <할 것> <통과 조건> [실패시 안내]
 ask() {
@@ -152,9 +199,8 @@ ask() {
         case "$answer" in
             p|P) record "$section_id" "$name" "PASS"; return 0 ;;
             f|F) record "$section_id" "$name" "FAIL"
-                 printf '    %s실패 사유를 한 줄로 (없으면 Enter): %s' "$C_DIM" "$C_RESET"
-                 local reason=""; read -r reason </dev/tty
-                 [ -n "$reason" ] && RESULTS+=("${section_id}|  └ 사유: ${reason}|NOTE")
+                 collect_evidence "$section_id" "$name"
+                 RESULTS+=("${section_id}|  └ 증거: .last_manual_evidence/$(printf '%02d' "$EVIDENCE_N")_§${section_id}.txt|NOTE")
                  return 0 ;;
             h|H) record "$section_id" "$name" "HOLD"; return 0 ;;
             s|S) record "$section_id" "$name" "SKIP"; return 0 ;;
@@ -467,18 +513,23 @@ fi
 # (POST /api/policy 가 전부 500). 2026-08-16 에 §3 에서 이걸로 막혔다.
 #
 # 그래서 여기서는 실제와 같은 순서로 시험한다 — 마운트로 만들고, 백업 경로에 건다.
+#
+# 시험용 파일은 작업 폴더($WORK_MOUNT) 안에 만든다. 마운트 최상위에 만들면
+# 중간에 죽었을 때 cleanup 이 못 지워서 찌꺼기가 남는다.
 if mountpoint -q "$MOUNT" 2>/dev/null; then
-    own_probe="정책쓰기시험_$$"
-    if : >"$MOUNT/$own_probe" 2>/dev/null; then
+    mkdir -p "$WORK_MOUNT" 2>/dev/null
+    own_probe="$WORK_MOUNT/정책쓰기시험"
+    own_probe_backing="$WORK_BACKING/정책쓰기시험"
+    if : >"$own_probe" 2>/dev/null; then
         if setfattr -n user.cafs.policy -v "probe|X|X|X|X|X|X|X|deny" \
-                "$BACKING/$own_probe" 2>/dev/null; then
+                "$own_probe_backing" 2>/dev/null; then
             auto_result 2 "정책 쓰기 권한" "PASS" "마운트로 만든 파일에 정책을 걸 수 있다"
         else
-            own_owner="$(stat -c '%U:%G' "$BACKING/$own_probe" 2>/dev/null)"
+            own_owner="$(stat -c '%U:%G' "$own_probe_backing" 2>/dev/null)"
             auto_result 2 "정책 쓰기 권한" "FAIL" \
                 "백업 파일 소유자가 ${own_owner:-확인불가} 다 — 데몬이 sudo 로 떴는지 확인. 트러블슈팅/2026-08-16_웹UI_정책저장_500.md"
         fi
-        rm -f "$MOUNT/$own_probe" 2>/dev/null
+        rm -f "$own_probe" 2>/dev/null
     else
         auto_result 2 "정책 쓰기 권한" "SKIP" "마운트에 파일을 만들 수 없다"
     fi
@@ -494,14 +545,63 @@ say "  API    : http://127.0.0.1:${API_PORT}/api/context"
 say "  마운트 : $MOUNT"
 say "  로그   : $WEBUI_LOGS/"
 say ""
-say "  로그는 저장소 안의 숨김 폴더다(앞에 점). 이렇게 보면 된다:"
-say "      ls $WEBUI_LOGS/"
+say "  로그는 저장소 안의 숨김 폴더다(앞에 점). 직접 보려면:"
 say "      tail -n +1 $WEBUI_LOGS/*.log     ← 4개 한꺼번에"
 
-ask 2 "4개 서비스가 전부 떴다" \
-    "위 tail 명령으로 로그 4개를 본다" \
-    "aggregator / FUSE / API / frontend 넷 다 기동, 로그에 에러 없음" \
-    "어느 로그의 어느 줄인지 적어둔다" || true
+# --- 4개 서비스 기동 확인 (전부 자동) -----------------------------------------
+# 예전에는 사람더러 로그 4개를 눈으로 보라고 했다. 볼 이유가 없다 —
+# 프로세스가 살아 있는지, 포트가 열렸는지, 로그에 에러가 있는지는 전부 기계가 본다.
+# 사람은 FAIL 이 났을 때만 그 로그를 보면 된다.
+
+# 프로세스
+alive=0; dead=""
+for pid_file in "$REPO_ROOT"/.webui_test/pids/*.pid; do
+    [ -f "$pid_file" ] || continue
+    svc="$(basename "$pid_file" .pid)"
+    if kill -0 "$(cat "$pid_file" 2>/dev/null)" 2>/dev/null; then
+        alive=$((alive + 1))
+    else
+        dead="$dead $svc"
+    fi
+done
+if [ -n "$dead" ]; then
+    auto_result 2 "서비스 프로세스 생존" "FAIL" "죽은 것:$dead"
+elif [ "$alive" -eq 0 ]; then
+    auto_result 2 "서비스 프로세스 생존" "SKIP" "pid 파일이 없다 (--no-stack?)"
+else
+    auto_result 2 "서비스 프로세스 생존" "PASS" "${alive}개 살아 있음"
+fi
+
+# 마운트
+if mountpoint -q "$MOUNT" 2>/dev/null; then
+    auto_result 2 "FUSE 마운트" "PASS" "$MOUNT"
+else
+    auto_result 2 "FUSE 마운트" "FAIL" "$MOUNT 가 마운트돼 있지 않다"
+fi
+
+# API
+if curl -fsS "http://127.0.0.1:${API_PORT}/api/context" >/dev/null 2>&1; then
+    auto_result 2 "API 응답" "PASS" "포트 $API_PORT"
+else
+    auto_result 2 "API 응답" "FAIL" "GET /api/context 실패 — api.log 확인"
+fi
+
+# 프론트엔드 포트
+if curl -fsS -o /dev/null "http://127.0.0.1:${FRONTEND_PORT}/" 2>/dev/null; then
+    auto_result 2 "프론트엔드 응답" "PASS" "포트 $FRONTEND_PORT"
+else
+    auto_result 2 "프론트엔드 응답" "FAIL" "포트 $FRONTEND_PORT 응답 없음 — frontend.log 확인"
+fi
+
+# 로그의 에러 줄. 있으면 그 줄만 보여준다.
+log_errs="$(grep -inE 'traceback|^error|error:|exception|failed to' \
+              "$WEBUI_LOGS"/*.log 2>/dev/null | head -n 10 || true)"
+if [ -n "$log_errs" ]; then
+    auto_result 2 "로그에 에러 없음" "FAIL" "아래 줄 확인"
+    printf '%s\n' "$log_errs" | sed 's|^|      |'
+else
+    auto_result 2 "로그에 에러 없음" "PASS"
+fi
 fi
 
 # ===========================================================================
@@ -533,36 +633,65 @@ ask 3 "빈 문맥이 정상 표시된다" \
     "'감지된 ~가 없습니다' 안내 문구로 뜬다 (webui 모드는 감지기를 안 띄우므로 비어 있는 게 맞다)" \
     "카드가 아예 안 그려지거나 undefined/NaN/에러 화면이면 실패. Processes 는 안 비어 있어도 정상" || true
 
-ask 3 "빈 목록 스캔에 에러가 없다" \
-    "'정책 스캔 및 관리' → 폴더 선택 → 스캔" "목록이 비어도 에러가 안 난다" || true
+# 정책이 하나도 없는 폴더를 스캔한다. 바로 앞에서 fixture 를 만들었으므로
+# 아무 폴더나 고르면 목록이 비지 않는다 — 02_폴더상속 은 아직 정책이 없다.
+ask 3 "정책 없는 폴더를 스캔해도 에러가 없다" \
+    "'정책 스캔 및 관리' 에서 스캔 폴더를 02_폴더상속 으로 하고 [스캔]" \
+    "파일 2개가 '정책 없음' 으로 뜨고, 빨간 에러 토스트가 안 뜬다" || true
 
 ask 3 "파일/폴더 토글이 동작한다" \
     "파일↔폴더 토글 전환" "브라우저가 각각 파일·폴더 선택 모드로 바뀐다" || true
 
+# 통과 조건을 '저장 성공' 으로 두면 안 된다. 화면에 뜨는 토스트는
+# '정책이 성공적으로 주입/수정되었습니다.' 이고 잠깐 뜨다 사라진다.
+# 저장하면 목록이 저절로 대상 폴더로 옮겨가 다시 스캔된다(App.jsx:209, :218).
+# 스캔 폴더를 미리 맞춰 둘 필요는 없다 — 2026-08-18 이전에는 필요했다.
 ask 3 "파일에 deny 정책 저장" \
-    "01_기본/deny_대상.txt 선택 → action=deny → 저장" "저장 성공" \
-    "F12 콘솔의 빨간 줄을 캡처" || true
+    "'정책 저장' 에서 대상을 01_기본/deny_대상.txt 로 고르고 action=deny → [정책 저장]" \
+    "아래 목록에 deny_대상.txt 가 뜨고 action 이 deny 다" \
+    "'정책 저장 실패: ...' 토스트가 뜨면 그 문구가 서버 에러다" || true
 
-ask 3 "폴더에 deny+hide 정책 저장" \
-    "03_숨김/ 폴더 선택 → action=deny + hide 체크 → 저장" "저장 성공" || true
+# 화면에는 'hide' 라는 말이 없다. deny 를 고르면 나타나는 체크박스 문구를 그대로 쓴다.
+ask 3 "폴더에 deny + 숨김 정책 저장" \
+    "파일/폴더 토글을 폴더로 두고 대상을 03_숨김 폴더로 고른다 → action=deny → 아래 나타나는 '접근 차단 시 파일 목록에서도 숨기기' 체크 → [정책 저장]" \
+    "목록 맨 위에 '이 폴더 자체에 지금 적용 중인 정책입니다' 배너가 뜨고 action 이 deny + hide 다" || true
 
-ask 3 "목록에 둘 다 뜨고 아이콘이 구분된다" \
-    "다시 스캔" "두 정책이 뜨고 파일/폴더 아이콘이 다르다" || true
+# 저장은 화면이 어느 폴더를 보고 있느냐와 무관해야 한다.
+# 2026-08-18 이전에는 policy_root 를 스캔 폴더에서 뽑아서 400 으로 막혔다
+# — 트러블슈팅/2026-08-18_웹UI_정책저장이_스캔폴더에_묶임.md
+ask 3 "다른 폴더를 보는 중에도 저장된다" \
+    "스캔 폴더를 02_폴더상속 으로 둔 채, 대상만 01_기본/readonly_대상.txt 로 골라 action=read_only 로 저장" \
+    "아래 목록이 저절로 01_기본 으로 바뀌고 그 파일이 뜬다" \
+    "'Target file must be inside policy_root.' 가 뜨면 App.jsx:200 이 되돌아간 것이다" || true
 
-ask 3 "시간 범위 입력 (복수 구간·밤넘김)" \
-    "22~6 같은 밤넘김과 복수 구간을 넣어본다" "둘 다 입력·저장된다" || true
+# 스캔은 한 단계만 본다(api_server.py:437). 폴더를 바꿔가며 봐야 한다.
+ask 3 "파일·폴더 아이콘이 구분된다" \
+    "스캔 폴더를 01_기본 → 03_숨김 순으로 바꿔가며 [스캔]" \
+    "앞은 파일 아이콘, 뒤는 폴더 아이콘으로 다르게 나온다" || true
 
+ask 3 "시간 범위 입력 (밤넘김·복수 구간)" \
+    "01_기본/readonly_대상.txt 에 rule_id=t_night, 시작=22, 끝=6 으로 저장. 그다음 rule_id=t_multi, 시작=9,13 / 끝=12,18 로 저장" \
+    "목록의 두 줄에 시간이 넣은 그대로 나온다 — 22~6 과 9,13~12,18" \
+    "값이 잘리거나(9 만 남음) 순서가 바뀌면 실패" || true
+
+# 중복 검사는 policy_root = 대상의 부모 폴더 아래에서만 돈다 — api_server.py:557, :940.
+# 폴더가 다르면 같은 rule_id 를 써도 안 막는다. 그건 정상이다.
+# (2026-08-18 이전에는 이 범위가 화면의 스캔 폴더였다.)
 ask 3 "rule_id 중복이 409 로 거부된다" \
-    "방금 쓴 rule_id 로 다른 파일에 정책 생성" "409 에러 메시지가 화면에 뜬다" \
-    "그냥 저장되면 중복 검사가 깨진 것" || true
+    "deny_대상.txt 에 쓴 rule_id 를 같은 폴더의 readonly_대상.txt 에 그대로 넣어 저장" \
+    "409 에러 메시지가 화면에 뜬다" \
+    "01_기본 과 03_숨김 처럼 폴더가 다르면 안 막는 게 정상이다. 같은 폴더에서도 그냥 저장되면 실패" || true
 
 ask 3 "폴더 deny 를 자식 show 가 끊는다" \
     "02_폴더상속/ 에 deny, 그 안 안쪽_show.txt 에 show" \
     "안쪽_show.txt 에 '✅ 지금 적용 중', 상단에 폴더 정책 배너" || true
 
-ask 3 "같은 파일 두 줄이면 위험도 순" \
-    "01_기본/readonly_대상.txt 에 deny 와 show 를 둘 다" \
-    "show 만 '✅', deny 는 '⛔ 덮어써짐'" || true
+# 한 파일에 정책 '두 줄' 을 만드는 것이다. rule_id 가 같으면 덮어쓰기가 되어
+# 한 줄만 남으므로 반드시 다르게 줘야 한다.
+ask 3 "같은 파일에 두 줄이면 위험도 순으로 뽑힌다" \
+    "01_기본/deny_대상.txt 에 정책을 두 개 만든다 — ① rule_id=t_deny, action=deny ② rule_id=t_show, action=show" \
+    "목록에 두 줄이 다 뜨고, show 줄에만 '✅ 지금 적용 중', deny 줄에는 '⛔ 덮어써짐' 이 붙는다" \
+    "한 줄만 남으면 rule_id 를 같게 준 것이다" || true
 
 ask 3 "수정 폼에 기존 값이 채워진다" \
     "'수정' 클릭" "폼에 기존 값이 채워지고, 저장하면 반영된다" || true
@@ -602,9 +731,26 @@ if prepare_fixtures; then
     say "      · deny 파일 열기 시도      (op=open → [BLOCK], 여기서 막히는 게 정상)"
     say ""
 
-    note "이제 fuse_log.txt 를 볼 차례다" \
-         "데몬의 작업 디렉터리에 있다. webui 모드면 저장소 루트다:" \
-         "    tail -30 $REPO_ROOT/fuse_log.txt"
+    # write_log() 가 fopen("fuse_log.txt", "a") 로 **상대 경로** 에 쓴다
+    # (fuse_passthrough.c:107). 그래서 파일은 데몬의 작업 디렉터리에 생긴다.
+    # 저장소 루트라고 단정하지 말고 /proc 으로 실제 위치를 찾는다.
+    fuse_pid="$(pgrep -f 'caafs_daemon' | head -n 1)"
+    fuse_cwd=""
+    [ -n "$fuse_pid" ] && fuse_cwd="$(readlink -f "/proc/$fuse_pid/cwd" 2>/dev/null)"
+    FUSE_LOG="${fuse_cwd:-$REPO_ROOT}/fuse_log.txt"
+
+    if [ -f "$FUSE_LOG" ]; then
+        auto_result 4 "fuse_log.txt 존재" "PASS" "$FUSE_LOG"
+        note "이제 fuse_log.txt 를 볼 차례다" \
+             "    tail -30 $FUSE_LOG"
+    else
+        auto_result 4 "fuse_log.txt 존재" "FAIL" \
+            "${FUSE_LOG} 가 없다 — 데몬 작업 디렉터리: ${fuse_cwd:-알 수 없음}"
+        note "로그 파일을 못 찾았다" \
+             "write_log() 가 상대 경로에 쓰기 때문에 데몬을 어디서 띄웠느냐에 따라 위치가 달라진다." \
+             "직접 찾으려면:" \
+             "    ls -l /proc/\$(pgrep -f caafs_daemon)/cwd"
+    fi
     pause
 
     ask 4 "로그에 조작 기록이 남는다" \

@@ -164,7 +164,11 @@ run_webui() {
     # Root is not required to mount: fusermount3 is setuid. -o allow_other is
     # not root-only either -- /etc/fuse.conf carries user_allow_other, which
     # SETUP.sh:41 installs.
-    "${ROOT_DIR}/caafs_daemon" "$MOUNT_DIR" -f -s -d -o allow_other \
+    #
+    # 저장소 루트에서 실행한다. write_log() 가 fuse_log.txt 를 **상대 경로**로 열기
+    # 때문에(fuse_passthrough.c:107) 데몬의 작업 디렉터리에 로그가 생긴다.
+    # cd 를 안 걸면 test.sh 를 어디서 실행했느냐에 따라 로그 위치가 달라진다.
+    ( cd "$ROOT_DIR" && exec ./caafs_daemon "$MOUNT_DIR" -f -s -d -o allow_other ) \
         >"${WEBUI_LOG_DIR}/fuse.log" 2>&1 &
     echo "$!" >"${WEBUI_PID_DIR}/fuse.pid"
     if ! wait_for_mount "$MOUNT_DIR" 20; then
