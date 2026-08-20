@@ -118,6 +118,7 @@ make qa-list       # 테스트 대상 커버리지 요약
 make qa-manual     # 수동 QA 진행 도우미(대화형) → QA/.last_manual_report.md
 bash QA/e2e/02_wifi_deny_hide.sh --only 3    # 케이스 하나만 재현
 bash QA/manual_qa.sh --from 5                # 수동 QA 를 §5 부터
+bash QA/tools/auto_close_probe.sh --pdf      # auto_close 를 USB 없이 실측(X11 필요)
 ```
 
 | 파일 | 역할 |
@@ -127,6 +128,7 @@ bash QA/manual_qa.sh --from 5                # 수동 QA 를 §5 부터
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
 | `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다 |
 | `QA/tools/qa_lib.sh` | e2e 공통 함수(마운트·assert·집계) |
+| `QA/tools/auto_close_probe.sh` | `auto_run`/`auto_close` 를 **USB 없이** 재현하고 창 개폐를 자동 판정 → `QA/.last_auto_close_probe.md` |
 | `QA/e2e/01~07_*.sh` | 시나리오별 자동 검증 |
 
 주의사항:
@@ -280,6 +282,10 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
   `ContextRegistry._parse_policy()`. 포맷을 바꾸면 셋 다 맞춰야 한다.
 - `auto_run` / `auto_close`는 FUSE 데몬이 아니라 `external_app.py`가 집행한다(마운트 경로를 주기적으로
   재스캔 → 전 문맥 AND 평가 → `xdg-open`, 종료 시 `wmctrl`로 해당 창 우선 종료).
+  **재스캔은 점(`.`)으로 시작하는 디렉터리를 통째로 건너뛴다**(`refresh_registry()`의
+  `dirs[:] = [d for d in dirs if not d.startswith('.')]`). 숨김 폴더 안의 파일에 `auto_run`을
+  걸면 조용히 무시된다 — QA 픽스처를 `.qa_*` 같은 이름으로 만들면 결함으로 오인하게 된다
+  (2026-08-20 `auto_close_probe.sh` 첫 실행에서 실제로 겪음).
 
 ### IPC 요약
 

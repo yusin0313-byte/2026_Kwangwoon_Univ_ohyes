@@ -32,3 +32,7 @@ fuse_log.txt.1
 
 # test.sh webui mode state (logs, pids)
 .webui_test/
+
+# auto_close_probe.sh 산출물 (창 스냅샷·리포트)
+QA/.autoclose_probe/
+QA/.last_auto_close_probe.md

@@ -1,6 +1,13 @@
 # 같은 파일을 미리 열어두면 auto_close 가 자기 창도 못 닫는다
 
-2026-08-18 수동 QA §7 에서 관측. **원인 미확정.**
+2026-08-18 수동 QA §7 에서 관측. **2026-08-20 원인 확정** —
+`QA/tools/auto_close_probe.sh` 로 하드웨어 없이 재현했다.
+
+> **한 줄 요약**
+> 단일 인스턴스 앱(gedit·LibreOffice)은 **같은 파일이 이미 열려 있으면 새 창을
+> 만들지 않는다.** 그래서 `find_opened_window()` 의 후보가 0 이 되고,
+> `window_id = None` 인 채로 `pkill -f <경로>` 폴백까지 내려가는데 그 `pkill`
+> 도 아무것도 못 죽인다. **결국 조용히 끝난다.**
 
 ## 본 것
 
@@ -13,6 +20,75 @@
 
 3~4 만 실패한다. 즉 **평소엔 닫히는데, 사용자가 같은 파일을 이미 열어둔 상태에서만
 자기가 연 창도 못 닫는다.**
+
+## 2026-08-20 실측 — 확정
+
+`bash QA/tools/auto_close_probe.sh` (USB 없이 `fake_context.py` 로 문맥 주입).
+대상은 `.txt`, 앱은 gedit.
+
+| 시나리오 | 열림 | 닫힘 | `[auto_close]` 줄 |
+|---|---|---|---|
+| `A_clean` (평소) | 1 | 1 | `closed via window 0x02e000f8` |
+| `B_preopen` (미리 열어둠) | **0** | 0 | `closed via process fallback` |
+
+`B_preopen` 의 로그 3줄이 전부를 말한다.
+
+```
+[auto_run] context matched, opening: .../자동실행_대상.txt      ← xdg-open 은 불렸다
+[auto_close] closed via process fallback: .../자동실행_대상.txt  ← 창을 못 찾았다
+[auto_run reset] .../자동실행_대상.txt
+```
+
+**창은 하나도 새로 생기지 않았다.** 미리 열어둔 gedit 창(`0x02e000f8`)이
+포커스만 받았다. 그리고 `pkill -f <경로>` 가 돌았는데도 그 창은 살아남았다.
+
+### 확정된 메커니즘
+
+```
+사용자가 파일을 먼저 연다
+        ↓
+문맥 진입 → external_app 이 xdg-open 호출
+        ↓
+gedit 은 단일 인스턴스 + 그 파일이 이미 열려 있음
+   → 새 창을 안 만들고 기존 창을 raise 만 한다
+        ↓
+find_opened_window(): previous_windows 대비 새 창 = 0 개
+   → title_matches 0, pid_matches 0, candidates 0
+   → 4 초 기다리다 None 반환                        (external_app.py:226)
+        ↓
+window_id = None 으로 세션 저장
+        ↓
+문맥 이탈 → close_auto_run_process()
+   → window_id 가 없으니 wmctrl 을 아예 안 부른다   (external_app.py:259)
+   → pkill -f <파일경로> 폴백                        (external_app.py:271)
+        ↓
+그 gedit 프로세스의 cmdline 에는 파일 경로가 없다
+   (xdg-open 이 D-Bus/gio 로 넘겼고, 앱은 --gapplication-service 로 떠 있다)
+   → pkill 이 아무것도 못 죽인다
+        ↓
+아무 일도 일어나지 않고 조용히 끝난다
+```
+
+**A_clean 이 통과하는 이유도 같이 설명된다** — 그땐 gedit 이 안 떠 있어서
+새 창이 실제로 생기고, 제목 매칭이 성공해 `window_id` 가 잡힌다.
+
+### 부수적으로 확정된 것
+
+- `pid_matches` 갈래(`external_app.py:222`)는 **원리상 죽은 코드**다.
+  `Popen(["xdg-open", ...]).pid` 는 `xdg-open` 스크립트의 PID 이고,
+  창을 가진 프로세스는 gedit/soffice 로 **PID 가 다르다.** A_clean 이
+  통과한 것도 제목 매칭 덕분이지 PID 매칭 덕분이 아니다.
+- `pkill -f` 폴백은 **이 사례에서 아무것도 못 죽였다.** 못 죽이는 것도 문제지만,
+  cmdline 에 경로가 우연히 들어 있는 남의 프로세스는 죽일 수 있다는 위험은
+  그대로다. 실효는 없고 위험만 있는 경로다.
+
+### 아직 확인 안 된 것
+
+`.pdf`(Evince) · `.odt`(LibreOffice) 는 이번 실측에 안 넣었다. LibreOffice 는
+콜드 스타트가 4 초를 넘기므로 **`A_clean` 에서도 실패할 것으로 본다**
+(`find_opened_window(timeout=4)`). 확인은 `--pdf --file <odt>` 로.
+
+---
 
 ## 어디를 봐야 하나
 
