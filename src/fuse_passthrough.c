@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #define FUSE_USE_VERSION 31
 #include <fuse.h>
 #include <stdio.h>
@@ -86,7 +87,8 @@ static void write_log(const char *fmt, ...) {
     if (!fp) return;
 
     time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
+    struct tm tm_snapshot;
+    struct tm *tm_info = localtime_r(&now, &tm_snapshot);
     pid_t pid = getpid();
 
     if (tm_info) {
@@ -177,10 +179,19 @@ static void *ctx_watch(void *arg) {
 }
 
 
-static int get_current_hour() {
+static void get_current_time(int *hour, int *minute, int *iso_weekday) {
     time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    return tm_info->tm_hour;
+    struct tm tm_snapshot;
+    struct tm *tm_info = localtime_r(&now, &tm_snapshot);
+    if (tm_info == NULL) {
+        *hour = 0;
+        *minute = 0;
+        *iso_weekday = 1;
+        return;
+    }
+    *hour = tm_info->tm_hour;
+    *minute = tm_info->tm_min;
+    *iso_weekday = tm_info->tm_wday == 0 ? 7 : tm_info->tm_wday;
 }
 
 static char *trim_spaces(char *value) {
@@ -230,9 +241,11 @@ static int evaluate_policy_node(const char *path, char *out_action) {
     policy_buf[res] = '\0';
     char raw_policy[4096];
     snprintf(raw_policy, sizeof(raw_policy), "%s", policy_buf);
-    int current_hour = get_current_hour();
+    int current_hour = 0, current_minute = 0, iso_weekday = 0;
+    get_current_time(&current_hour, &current_minute, &iso_weekday);
 
-    write_log("[POLICY_NODE] path=%s hour=%d raw_xattr=%s", path, current_hour, raw_policy);
+    write_log("[POLICY_NODE] path=%s time=%02d:%02d weekday=%d raw_xattr=%s",
+              path, current_hour, current_minute, iso_weekday, raw_policy);
 
     int best_status = POLICY_ALLOW;
     int best_rank = 0;
@@ -244,8 +257,9 @@ static int evaluate_policy_node(const char *path, char *out_action) {
         line = trim_spaces(line);
         if (line[0] != '\0') {
             char local_action[64] = {0};
-            int status = policy_eval_line(line, current_hour, shm_read(),
-                                          local_action, sizeof(local_action));
+            int status = policy_eval_line_at(line, current_hour, current_minute,
+                                             iso_weekday, shm_read(), local_action,
+                                             sizeof(local_action));
             int rank = policy_severity(status);
 
             if (status != POLICY_ALLOW && rank > best_rank) {

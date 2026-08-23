@@ -141,11 +141,44 @@ class ContextRegistryRefreshTests(unittest.TestCase):
             self.assertEqual(["device:usb:disk:123:drive"], policy["device"])
             self.assertTrue(policy["auto_close"])
 
+    def test_negative_context_conditions_are_preserved_for_auto_run(self):
+        with tempfile.TemporaryDirectory() as mount_point:
+            target_file = os.path.join(mount_point, "report.txt")
+            Path(target_file).touch()
+            registry = external_app.ContextRegistry(mount_point)
+            raw_policy = b"rule-4|X|X|!office-wifi|!approved-bt|!/usr/bin/remote|!vpn:on|!device:usb:disk:approved:drive|auto_run"
+
+            with mock.patch.object(external_app.os, "getxattr", return_value=raw_policy, create=True):
+                registry.refresh_registry()
+
+            policy = registry.registry[f"{target_file}#rule-4"]
+            self.assertTrue(policy["wifi_negated"])
+            self.assertEqual(["office-wifi"], policy["wifi"])
+            self.assertTrue(policy["network_negated"])
+
+    def test_malformed_context_condition_does_not_register_auto_run_policy(self):
+        with tempfile.TemporaryDirectory() as mount_point:
+            target_file = os.path.join(mount_point, "report.txt")
+            Path(target_file).touch()
+            registry = external_app.ContextRegistry(mount_point)
+            for wifi in (",", "office,", ",office", "office,,guest"):
+                with mock.patch.object(external_app.os, "getxattr", return_value=f"bad|X|X|{wifi}|X|auto_run".encode(), create=True):
+                    registry.refresh_registry()
+                self.assertEqual({}, registry.registry, wifi)
+
+    def test_context_condition_parser_rejects_empty_or_mixed_csv_items(self):
+        parser = external_app.ContextRegistry._parse_context_condition
+        self.assertEqual((True, ["office", "guest"]), parser("! office , guest "))
+        for value in ("!", ",", ",,", "office,", ",office", "office,,guest",
+                      "office, !guest", "!office,!guest", "!X", "office, ,guest"):
+            self.assertIsNone(parser(value), value)
+
 
 class ContextMatchingTests(unittest.TestCase):
     def test_all_configured_dimensions_must_match(self):
         policy = {
-            "time_ranges": [(9, 18)],
+            "time_ranges": [(9 * 60, 18 * 60 + 59)],
+            "weekdays": [],
             "wifi": ["aa:bb"],
             "bt": ["11:22"],
             "process": ["/usr/bin/firefox"],
@@ -172,6 +205,7 @@ class ContextMatchingTests(unittest.TestCase):
     def test_x_means_no_condition(self):
         policy = {
             "time_ranges": [(-1, -1)],
+            "weekdays": [],
             "wifi": [],
             "bt": [],
             "process": [],
@@ -179,6 +213,66 @@ class ContextMatchingTests(unittest.TestCase):
             "device": [],
         }
         self.assertTrue(external_app.policy_matches_context(policy, {}, 3))
+
+    def test_negative_conditions_cover_wifi_bt_process_network_device_and_and(self):
+        policy = {
+            "time_ranges": [(-1, -1)], "weekdays": [],
+            "wifi": ["office-wifi", "guest-wifi"], "wifi_negated": True,
+            "bt": ["approved-bt"], "bt_negated": True,
+            "process": ["/usr/bin/remote"], "process_negated": True,
+            "network": ["vpn:on"], "network_negated": True,
+            "device": ["device:usb:disk:approved:drive"], "device_negated": True,
+        }
+        empty_context = {"wifi": [], "bt": [], "all_processes": [], "gateway": {"tun0": 0}, "devices": []}
+        self.assertTrue(external_app.policy_matches_context(policy, empty_context, 3))
+        self.assertFalse(external_app.policy_matches_context(policy, {**empty_context, "wifi": [{"bssid": "guest-wifi"}]}, 3))
+        self.assertFalse(external_app.policy_matches_context(policy, {**empty_context, "bt": [{"mac": "approved-bt"}]}, 3))
+        self.assertFalse(external_app.policy_matches_context(policy, {**empty_context, "all_processes": [{"path": "/usr/bin/remote"}]}, 3))
+        self.assertFalse(external_app.policy_matches_context(policy, {**empty_context, "gateway": {"tun0": 1}}, 3))
+        self.assertFalse(external_app.policy_matches_context(policy, {**empty_context, "devices": [{
+            "subsystem": "usb", "model": "disk", "serial": "approved", "name": "drive"
+        }]}, 3))
+
+    def test_negative_csv_is_not_or_across_its_values(self):
+        policy = {
+            "time_ranges": [(-1, -1)], "weekdays": [],
+            "wifi": ["office", "guest"], "wifi_negated": True,
+            "bt": [], "process": [], "network": [], "device": [],
+        }
+        self.assertTrue(external_app.policy_matches_context(policy, {"wifi": []}, 3))
+        self.assertFalse(external_app.policy_matches_context(policy, {"wifi": [{"bssid": "office"}]}, 3))
+        self.assertFalse(external_app.policy_matches_context(policy, {"wifi": [{"bssid": "guest"}]}, 3))
+
+    def test_minute_and_weekday_schedule_matches_fuse_semantics(self):
+        policy = {
+            "time_ranges": [(22 * 60 + 30, 6 * 60)],
+            "weekdays": [5],  # Friday start day
+            "wifi": [], "bt": [], "process": [], "network": [], "device": [],
+        }
+
+        self.assertTrue(external_app.policy_matches_context(policy, {}, 22, 30, 5))
+        self.assertTrue(external_app.policy_matches_context(policy, {}, 1, 0, 6))
+        self.assertFalse(external_app.policy_matches_context(policy, {}, 1, 0, 7))
+        self.assertTrue(external_app.policy_matches_context(policy, {}, 6, 0, 6))
+        self.assertFalse(external_app.policy_matches_context(policy, {}, 6, 1, 6))
+
+    def test_invalid_stored_times_never_become_unrestricted_auto_run(self):
+        registry = external_app.ContextRegistry("/tmp/not-used")
+        for start in ("09:15", "09:45", "9:00", "18:59"):
+            policy = {
+                "time_ranges": registry._parse_time_ranges(start, "10:00"),
+                "weekdays": [], "wifi": [], "bt": [], "process": [], "network": [], "device": [],
+            }
+            self.assertEqual([], policy["time_ranges"])
+            self.assertFalse(external_app.policy_matches_context(policy, {}, 9, 30, 1))
+        self.assertEqual([], registry._parse_time_ranges("X", "09:15"))
+
+    def test_parser_preserves_option_and_reads_weekdays(self):
+        policy = external_app.ContextRegistry._parse_policy(
+            "r|09:00|09:30|X|X|X|X|X|auto_run|true|1,3,5"
+        )
+        self.assertEqual("1,3,5", policy["weekdays"])
+        self.assertTrue(policy["auto_close"])
 
 
 class AutoCloseWindowTests(unittest.TestCase):

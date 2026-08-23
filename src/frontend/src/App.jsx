@@ -23,10 +23,23 @@ import {
   Wifi,
   X
 } from "lucide-react";
+import {
+  EMPTY_CONTEXT_VALUE,
+  formatContextCondition,
+  parseContextCondition,
+  serializeContextCondition
+} from "./policyCondition";
+import {
+  convertLegacyRange,
+  isLegacyHour,
+  normalizeScheduleForSave,
+  splitTimeValue,
+  timeInputValue
+} from "./policySchedule";
 
 const API_BASE_URL = "http://localhost:5000/api";
 const ACTIONS = ["deny", "read_only", "auto_run", "show"];
-const EMPTY_CONTEXT_VALUE = "X";
+const WEEKDAY_LABELS = ["월", "화", "수", "목", "금", "토", "일"];
 
 const parentDirectory = (path) => {
   const normalized = String(path || "").replace(/\/+$/, "");
@@ -46,9 +59,9 @@ const splitContextValue = (value) => {
   return value.split(",").map((item) => item.trim()).filter(Boolean);
 };
 
-const splitTimeValue = (value) => {
-  if (!value || value === EMPTY_CONTEXT_VALUE) return [];
-  return value.split(",").map((item) => item.trim()).filter(Boolean);
+const formatWeekdays = (value) => {
+  const days = splitContextValue(value).map(Number).filter((day) => day >= 1 && day <= 7);
+  return days.length ? days.map((day) => WEEKDAY_LABELS[day - 1]).join(", ") : "제한 없음";
 };
 
 const formatFileSize = (size) => {
@@ -93,6 +106,8 @@ function App() {
     rule_id: "",
     start: "",
     end: "",
+    time_modified: false,
+    weekdays: EMPTY_CONTEXT_VALUE,
     wifi: EMPTY_CONTEXT_VALUE,
     bt: EMPTY_CONTEXT_VALUE,
     process: EMPTY_CONTEXT_VALUE,
@@ -198,14 +213,20 @@ function App() {
 
     const ruleId = policyForm.rule_id.trim() || createRuleId(targetFile);
     const policyRoot = scanPath.trim() || parentDirectory(targetFile);
+    const normalizedSchedule = normalizeScheduleForSave(
+      policyForm.start, policyForm.end, policyForm.time_modified
+    );
     const payload = {
       ...policyForm,
+      ...normalizedSchedule,
       target_file: targetFile,
       rule_id: ruleId,
       policy_root: policyRoot
     };
 
-    setPolicyForm((current) => ({ ...current, rule_id: ruleId }));
+    setPolicyForm((current) => ({
+      ...current, rule_id: ruleId, ...normalizedSchedule, time_modified: false
+    }));
     setScanPath(policyRoot);
 
     setLoading((prev) => ({ ...prev, submit: true }));
@@ -229,6 +250,8 @@ function App() {
       rule_id: policy.rule_id || "",
       start: policy.start || EMPTY_CONTEXT_VALUE,
       end: policy.end || EMPTY_CONTEXT_VALUE,
+      time_modified: false,
+      weekdays: policy.weekdays || EMPTY_CONTEXT_VALUE,
       wifi: policy.wifi || EMPTY_CONTEXT_VALUE,
       bt: policy.bt || EMPTY_CONTEXT_VALUE,
       process: policy.process || EMPTY_CONTEXT_VALUE,
@@ -249,6 +272,8 @@ function App() {
       rule_id: createRuleId(targetFile),
       start: EMPTY_CONTEXT_VALUE,
       end: EMPTY_CONTEXT_VALUE,
+      time_modified: false,
+      weekdays: EMPTY_CONTEXT_VALUE,
       wifi: EMPTY_CONTEXT_VALUE,
       bt: EMPTY_CONTEXT_VALUE,
       process: EMPTY_CONTEXT_VALUE,
@@ -648,9 +673,12 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
           startValue={form.start}
           endValue={form.end}
           onChange={(nextStart, nextEnd) => {
-            onChange((prev) => ({ ...prev, start: nextStart, end: nextEnd }));
+            onChange((prev) => ({
+              ...prev, start: nextStart, end: nextEnd, time_modified: true
+            }));
           }}
         />
+        <WeekdaySelector value={form.weekdays} onChange={(value) => update("weekdays", value)} />
         <MultiContextSelector
           label="Wi-Fi 문맥"
           value={form.wifi}
@@ -1031,6 +1059,7 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                 <th className="px-4 py-3">Rule ID</th>
                 <th className="px-4 py-3">Start</th>
                 <th className="px-4 py-3">End</th>
+                <th className="px-4 py-3">요일</th>
                 <th className="px-4 py-3">Wi-Fi</th>
                 <th className="px-4 py-3">BT</th>
                 <th className="px-4 py-3">Process</th>
@@ -1044,7 +1073,7 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
             <tbody className="divide-y divide-slate-800 bg-caafs-panel2/40">
               {policies.length === 0 ? (
                 <tr>
-                  <td colSpan="12" className="px-4 py-10 text-center text-slate-400">
+                  <td colSpan="13" className="px-4 py-10 text-center text-slate-400">
                     표시할 정책이 없습니다. 서버 폴더를 선택하고 스캔하세요.
                   </td>
                 </tr>
@@ -1074,11 +1103,12 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                       </td>
                       <td className="px-4 py-3">{policy.start_t || policy.start || "-"}</td>
                       <td className="px-4 py-3">{policy.end_t || policy.end || "-"}</td>
-                      <td className="px-4 py-3">{policy.wifi || "-"}</td>
-                      <td className="px-4 py-3">{policy.bt || "-"}</td>
-                      <td className="max-w-xs break-all px-4 py-3">{policy.process || "-"}</td>
-                      <td className="max-w-xs break-all px-4 py-3">{policy.network || "-"}</td>
-                      <td className="max-w-xs break-all px-4 py-3">{policy.device || "-"}</td>
+                      <td className="px-4 py-3 whitespace-nowrap">{formatWeekdays(policy.weekdays)}</td>
+                      <td className="px-4 py-3">{formatContextCondition(policy.wifi)}</td>
+                      <td className="px-4 py-3">{formatContextCondition(policy.bt)}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{formatContextCondition(policy.process)}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{formatContextCondition(policy.network)}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{formatContextCondition(policy.device)}</td>
                       <td className="px-4 py-3">
                         <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
                           {hasDirectPolicy
@@ -1246,6 +1276,36 @@ function TextInput({ label, value, onChange, placeholder }) {
   );
 }
 
+function WeekdaySelector({ value, onChange }) {
+  const selectedDays = new Set(splitContextValue(value));
+  const toggleDay = (day) => {
+    const nextDays = new Set(selectedDays);
+    if (nextDays.has(String(day))) nextDays.delete(String(day));
+    else nextDays.add(String(day));
+    onChange(nextDays.size ? [...nextDays].sort((a, b) => Number(a) - Number(b)).join(",") : EMPTY_CONTEXT_VALUE);
+  };
+
+  return (
+    <fieldset className="block">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium text-slate-300">요일 문맥</span>
+        <span className="text-xs text-slate-500">선택하지 않으면 모든 요일</span>
+      </div>
+      <div className="mt-2 grid grid-cols-7 gap-1.5 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        {WEEKDAY_LABELS.map((label, index) => {
+          const day = String(index + 1);
+          return (
+            <label key={day} className="flex cursor-pointer flex-col items-center gap-1 rounded-md px-1 py-2 text-xs text-slate-200 transition hover:bg-slate-800/80">
+              <input type="checkbox" checked={selectedDays.has(day)} onChange={() => toggleDay(day)} className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30" />
+              {label}
+            </label>
+          );
+        })}
+      </div>
+    </fieldset>
+  );
+}
+
 function TimeRangeSelector({ startValue, endValue, onChange }) {
   const startItems = splitTimeValue(startValue);
   const endItems = splitTimeValue(endValue);
@@ -1288,6 +1348,12 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
     commitRows(nextRows);
   };
 
+  const convertLegacyRow = (index) => {
+    commitRows(rows.map((row, rowIndex) => (
+      rowIndex === index ? convertLegacyRange(row) : row
+    )));
+  };
+
   const addRow = () => {
     setDraftRows([...(noConditionSelected ? [] : rows), { start: "", end: "" }]);
   };
@@ -1305,6 +1371,7 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
         </span>
       </div>
       <div className="mt-2 space-y-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        <p className="px-2 text-xs text-slate-500">새 시간은 30분 단위(:00, :30)만 저장됩니다. 기존 정수 시간은 원래 범위를 유지하며, 변환을 선택할 때만 새 형식으로 바뀝니다.</p>
         <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
           <input
             type="checkbox"
@@ -1318,19 +1385,34 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
           선택 안 함
         </label>
         {!noConditionSelected && rows.map((row, index) => (
-          <div key={`time-range-${index}`} className="grid gap-2 rounded-md border border-slate-800 bg-slate-950/40 p-2 sm:grid-cols-[1fr_1fr_auto]">
-            <input
-              value={row.start}
-              onChange={(event) => updateRow(index, "start", event.target.value)}
-              placeholder="시작 시간"
-              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-            />
-            <input
-              value={row.end}
-              onChange={(event) => updateRow(index, "end", event.target.value)}
-              placeholder="종료 시간"
-              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-            />
+          <div key={`time-range-${index}`} className="rounded-md border border-slate-800 bg-slate-950/40 p-2">
+            <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
+            <div>
+              <input
+                type="time"
+                step="1800"
+                min="00:00"
+                max="23:30"
+                value={timeInputValue(row.start, false)}
+                readOnly={isLegacyHour(row.start) || isLegacyHour(row.end)}
+                onChange={(event) => updateRow(index, "start", event.target.value)}
+                className="w-full min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+              />
+              {isLegacyHour(row.start) && <p className="mt-1 text-xs text-slate-500">기존 의미: {timeInputValue(row.start, false)}</p>}
+            </div>
+            <div>
+              <input
+                type="time"
+                step="1800"
+                min="00:00"
+                max="23:30"
+                value={timeInputValue(row.end, true)}
+                readOnly={isLegacyHour(row.start) || isLegacyHour(row.end)}
+                onChange={(event) => updateRow(index, "end", event.target.value)}
+                className="w-full min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+              />
+              {isLegacyHour(row.end) && <p className="mt-1 text-xs text-slate-500">기존 의미: {String(Number(row.end)).padStart(2, "0")}:59</p>}
+            </div>
             <button
               type="button"
               onClick={() => removeRow(index)}
@@ -1338,6 +1420,13 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
             >
               삭제
             </button>
+            </div>
+            {(isLegacyHour(row.start) || isLegacyHour(row.end)) && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-amber-400/30 bg-amber-400/5 px-2 py-2 text-xs text-amber-100">
+                <span>기존 범위({timeInputValue(row.start, false)}~{timeInputValue(row.end, true)})를 새 30분 단위로 바꾸면 종료가 {convertLegacyRange(row).end}가 되어 범위가 줄어듭니다.</span>
+                <button type="button" onClick={() => convertLegacyRow(index)} className="rounded border border-amber-300/50 px-2 py-1 font-semibold hover:bg-amber-300/10">30분 단위로 변경</button>
+              </div>
+            )}
           </div>
         ))}
         <button
@@ -1353,11 +1442,11 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
 }
 
 function MultiContextSelector({ label, value, onChange, options, emptyText }) {
-  const selectedValues = splitContextValue(value);
+  const { values: selectedValues, negated } = parseContextCondition(value);
   const selectedSet = new Set(selectedValues);
 
-  const updateSelectedValues = (nextValues) => {
-    onChange(nextValues.length > 0 ? nextValues.join(",") : EMPTY_CONTEXT_VALUE);
+  const updateSelectedValues = (nextValues, nextNegated = negated) => {
+    onChange(serializeContextCondition(nextValues, nextNegated));
   };
 
   const toggleValue = (optionValue) => {
@@ -1378,6 +1467,22 @@ function MultiContextSelector({ label, value, onChange, options, emptyText }) {
         </span>
       </div>
       <div className="mt-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        <div className="mb-2 grid grid-cols-2 gap-1 rounded-md bg-slate-900/80 p-1 text-xs font-semibold">
+          <button
+            type="button"
+            onClick={() => updateSelectedValues(selectedValues, false)}
+            className={`rounded px-2 py-1.5 transition ${!negated ? "bg-sky-400 text-slate-950" : "text-slate-400 hover:text-slate-100"}`}
+          >
+            일치
+          </button>
+          <button
+            type="button"
+            onClick={() => updateSelectedValues(selectedValues, true)}
+            className={`rounded px-2 py-1.5 transition ${negated ? "bg-sky-400 text-slate-950" : "text-slate-400 hover:text-slate-100"}`}
+          >
+            불일치
+          </button>
+        </div>
         <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
           <input
             type="checkbox"
