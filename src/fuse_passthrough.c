@@ -1,3 +1,5 @@
+/* Keep POSIX localtime_r() while retaining glibc's usleep()/dirent extensions. */
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define FUSE_USE_VERSION 31
 #include <fuse.h>
