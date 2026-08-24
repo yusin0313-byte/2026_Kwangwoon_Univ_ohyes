@@ -6,7 +6,7 @@ PKG_MODULES := gio-2.0 fuse3
 
 # [컴파일러 플래그] 
 # pkg-config로 필요한 모든 헤더 경로(-I)와 매크로(-D)를 한 번에 가져옵니다.
-CFLAGS := -Wall -g -Iinclude $(shell pkg-config --cflags $(PKG_MODULES))
+CFLAGS := -Wall -g -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Iinclude $(shell pkg-config --cflags $(PKG_MODULES))
 
 # [링커 플래그 분리]
 LDFLAGS_CTX  := -lpthread -lncurses -lrt $(shell pkg-config --libs gio-2.0)
