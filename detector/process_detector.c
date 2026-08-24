@@ -143,6 +143,7 @@ int send_process_batch(ProcessInfo all_processes[], int total_count, int start_i
     memset(&dgram, 0, sizeof(DGRAM_Event));
 
     dgram.type = PROCESS;
+    dgram.timestamp = time(NULL); /*이 배치를 보내는 시각*/
 
     int remain = total_count - start_index;
     int batch_count = remain > PROCESS_BATCH_SIZE ? PROCESS_BATCH_SIZE : remain;

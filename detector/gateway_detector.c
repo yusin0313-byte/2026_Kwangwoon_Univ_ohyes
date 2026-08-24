@@ -266,6 +266,7 @@ int main ()
             DGRAM_Event sent_data;
             memset(&sent_data, 0, sizeof sent_data);
             sent_data.type = GATEWAY;          // ??caafs_struct.h ?類ㅼ뵥 ?袁⑹뒄
+            sent_data.timestamp = time(NULL);
             sent_data.data.GW = gw;       // ??caafs_struct.h ?類ㅼ뵥 ?袁⑹뒄
 
             sendto(aggregator_sock_fd, &sent_data, sizeof(DGRAM_Event), 0,

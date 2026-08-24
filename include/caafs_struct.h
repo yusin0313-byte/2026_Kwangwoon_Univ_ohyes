@@ -118,6 +118,7 @@ typedef enum
 typedef struct
 {
     DetectorType type;
+    time_t timestamp; /* 감지기가 이 값을 감지/전송한 시각 */
     union
     {
         BTDevice bt[MAX_BT_DEVICE];
@@ -141,6 +142,15 @@ typedef struct
     Gateway GW;
     DeviceTable Devices;
     ProcessSharedContext process;
+
+    /* 감지기별 마지막 갱신 시각 */
+    time_t bt_updated_at;
+    time_t connected_bt_updated_at;
+    time_t wifi_updated_at;
+    time_t connected_wifi_updated_at;
+    time_t process_updated_at;
+    time_t gateway_updated_at;
+    time_t device_updated_at;
 } Context;
 
 /*for FUSE -> external helper*/

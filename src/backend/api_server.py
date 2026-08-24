@@ -154,7 +154,14 @@ class Context(ctypes.Structure):
         ("connected_Wifi", Wifi),
         ("GW", Gateway),
         ("Devices", DeviceTable),
-        ("process", ProcessSharedContext)
+        ("process", ProcessSharedContext),
+        ("bt_updated_at", ctypes.c_long),
+        ("connected_bt_updated_at", ctypes.c_long),
+        ("wifi_updated_at", ctypes.c_long),
+        ("connected_wifi_updated_at", ctypes.c_long),
+        ("process_updated_at", ctypes.c_long),
+        ("gateway_updated_at", ctypes.c_long),
+        ("device_updated_at", ctypes.c_long)
     ]
 
 
@@ -183,7 +190,8 @@ def get_current_context():
                 "connected_wifi": None,
                 "connected_bt": [],
                 "gateway": None,
-                "devices": []
+                "devices": [],
+                "updated_at": {}
             }
 
             for w in ctx.Wifis:
@@ -259,6 +267,15 @@ def get_current_context():
             result["visible_processes"] = visible_processes
             result["hidden_processes"] = hidden_processes
             result["process"] = visible_processes
+            result["updated_at"] = {
+                "bt": ctx.bt_updated_at,
+                "connected_bt": ctx.connected_bt_updated_at,
+                "wifi": ctx.wifi_updated_at,
+                "connected_wifi": ctx.connected_wifi_updated_at,
+                "process": ctx.process_updated_at,
+                "gateway": ctx.gateway_updated_at,
+                "device": ctx.device_updated_at
+            }
 
             return result
 

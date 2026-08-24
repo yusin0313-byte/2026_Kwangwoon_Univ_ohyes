@@ -185,6 +185,7 @@ int main ()
         /*?„ì†¡*/
         DGRAM_Event sent_data = {0};
         sent_data.type = WIFI;
+        sent_data.timestamp = time(NULL);
         int copy_count = n > WIFI_SCAN_MAX ? WIFI_SCAN_MAX : n;
         memcpy(sent_data.data.wifi_context.Wifis, Wifis, sizeof(Wifi) * copy_count);
         scan_connected_wifi(&sent_data.data.wifi_context.connected_Wifi, Wifis, copy_count);
@@ -192,8 +193,9 @@ int main ()
         sendto(aggregator_sock_fd,&sent_data,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr, sizeof(addr));
 
         /*?°ê²°??wifi ?„ì†¡*/
-        DGRAM_Event connected_wifi;
+        DGRAM_Event connected_wifi = {0};
         connected_wifi.type = CONNECTED_WIFI;
+        connected_wifi.timestamp = time(NULL);
 
         if(get_connected_wifi(&connected_wifi.data.connected_Wifi) !=0) //?°ê²°??WIFI ?»ê¸°
         {

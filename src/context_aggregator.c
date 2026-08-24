@@ -55,11 +55,12 @@ void shm_init()
     fprintf(stdout, "shm settings ended.\n");
 }
 
-void shm_update_bt(BTDevice* new_context_bt)
+void shm_update_bt(BTDevice* new_context_bt, time_t updated_at)
 {
     sem_wait(shm_sema);
 
     memcpy(curr_context->bt, new_context_bt, sizeof(BTDevice) * MAX_BT_DEVICE);
+    curr_context->bt_updated_at = updated_at;
 
     mvprintw(1, 0, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
 
@@ -79,12 +80,13 @@ void shm_update_bt(BTDevice* new_context_bt)
     refresh();
 }
 
-void shm_update_connected_bt(BTDevice* new_connected_bt)
+void shm_update_connected_bt(BTDevice* new_connected_bt, time_t updated_at)
 {
     sem_wait(shm_sema);
 
     memset(curr_context->connected_bt, 0, sizeof(curr_context->connected_bt));
     memcpy(curr_context->connected_bt, new_connected_bt, sizeof(BTDevice) * MAX_CONNECTED_BT);
+    curr_context->connected_bt_updated_at = updated_at;
 
     mvprintw(2 + MAX_BT_DEVICE, 0, "=============== CONNECTED BT ===============");
     for (int i = 0; i < MAX_CONNECTED_BT; i++)
@@ -100,12 +102,13 @@ void shm_update_connected_bt(BTDevice* new_connected_bt)
     refresh();
 }
 
-void shm_update_wifi(Wifi* new_context_wifi, Wifi* connected_wifi)
+void shm_update_wifi(Wifi* new_context_wifi, Wifi* connected_wifi, time_t updated_at)
 {
     sem_wait(shm_sema);
 
     memset(curr_context->Wifis, 0, sizeof(curr_context->Wifis));
     memcpy(curr_context->Wifis, new_context_wifi, sizeof(Wifi) * WIFI_CONTEXT_NEEDED);
+    curr_context->wifi_updated_at = updated_at;
     memset(&curr_context->connected_Wifi, 0, sizeof(curr_context->connected_Wifi));
     if (connected_wifi != NULL && connected_wifi->signal != 0)
     {
@@ -129,7 +132,7 @@ void shm_update_wifi(Wifi* new_context_wifi, Wifi* connected_wifi)
     refresh();
 }
 
-void shm_update_connected_wifi(Wifi* connected_wifi)
+void shm_update_connected_wifi(Wifi* connected_wifi, time_t updated_at)
 {
     sem_wait(shm_sema);
 
@@ -138,6 +141,7 @@ void shm_update_connected_wifi(Wifi* connected_wifi)
     {
         memcpy(&curr_context->connected_Wifi, connected_wifi, sizeof(Wifi));
     }
+    curr_context->connected_wifi_updated_at = updated_at;
 
     mvprintw(3 + MAX_BT_DEVICE * 2 + 1, 0, "=============== CONNECTED WIFI ===============");
     if (curr_context->connected_Wifi.bssid[0] == '\0')
@@ -156,11 +160,12 @@ void shm_update_connected_wifi(Wifi* connected_wifi)
     refresh();
 }
 
-void shm_update_gateway(Gateway* gateway)
+void shm_update_gateway(Gateway* gateway, time_t updated_at)
 {
     sem_wait(shm_sema);
 
     memcpy(&curr_context->GW, gateway, sizeof(Gateway));
+    curr_context->gateway_updated_at = updated_at;
     mvprintw(3 + MAX_BT_DEVICE * 2 + 4, 0,
              "Gateway MAC: %s, subnet: %s, vpn: %d",
              curr_context->GW.gw_mac,
@@ -171,11 +176,12 @@ void shm_update_gateway(Gateway* gateway)
     refresh();
 }
 
-void shm_update_device(DeviceTable* devices)
+void shm_update_device(DeviceTable* devices, time_t updated_at)
 {
     sem_wait(shm_sema);
 
     memcpy(&curr_context->Devices, devices, sizeof(DeviceTable));
+    curr_context->device_updated_at = updated_at;
     mvprintw(3 + MAX_BT_DEVICE * 2 + 6, 0,
              "=============== DEVICE (%d) ===============",
              curr_context->Devices.count);
@@ -194,7 +200,7 @@ void shm_update_device(DeviceTable* devices)
     refresh();
 }
 
-void shm_update_process(ProcessContext* new_context_process)
+void shm_update_process(ProcessContext* new_context_process, time_t updated_at)
 {
     sem_wait(shm_sema);
 
@@ -213,6 +219,8 @@ void shm_update_process(ProcessContext* new_context_process)
         sem_post(shm_sema);
         return;
     }
+
+    curr_context->process_updated_at = updated_at;
 
     if (start + count > MAX_PROCESS_CONTEXT)
     {
@@ -361,32 +369,33 @@ int main()
 
                 if (recv_data.type == BT)
                 {
-                    shm_update_bt(recv_data.data.bt);
+                    shm_update_bt(recv_data.data.bt, recv_data.timestamp);
                 }
                 else if (recv_data.type == CONNECTED_BT)
                 {
-                    shm_update_connected_bt(recv_data.data.connected_bt);
+                    shm_update_connected_bt(recv_data.data.connected_bt, recv_data.timestamp);
                 }
                 else if (recv_data.type == WIFI)
                 {
                     shm_update_wifi(recv_data.data.wifi_context.Wifis,
-                                    &recv_data.data.wifi_context.connected_Wifi);
+                                    &recv_data.data.wifi_context.connected_Wifi,
+                                    recv_data.timestamp);
                 }
                 else if (recv_data.type == CONNECTED_WIFI)
                 {
-                    shm_update_connected_wifi(&recv_data.data.connected_Wifi);
+                    shm_update_connected_wifi(&recv_data.data.connected_Wifi, recv_data.timestamp);
                 }
                 else if (recv_data.type == GATEWAY)
                 {
-                    shm_update_gateway(&recv_data.data.GW);
+                    shm_update_gateway(&recv_data.data.GW, recv_data.timestamp);
                 }
                 else if (recv_data.type == DEVICE)
                 {
-                    shm_update_device(&recv_data.data.Devices);
+                    shm_update_device(&recv_data.data.Devices, recv_data.timestamp);
                 }
                 else if (recv_data.type == PROCESS)
                 {
-                    shm_update_process(&recv_data.data.process);
+                    shm_update_process(&recv_data.data.process, recv_data.timestamp);
                 }
             }
             else

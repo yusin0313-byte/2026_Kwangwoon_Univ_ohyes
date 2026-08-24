@@ -57,6 +57,7 @@ static int send_top20(void)
     DGRAM_Event dgram;
     memset(&dgram, 0, sizeof(dgram));
     dgram.type = BT;
+    dgram.timestamp = time(NULL);
     memcpy(dgram.data.bt, table, sizeof(BTDevice) * MAX_BT_DEVICE);
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
@@ -96,6 +97,7 @@ static int send_connected(void)
     DGRAM_Event dgram;
     memset(&dgram, 0, sizeof(dgram));
     dgram.type = CONNECTED_BT;
+    dgram.timestamp = time(NULL);
     memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice) * MAX_CONNECTED_BT);
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
