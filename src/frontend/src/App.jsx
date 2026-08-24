@@ -1,0 +1,1315 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  Bluetooth,
+  Check,
+  ChevronUp,
+  Cpu,
+  Database,
+  File,
+  FileLock2,
+  Folder,
+  FolderSearch,
+  HardDrive,
+  Eye,
+  EyeOff,
+  Loader2,
+  Network,
+  Pencil,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  Wifi,
+  X
+} from "lucide-react";
+
+const API_BASE_URL = "http://localhost:5000/api";
+const ACTIONS = ["deny", "read_only", "auto_run", "show"];
+const EMPTY_CONTEXT_VALUE = "X";
+
+const splitContextValue = (value) => {
+  if (!value || value === EMPTY_CONTEXT_VALUE) return [];
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
+};
+
+const splitTimeValue = (value) => {
+  if (!value || value === EMPTY_CONTEXT_VALUE) return [];
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
+};
+
+const formatFileSize = (size) => {
+  if (size === null || size === undefined) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let nextSize = Number(size);
+  let unitIndex = 0;
+  while (nextSize >= 1024 && unitIndex < units.length - 1) {
+    nextSize /= 1024;
+    unitIndex += 1;
+  }
+  return `${nextSize >= 10 || unitIndex === 0 ? nextSize.toFixed(0) : nextSize.toFixed(1)} ${units[unitIndex]}`;
+};
+
+const formatModifiedAt = (timestamp) => {
+  if (!timestamp) return "";
+  return new Date(timestamp * 1000).toLocaleString();
+};
+
+function App() {
+  const [context, setContext] = useState({
+    wifi: [],
+    bt: [],
+    process: [],
+    all_processes: [],
+    visible_processes: [],
+    hidden_processes: [],
+    connected_wifi: null,
+    connected_bt: [],
+    gateway: null,
+    devices: []
+  });
+  const [policies, setPolicies] = useState([]);
+  const [scanRootPolicy, setScanRootPolicy] = useState(null);
+  const [scanPath, setScanPath] = useState("");
+  const [showHiddenProcesses, setShowHiddenProcesses] = useState(false);
+  const [loading, setLoading] = useState({ context: false, policies: false, submit: false, delete: "" });
+  const [notice, setNotice] = useState(null);
+  const [policyForm, setPolicyForm] = useState({
+    target_file: "",
+    rule_id: "",
+    start: "",
+    end: "",
+    wifi: EMPTY_CONTEXT_VALUE,
+    bt: EMPTY_CONTEXT_VALUE,
+    process: EMPTY_CONTEXT_VALUE,
+    network: EMPTY_CONTEXT_VALUE,
+    device: EMPTY_CONTEXT_VALUE,
+    action: "deny",
+    hide: false,
+    auto_close: false
+  });
+
+  const showNotice = useCallback((type, message) => {
+    setNotice({ type, message });
+    window.clearTimeout(showNotice.timeoutId);
+    showNotice.timeoutId = window.setTimeout(() => setNotice(null), 5200);
+  }, []);
+
+  const requestJson = useCallback(async (path, options = {}) => {
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.message || data.error || `API request failed: ${response.status}`);
+    }
+    return data;
+  }, []);
+
+  const fetchContext = useCallback(async () => {
+    setLoading((prev) => ({ ...prev, context: true }));
+    try {
+      const data = await requestJson("/context");
+      setContext({
+        wifi: data.wifi || [],
+        bt: data.bt || [],
+        process: data.process || [],
+        all_processes: data.all_processes || data.process || [],
+        visible_processes: data.visible_processes || data.process || [],
+        hidden_processes: data.hidden_processes || [],
+        connected_wifi: data.connected_wifi || null,
+        connected_bt: data.connected_bt || [],
+        gateway: data.gateway || null,
+        devices: data.devices || []
+      });
+    } catch (error) {
+      showNotice("error", `문맥 정보를 불러오지 못했습니다. Flask 서버와 CAAFS 데몬을 확인하세요. (${error.message})`);
+    } finally {
+      setLoading((prev) => ({ ...prev, context: false }));
+    }
+  }, [requestJson, showNotice]);
+
+  const fetchPolicies = useCallback(async () => {
+    if (!scanPath.trim()) {
+      showNotice("error", "조회할 폴더 경로를 입력하세요.");
+      return;
+    }
+
+    setLoading((prev) => ({ ...prev, policies: true }));
+    try {
+      const data = await requestJson(`/policies?path=${encodeURIComponent(scanPath.trim())}`);
+      const result = Array.isArray(data) ? data : data.policies || [];
+      setPolicies(result);
+      setScanRootPolicy(Array.isArray(data) ? null : data.scan_root_effective_policy || null);
+      showNotice("success", `${result.length}개의 정책을 불러왔습니다.`);
+    } catch (error) {
+      setPolicies([]);
+      setScanRootPolicy(null);
+      showNotice("error", `정책 목록을 불러오지 못했습니다. (${error.message})`);
+    } finally {
+      setLoading((prev) => ({ ...prev, policies: false }));
+    }
+  }, [requestJson, scanPath, showNotice]);
+
+  const submitPolicy = async (event) => {
+    event.preventDefault();
+    if (!policyForm.target_file.trim() || !policyForm.rule_id.trim() || !scanPath.trim()) {
+      showNotice("error", "대상 파일 경로, 정책 ID, 정책 루트(조회 경로)는 필수입니다.");
+      return;
+    }
+
+    setLoading((prev) => ({ ...prev, submit: true }));
+    try {
+      await requestJson("/policy", {
+        method: "POST",
+        body: JSON.stringify({ ...policyForm, policy_root: scanPath.trim() })
+      });
+      showNotice("success", "정책이 성공적으로 주입/수정되었습니다.");
+      if (scanPath.trim()) {
+        await fetchPolicies();
+      }
+    } catch (error) {
+      showNotice("error", `정책 저장 실패: ${error.message}`);
+    } finally {
+      setLoading((prev) => ({ ...prev, submit: false }));
+    }
+  };
+
+  const editPolicy = (policy) => {
+    setPolicyForm({
+      target_file: policy.target_file || "",
+      rule_id: policy.rule_id || "",
+      start: policy.start || EMPTY_CONTEXT_VALUE,
+      end: policy.end || EMPTY_CONTEXT_VALUE,
+      wifi: policy.wifi || EMPTY_CONTEXT_VALUE,
+      bt: policy.bt || EMPTY_CONTEXT_VALUE,
+      process: policy.process || EMPTY_CONTEXT_VALUE,
+      network: policy.network || EMPTY_CONTEXT_VALUE,
+      device: policy.device || EMPTY_CONTEXT_VALUE,
+      action: policy.action || "deny",
+      hide: Boolean(policy.hide),
+      auto_close: Boolean(policy.auto_close)
+    });
+    showNotice("success", "선택한 정책을 수정 폼에 불러왔습니다.");
+  };
+
+  const deletePolicy = async (targetFile, ruleId) => {
+    if (!targetFile) {
+      showNotice("error", "삭제할 대상 파일 경로가 없습니다.");
+      return;
+    }
+
+    const deleteKey = `${targetFile}:${ruleId || ""}`;
+    setLoading((prev) => ({ ...prev, delete: deleteKey }));
+    try {
+      await requestJson("/policy", {
+        method: "DELETE",
+        body: JSON.stringify({ target_file: targetFile, rule_id: ruleId })
+      });
+      showNotice("success", "정책이 삭제되었습니다.");
+      await fetchPolicies();
+    } catch (error) {
+      showNotice("error", `정책 삭제 실패: ${error.message}`);
+    } finally {
+      setLoading((prev) => ({ ...prev, delete: "" }));
+    }
+  };
+
+  useEffect(() => {
+    fetchContext();
+    const intervalId = window.setInterval(fetchContext, 10000);
+    return () => window.clearInterval(intervalId);
+  }, [fetchContext]);
+
+  return (
+    <main className="min-h-screen bg-caafs-ink text-slate-100">
+      <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_top_right,rgba(56,189,248,0.16),transparent_32%),linear-gradient(180deg,rgba(15,23,42,0),rgba(7,17,31,0.92))]" />
+      <div className="relative mx-auto flex w-full max-w-[1680px] flex-col gap-6 px-4 py-5 sm:px-6 lg:px-8 xl:px-10">
+        <Header onRefresh={fetchContext} refreshing={loading.context} />
+        {notice && <Notice type={notice.type} message={notice.message} />}
+
+        <SystemOverview context={context} policyCount={policies.length} />
+
+        <section className="grid items-start gap-6 2xl:grid-cols-[minmax(0,1.7fr)_minmax(460px,0.8fr)]">
+          <ContextDashboard
+            context={context}
+            loading={loading.context}
+            showHiddenProcesses={showHiddenProcesses}
+            onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
+          />
+          <PolicyForm
+            context={context}
+            form={policyForm}
+            policyRoot={scanPath}
+            loading={loading.submit}
+            showHiddenProcesses={showHiddenProcesses}
+            onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
+            onChange={setPolicyForm}
+            onSubmit={submitPolicy}
+          />
+        </section>
+
+        <PolicyTable
+          policies={policies}
+          scanRootPolicy={scanRootPolicy}
+          scanPath={scanPath}
+          loading={loading}
+          onScanPathChange={setScanPath}
+          onScan={fetchPolicies}
+          onEdit={editPolicy}
+          onDelete={deletePolicy}
+        />
+      </div>
+    </main>
+  );
+}
+
+function Header({ onRefresh, refreshing }) {
+  return (
+    <header className="flex flex-col gap-4 rounded-2xl border border-slate-700/70 bg-caafs-panel/95 px-5 py-5 shadow-xl shadow-slate-950/20 sm:px-7 lg:flex-row lg:items-center lg:justify-between">
+      <div>
+        <div className="flex items-center gap-3 text-caafs-cyan">
+          <ShieldCheck className="h-7 w-7" />
+          <span className="text-sm font-semibold uppercase tracking-[0.28em]">CAAFS Control Plane</span>
+        </div>
+        <h1 className="mt-2 text-2xl font-bold tracking-tight text-white sm:text-3xl">CAAFS Policy Manager</h1>
+      </div>
+      <button
+        onClick={onRefresh}
+        className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-400/50 bg-sky-400/10 px-4 py-2.5 text-sm font-semibold text-sky-100 shadow-lg shadow-sky-950/20 transition hover:bg-sky-400/20"
+      >
+        <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+        문맥 새로고침
+      </button>
+    </header>
+  );
+}
+
+function SystemOverview({ context, policyCount }) {
+  const summaries = [
+    { icon: Wifi, label: "Wi-Fi", value: (context.wifi || []).length, detail: "감지된 네트워크" },
+    { icon: Bluetooth, label: "Bluetooth", value: (context.bt || []).length, detail: "주변 장치" },
+    { icon: HardDrive, label: "Devices", value: (context.devices || []).length, detail: "연결 장치" },
+    { icon: Cpu, label: "Processes", value: (context.visible_processes || context.process || []).length, detail: "실행 중" },
+    { icon: FileLock2, label: "Policies", value: policyCount, detail: "조회된 정책" }
+  ];
+
+  return (
+    <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      {summaries.map(({ icon: Icon, label, value, detail }) => (
+        <div key={label} className="flex items-center gap-4 rounded-xl border border-slate-700/70 bg-caafs-panel/80 px-4 py-3.5 shadow-lg shadow-slate-950/10">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-sky-400/10 text-sky-200 ring-1 ring-inset ring-sky-400/25">
+            <Icon className="h-5 w-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-baseline gap-2">
+              <span className="text-xl font-bold text-white">{value}</span>
+              <span className="truncate text-sm font-semibold text-slate-200">{label}</span>
+            </div>
+            <p className="truncate text-xs text-slate-500">{detail}</p>
+          </div>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+function Notice({ type, message }) {
+  const styles = type === "success"
+    ? "border-emerald-400/40 bg-emerald-400/10 text-emerald-100"
+    : "border-red-400/40 bg-red-500/10 text-red-100";
+
+  return (
+    <div className={`rounded-lg border px-4 py-3 text-sm shadow-lg ${styles}`}>
+      {message}
+    </div>
+  );
+}
+
+function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHiddenProcesses }) {
+  const wifiList = context.wifi || [];
+  const btList = context.bt || [];
+  const connectedWifi = context.connected_wifi || null;
+  const gatewayList = (context.gateway || connectedWifi)
+    ? [{ ...(context.gateway || {}), connected_wifi: connectedWifi }]
+    : [];
+  const deviceList = context.devices || [];
+  const visibleProcesses = context.visible_processes || context.process || [];
+  const hiddenProcesses = context.hidden_processes || [];
+  const processList = showHiddenProcesses
+    ? [...visibleProcesses, ...hiddenProcesses]
+    : visibleProcesses;
+
+  return (
+    <section className="rounded-2xl border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30 sm:p-6">
+      <SectionTitle icon={Activity} title="실시간 문맥 대시보드" subtitle="10초 간격 자동 갱신" loading={loading} />
+      <div className="mt-5 grid items-stretch gap-4 md:grid-cols-2">
+        <ContextList
+          icon={Wifi}
+          title="Wi-Fi"
+          emptyText="감지된 Wi-Fi가 없습니다."
+          items={wifiList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.ssid || "Unknown SSID"}</p>
+              <p className="mt-1 text-xs text-slate-400">{item.bssid}</p>
+              <p className="mt-2 text-sm text-sky-200">Signal {item.signal}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={Bluetooth}
+          title="Bluetooth"
+          emptyText="감지된 Bluetooth 장치가 없습니다."
+          items={btList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.name || item.mac}</p>
+              {item.name && <p className="mt-1 text-xs text-slate-400">{item.mac}</p>}
+              <p className="mt-2 text-sm text-sky-200">RSSI {item.rssi}</p>
+              <p className="mt-1 text-xs text-slate-400">Last seen {item.last_seen}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={Network}
+          title="Network"
+          emptyText="감지된 망 정보가 없습니다."
+          items={gatewayList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.connected_wifi?.ssid || "Gateway"}</p>
+              {item.connected_wifi?.bssid && <p className="mt-1 text-xs text-slate-400">Wi-Fi {item.connected_wifi.bssid}</p>}
+              <p className="mt-2 text-sm text-sky-200">Gateway MAC {item.gw_mac || "none"}</p>
+              <p className="mt-1 text-xs text-slate-400">Subnet {item.subnet || "none"}</p>
+              <p className="mt-1 text-xs text-slate-400">VPN {item.tun0 ? "on" : "off"}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={HardDrive}
+          title="Devices"
+          emptyText="감지된 장치가 없습니다."
+          items={deviceList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.name || item.model || "Unknown Device"}</p>
+              <p className="mt-1 text-xs text-slate-400">{item.subsystem || "unknown"}</p>
+              <p className="mt-2 text-sm text-sky-200">{item.model || "No model"}</p>
+              <p className="mt-1 break-all text-xs text-slate-400">Serial {item.serial || "none"}</p>
+              {item.connected_at ? <p className="mt-1 text-xs text-slate-400">Connected {formatModifiedAt(item.connected_at)}</p> : null}
+            </>
+          )}
+        />
+        <ContextList
+          icon={Cpu}
+          title="Process"
+          emptyText="감지된 실행 프로그램이 없습니다."
+          items={processList}
+          className="md:col-span-2"
+          action={(
+            <button
+              type="button"
+              onClick={onToggleHiddenProcesses}
+              className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 px-2 py-1 text-xs font-semibold text-sky-100 transition hover:bg-sky-400/10"
+            >
+              {showHiddenProcesses ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              {showHiddenProcesses ? "기본 목록" : `더보기 ${hiddenProcesses.length}`}
+            </button>
+          )}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.name || "Unknown Process"}</p>
+              <p className="mt-1 break-all text-xs text-slate-400">{item.path}</p>
+              <p className="mt-2 text-sm text-sky-200">
+                PID {item.pid}
+                {item.process_count > 1 ? ` 외 ${item.process_count - 1}개` : ""}
+              </p>
+              {item.classification === "hidden" && (
+                <p className="mt-1 text-xs text-amber-200">{item.classification_reason}</p>
+              )}
+            </>
+          )}
+        />
+      </div>
+    </section>
+  );
+}
+
+function ContextList({ icon: Icon, title, items, emptyText, renderItem, action, className = "" }) {
+  return (
+    <div className={`flex h-full min-h-52 flex-col rounded-xl border border-slate-700/70 bg-caafs-panel2/70 p-4 shadow-inner shadow-slate-950/10 ${className}`}>
+      <div className="flex items-center gap-2 text-sky-200">
+        <Icon className="h-5 w-5" />
+        <h2 className="font-semibold">{title}</h2>
+        {action}
+        <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">{items.length}</span>
+      </div>
+      <div className="mt-4 max-h-64 min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+        {items.length === 0 ? (
+          <p className="rounded-lg border border-dashed border-slate-700 px-3 py-5 text-center text-sm text-slate-400">{emptyText}</p>
+        ) : (
+          items.map((item, index) => (
+            <div key={`${title}-${index}`} className="rounded-lg border border-slate-700/80 bg-slate-950/35 p-3 transition hover:border-sky-400/30 hover:bg-slate-900/60">
+              {renderItem(item)}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onSubmit }) {
+  const [isFileBrowserOpen, setIsFileBrowserOpen] = useState(false);
+  const [targetKind, setTargetKind] = useState("file");
+  const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
+  const btOptions = useMemo(() => context.bt || [], [context.bt]);
+  const networkOptions = useMemo(() => {
+    const gateway = context.gateway || {};
+    const connectedWifi = context.connected_wifi || null;
+    const options = [];
+
+    if (gateway.gw_mac) {
+      options.push({ key: "gateway-mac", value: `gw:${gateway.gw_mac}`, label: `Gateway MAC / ${gateway.gw_mac}` });
+    }
+    if (gateway.subnet) {
+      options.push({ key: "gateway-subnet", value: `subnet:${gateway.subnet}`, label: `Subnet / ${gateway.subnet}` });
+    }
+    if (gateway.gw_mac || gateway.subnet || gateway.tun0 !== undefined) {
+      options.push({ key: "gateway-vpn", value: `vpn:${gateway.tun0 ? "on" : "off"}`, label: `VPN / ${gateway.tun0 ? "on" : "off"}` });
+    }
+    if (connectedWifi?.bssid) {
+      options.push({
+        key: "connected-wifi",
+        value: `connected_wifi:${connectedWifi.bssid}`,
+        label: `Connected Wi-Fi / ${connectedWifi.ssid || "Unknown SSID"} (${connectedWifi.bssid})`
+      });
+    }
+
+    return options;
+  }, [context.gateway, context.connected_wifi]);
+  const deviceOptions = useMemo(() => (
+    (context.devices || []).map((item, index) => ({
+      key: `${item.subsystem}-${item.model}-${item.serial}-${item.name}-${index}`,
+      value: `device:${item.subsystem || "unknown"}:${item.model || "NULL"}:${item.serial || "NULL"}:${item.name || "unknown"}`,
+      label: `${item.name || item.model || "Unknown Device"} / ${item.subsystem || "unknown"} / ${item.model || "NULL"} / ${item.serial || "NULL"}`
+    }))
+  ), [context.devices]);
+  const processOptions = useMemo(() => {
+    const visibleProcesses = context.visible_processes || context.process || [];
+    const hiddenProcesses = context.hidden_processes || [];
+    return showHiddenProcesses
+      ? [...visibleProcesses, ...hiddenProcesses]
+      : visibleProcesses;
+  }, [context.visible_processes, context.hidden_processes, context.process, showHiddenProcesses]);
+
+  const update = (field, value) => onChange((prev) => ({ ...prev, [field]: value }));
+
+  return (
+    <section className="rounded-2xl border border-caafs-line bg-caafs-panel/95 p-5 shadow-2xl shadow-slate-950/30 sm:p-6">
+      <SectionTitle icon={FileLock2} title="정책 주입/수정" subtitle="xattr user.cafs.policy 설정" />
+      <form onSubmit={onSubmit} className="mt-5 space-y-4">
+        <label className="block">
+          <span className="text-sm font-medium text-slate-300">대상 종류</span>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setTargetKind("file");
+                update("target_file", "");
+              }}
+              className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition ${
+                targetKind === "file"
+                  ? "border-sky-400 bg-sky-400/10 text-sky-100"
+                  : "border-slate-700 bg-slate-950/60 text-slate-400 hover:border-slate-500"
+              }`}
+            >
+              <File className="h-4 w-4" />
+              파일
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTargetKind("directory");
+                update("target_file", "");
+              }}
+              className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-sm font-semibold transition ${
+                targetKind === "directory"
+                  ? "border-sky-400 bg-sky-400/10 text-sky-100"
+                  : "border-slate-700 bg-slate-950/60 text-slate-400 hover:border-slate-500"
+              }`}
+            >
+              <Folder className="h-4 w-4" />
+              폴더
+            </button>
+          </div>
+          {targetKind === "directory" && (
+            <p className="mt-1.5 text-xs text-slate-500">
+              폴더에 건 정책은 그 안에 자체 규칙이 없는 파일/하위 폴더에 상속될 수 있습니다.
+            </p>
+          )}
+        </label>
+        <label className="block">
+          <span className="text-sm font-medium text-slate-300">
+            {targetKind === "directory" ? "대상 폴더" : "대상 파일"}
+          </span>
+          <button
+            type="button"
+            onClick={() => setIsFileBrowserOpen(true)}
+            className="mt-2 flex w-full items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-left text-sm text-white transition hover:border-sky-400"
+            title={form.target_file || undefined}
+          >
+            {targetKind === "directory" ? (
+              <Folder className="h-4 w-4 shrink-0 text-sky-300" />
+            ) : (
+              <File className="h-4 w-4 shrink-0 text-sky-300" />
+            )}
+            <span className={form.target_file ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1 truncate text-slate-500"}>
+              {form.target_file ||
+                (policyRoot
+                  ? `서버에서 정책 대상 ${targetKind === "directory" ? "폴더" : "파일"} 선택`
+                  : "먼저 스캔 폴더를 선택하세요.")}
+            </span>
+          </button>
+        </label>
+        <TextInput label="정책 ID" value={form.rule_id} onChange={(value) => update("rule_id", value)} placeholder="night_hide" />
+        <TimeRangeSelector
+          startValue={form.start}
+          endValue={form.end}
+          onChange={(nextStart, nextEnd) => {
+            onChange((prev) => ({ ...prev, start: nextStart, end: nextEnd }));
+          }}
+        />
+        <MultiContextSelector
+          label="Wi-Fi 문맥"
+          value={form.wifi}
+          onChange={(value) => update("wifi", value)}
+          emptyText="감지된 Wi-Fi가 없습니다."
+          options={wifiOptions.map((item, index) => ({
+            key: `${item.bssid}-${index}`,
+            value: item.bssid,
+            label: `${item.ssid || "Unknown SSID"} / ${item.bssid}`
+          }))}
+        />
+        <MultiContextSelector
+          label="Bluetooth 문맥"
+          value={form.bt}
+          onChange={(value) => update("bt", value)}
+          emptyText="감지된 Bluetooth 장치가 없습니다."
+          options={btOptions.map((item, index) => ({
+            key: `${item.mac}-${index}`,
+            value: item.mac,
+            label: `${item.name ? `${item.name} (${item.mac})` : item.mac} / RSSI ${item.rssi}`
+          }))}
+        />
+        <MultiContextSelector
+          label="Process 문맥"
+          value={form.process}
+          onChange={(value) => update("process", value)}
+          emptyText="감지된 실행 프로그램이 없습니다."
+          options={processOptions.map((item, index) => ({
+            key: `${item.path || item.name}-${item.pid}-${index}`,
+            value: item.path,
+            label: `${item.name || "Unknown Process"} / PID ${item.pid}${item.process_count > 1 ? ` 외 ${item.process_count - 1}개` : ""} / ${item.path}`
+          }))}
+        />
+        <MultiContextSelector
+          label="Network 문맥"
+          value={form.network}
+          onChange={(value) => update("network", value)}
+          emptyText="감지된 망 정보가 없습니다."
+          options={networkOptions}
+        />
+        <MultiContextSelector
+          label="Device 문맥"
+          value={form.device}
+          onChange={(value) => update("device", value)}
+          emptyText="감지된 장치가 없습니다."
+          options={deviceOptions}
+        />
+        <button
+          type="button"
+          onClick={onToggleHiddenProcesses}
+          className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-sky-400/40 px-3 py-2 text-sm font-semibold text-sky-100 transition hover:bg-sky-400/10"
+        >
+          {showHiddenProcesses ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+          {showHiddenProcesses ? "프로세스 기본 목록만 보기" : `숨긴 프로세스 더보기 (${(context.hidden_processes || []).length})`}
+        </button>
+        <SelectInput
+          label="Action"
+          value={form.action}
+          onChange={(value) => onChange((prev) => ({
+            ...prev,
+            action: value,
+            hide: value === "deny" ? prev.hide : false,
+            auto_close: value === "auto_run" ? prev.auto_close : false
+          }))}
+        >
+          {ACTIONS.map((action) => (
+            <option key={action} value={action}>{action}</option>
+          ))}
+        </SelectInput>
+        {form.action === "deny" && (
+          <label className="flex items-center gap-3 rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-3 text-sm text-slate-200">
+            <input
+              type="checkbox"
+              checked={form.hide}
+              onChange={(event) => update("hide", event.target.checked)}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-400 focus:ring-sky-400/30"
+            />
+            접근 차단 시 파일 목록에서도 숨기기
+          </label>
+        )}
+        {form.action === "auto_run" && (
+          <label className="flex items-center gap-3 rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-3 text-sm text-slate-200">
+            <input
+              type="checkbox"
+              checked={form.auto_close}
+              onChange={(event) => update("auto_close", event.target.checked)}
+              className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-400 focus:ring-sky-400/30"
+            />
+            문맥 이탈 시 자동으로 닫기
+          </label>
+        )}
+        <button
+          type="submit"
+          disabled={loading}
+          className="flex w-full items-center justify-center gap-2 rounded-lg bg-sky-400 px-4 py-3 text-sm font-bold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+          정책 저장
+        </button>
+      </form>
+      <ServerFileBrowserModal
+        isOpen={isFileBrowserOpen}
+        mode={targetKind}
+        initialPath={policyRoot}
+        lockToInitialPath={Boolean(policyRoot)}
+        onClose={() => setIsFileBrowserOpen(false)}
+        onSelect={(file) => {
+          update("target_file", file.absolute_path);
+          setIsFileBrowserOpen(false);
+        }}
+      />
+    </section>
+  );
+}
+
+function ServerFileBrowserModal({
+  isOpen,
+  mode = "file",
+  initialPath = "",
+  lockToInitialPath = false,
+  onClose,
+  onSelect
+}) {
+  const [browserData, setBrowserData] = useState(null);
+  const [currentBrowserPath, setCurrentBrowserPath] = useState("");
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const loadPath = useCallback(async (path = "") => {
+    const nextPath = path || "";
+    setCurrentBrowserPath(nextPath);
+    setLoading(true);
+    setError("");
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/files?path=${encodeURIComponent(nextPath)}`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.error || "파일 목록 조회에 실패했습니다.");
+      }
+
+      setBrowserData(data);
+      setSelectedFile(null);
+    } catch (loadError) {
+      setError(loadError.message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isOpen) {
+      loadPath(initialPath || "");
+    } else {
+      setBrowserData(null);
+      setCurrentBrowserPath("");
+      setSelectedFile(null);
+      setError("");
+    }
+  }, [initialPath, isOpen, loadPath]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
+  const currentPath = browserData?.current_path || currentBrowserPath;
+  const currentAbsolutePath = browserData?.current_absolute_path || "";
+  const parentPath = browserData?.parent_path;
+  const items = browserData?.items || [];
+  const isDirectoryMode = mode === "directory";
+  const isAtSelectionRoot = Boolean(
+    lockToInitialPath &&
+    initialPath &&
+    currentAbsolutePath === initialPath
+  );
+
+  const chooseFile = (file) => {
+    if (isDirectoryMode || !file?.selectable) return;
+    setSelectedFile(file);
+  };
+
+  const confirmSelection = () => {
+    if (isDirectoryMode && currentAbsolutePath) {
+      onSelect({
+        absolute_path: currentAbsolutePath,
+        path: currentPath,
+        type: "directory"
+      });
+    } else if (selectedFile) {
+      onSelect(selectedFile);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 px-4 py-6"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="flex max-h-[86vh] w-full max-w-3xl flex-col rounded-lg border border-caafs-line bg-caafs-panel shadow-2xl shadow-slate-950/60">
+        <div className="flex items-center gap-3 border-b border-slate-700 px-5 py-4">
+          <FolderSearch className="h-5 w-5 text-sky-200" />
+          <div className="min-w-0">
+            <h2 className="font-bold text-white">{isDirectoryMode ? "서버 폴더 선택" : "서버 파일 선택"}</h2>
+            <p className="truncate text-sm text-slate-400">현재 위치: /{currentPath}</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="ml-auto rounded-md border border-slate-700 p-2 text-slate-200 transition hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col gap-3 p-5">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => parentPath !== null && loadPath(parentPath || "")}
+              disabled={loading || parentPath === null || parentPath === undefined || isAtSelectionRoot}
+              className="inline-flex items-center gap-2 rounded-md border border-slate-700 px-3 py-2 text-sm font-semibold text-slate-100 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <ChevronUp className="h-4 w-4" />
+              상위 폴더
+            </button>
+            {loading && (
+              <span className="inline-flex items-center gap-2 text-sm text-sky-100">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                파일 목록을 불러오는 중...
+              </span>
+            )}
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-red-400/40 bg-red-500/10 px-4 py-3 text-sm text-red-100">
+              <p>{error}</p>
+              <button
+                type="button"
+                onClick={() => loadPath(currentBrowserPath)}
+                className="mt-2 rounded-md border border-red-300/40 px-3 py-1.5 text-xs font-semibold transition hover:bg-red-500/20"
+              >
+                다시 시도
+              </button>
+            </div>
+          )}
+
+          {!error && (
+            <div className="min-h-72 overflow-hidden rounded-lg border border-slate-700">
+              <div className="max-h-[46vh] overflow-y-auto">
+                {items.length === 0 && !loading ? (
+                  <p className="px-4 py-10 text-center text-sm text-slate-400">이 폴더에는 표시할 파일이 없습니다.</p>
+                ) : (
+                  items.map((item) => {
+                    const isDirectory = item.type === "directory";
+                    const isSelected = selectedFile?.absolute_path === item.absolute_path;
+                    return (
+                      <button
+                        type="button"
+                        key={`${item.type}-${item.path}`}
+                        onClick={() => (isDirectory ? setSelectedFile(null) : chooseFile(item))}
+                        onDoubleClick={() => {
+                          if (isDirectory) {
+                            loadPath(item.path);
+                          } else if (!isDirectoryMode) {
+                            onSelect(item);
+                          }
+                        }}
+                        className={`grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 border-b border-slate-800 px-4 py-3 text-left text-sm transition last:border-b-0 hover:bg-slate-800/70 ${isSelected ? "bg-sky-500/15" : "bg-caafs-panel2/40"}`}
+                      >
+                        {isDirectory ? <Folder className="h-5 w-5 text-sky-200" /> : <File className="h-5 w-5 text-slate-300" />}
+                        <span className="min-w-0">
+                          <span className="block truncate font-semibold text-slate-100">{item.name}</span>
+                          <span className="block truncate text-xs text-slate-500">
+                            {isDirectory ? "directory" : `${formatFileSize(item.size)} · ${formatModifiedAt(item.modified_at)}`}
+                          </span>
+                        </span>
+                        {isDirectory ? (
+                          <span className="rounded-md border border-sky-400/30 px-2 py-1 text-xs text-sky-100">열기</span>
+                        ) : (
+                          <span className="flex items-center gap-2 text-xs text-slate-400">
+                            {isSelected && <Check className="h-4 w-4 text-sky-200" />}
+                            선택
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-2 text-sm text-slate-300">
+            {isDirectoryMode ? "선택할 폴더" : "선택한 파일"}:{" "}
+            <span className="break-all text-sky-100">
+              {isDirectoryMode ? currentAbsolutePath || "-" : selectedFile?.absolute_path || "-"}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex justify-end gap-2 border-t border-slate-700 px-5 py-4">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-100 transition hover:bg-slate-800"
+          >
+            취소
+          </button>
+          <button
+            type="button"
+            onClick={confirmSelection}
+            disabled={isDirectoryMode ? !currentAbsolutePath : !selectedFile}
+            className="inline-flex items-center gap-2 rounded-lg bg-sky-400 px-4 py-2 text-sm font-bold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Check className="h-4 w-4" />
+            {isDirectoryMode ? "현재 폴더 선택" : "파일 선택"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathChange, onScan, onEdit, onDelete }) {
+  const [isFolderBrowserOpen, setIsFolderBrowserOpen] = useState(false);
+
+  return (
+    <section className="rounded-2xl border border-caafs-line bg-caafs-panel/90 p-5 shadow-2xl shadow-slate-950/30 sm:p-6">
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+        <SectionTitle icon={Database} title="정책 스캔 및 관리" subtitle="폴더 내 파일/폴더별 xattr 정책 조회" />
+        <div className="flex w-full flex-col gap-2 sm:flex-row lg:max-w-2xl">
+          <button
+            type="button"
+            onClick={() => setIsFolderBrowserOpen(true)}
+            className="min-w-0 flex-1 truncate rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-left text-sm text-white transition hover:border-sky-400"
+            title={scanPath || undefined}
+          >
+            {scanPath || <span className="text-slate-500">서버에서 스캔 폴더 선택</span>}
+          </button>
+          <button
+            onClick={onScan}
+            disabled={loading.policies || !scanPath}
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-sky-500 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {loading.policies ? <Loader2 className="h-4 w-4 animate-spin" /> : <FolderSearch className="h-4 w-4" />}
+            스캔
+          </button>
+        </div>
+      </div>
+
+      {scanRootPolicy && (
+        <div className="mt-4 flex items-start gap-2 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2.5 text-sm text-amber-100">
+          <Folder className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>
+            이 폴더 자체에 지금{" "}
+            <strong>{scanRootPolicy.action === "deny" && scanRootPolicy.hide ? "deny + hide" : scanRootPolicy.action}</strong>
+            {" "}정책이 적용 중입니다 (rule_id: {scanRootPolicy.rule_id}). {scanRootPolicy.note}
+          </span>
+        </div>
+      )}
+      <p className="mt-2 text-xs text-slate-500">
+        "지금 상태"는 FUSE가 실제로 판정하기 전 웹 UI의 예측일 뿐입니다 — 실제 동작과 다를 수 있습니다.
+      </p>
+
+      <div className="mt-3 overflow-hidden rounded-lg border border-slate-700">
+        <div className="overflow-x-auto">
+          <table className="min-w-full divide-y divide-slate-700 text-left text-sm">
+            <thead className="sticky top-0 z-10 bg-slate-950 text-xs uppercase tracking-wider text-slate-400">
+              <tr>
+                <th className="px-4 py-3">파일</th>
+                <th className="px-4 py-3">Rule ID</th>
+                <th className="px-4 py-3">Start</th>
+                <th className="px-4 py-3">End</th>
+                <th className="px-4 py-3">Wi-Fi</th>
+                <th className="px-4 py-3">BT</th>
+                <th className="px-4 py-3">Process</th>
+                <th className="px-4 py-3">Network</th>
+                <th className="px-4 py-3">Device</th>
+                <th className="px-4 py-3">Action</th>
+                <th className="px-4 py-3">지금 상태</th>
+                <th className="px-4 py-3 text-right">관리</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800 bg-caafs-panel2/40">
+              {policies.length === 0 ? (
+                <tr>
+                  <td colSpan="12" className="px-4 py-10 text-center text-slate-400">
+                    표시할 정책이 없습니다. 서버 폴더를 선택하고 스캔하세요.
+                  </td>
+                </tr>
+              ) : (
+                policies.map((policy, index) => {
+                  const targetFile = policy.target_file || policy.path || policy.file_path;
+                  const isDirectory = policy.target_type === "directory";
+                  return (
+                    <tr key={`${targetFile}-${index}`} className="align-top text-slate-200">
+                      <td className="max-w-xs px-4 py-3 text-sky-100">
+                        <span className="flex items-center gap-1.5">
+                          {isDirectory ? (
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                          ) : (
+                            <File className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          )}
+                          <span className="truncate">{policy.file_name || targetFile}</span>
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">{policy.rule_id || "-"}</td>
+                      <td className="px-4 py-3">{policy.start_t || policy.start || "-"}</td>
+                      <td className="px-4 py-3">{policy.end_t || policy.end || "-"}</td>
+                      <td className="px-4 py-3">{policy.wifi || "-"}</td>
+                      <td className="px-4 py-3">{policy.bt || "-"}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{policy.process || "-"}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{policy.network || "-"}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{policy.device || "-"}</td>
+                      <td className="px-4 py-3">
+                        <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
+                          {policy.action === "deny" && policy.hide ? "deny + hide" : policy.action || "-"}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <PriorityStatusBadge policy={policy} />
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="flex justify-end gap-2">
+                          <button
+                            onClick={() => onEdit(policy)}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-100 transition hover:bg-sky-500/20"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            수정
+                          </button>
+                          <button
+                            onClick={() => onDelete(targetFile, policy.rule_id)}
+                            disabled={loading.delete === `${targetFile}:${policy.rule_id || ""}`}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-400/40 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-100 transition hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            {loading.delete === `${targetFile}:${policy.rule_id || ""}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                            삭제
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <ServerFileBrowserModal
+        isOpen={isFolderBrowserOpen}
+        mode="directory"
+        initialPath={scanPath}
+        onClose={() => setIsFolderBrowserOpen(false)}
+        onSelect={(folder) => {
+          onScanPathChange(folder.absolute_path);
+          setIsFolderBrowserOpen(false);
+        }}
+      />
+    </section>
+  );
+}
+
+function PriorityStatusBadge({ policy }) {
+  if (policy.parse_error) {
+    return (
+      <span className="rounded-full bg-red-500/10 px-2 py-1 text-xs font-semibold text-red-200">
+        ⚠ 파싱 실패
+      </span>
+    );
+  }
+
+  if (policy.action === "auto_run") {
+    return policy.context_match_now ? (
+      <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
+        🔁 문맥 일치
+      </span>
+    ) : (
+      <span className="rounded-full bg-slate-700/40 px-2 py-1 text-xs font-semibold text-slate-400">
+        ⏸ 대기
+      </span>
+    );
+  }
+
+  if (!policy.context_match_now) {
+    return (
+      <span className="rounded-full bg-slate-700/40 px-2 py-1 text-xs font-semibold text-slate-400">
+        ⏸ 조건 불일치
+      </span>
+    );
+  }
+
+  if (policy.effective_now) {
+    return (
+      <span className="rounded-full bg-emerald-500/10 px-2 py-1 text-xs font-semibold text-emerald-200">
+        ✅ 지금 적용 중
+      </span>
+    );
+  }
+
+  const winner = policy.overridden_by;
+  return (
+    <span
+      className="rounded-full bg-orange-500/10 px-2 py-1 text-xs font-semibold text-orange-200"
+      title={winner ? `${winner.rule_id} (${winner.action})에 의해 덮어써짐` : undefined}
+    >
+      ⛔ 덮어써짐{winner ? ` → ${winner.rule_id}` : ""}
+    </span>
+  );
+}
+
+function SectionTitle({ icon: Icon, title, subtitle, loading }) {
+  return (
+    <div className="flex items-center gap-3">
+      <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-sky-400/30 bg-sky-400/10 text-sky-200">
+        {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <Icon className="h-5 w-5" />}
+      </div>
+      <div>
+        <h2 className="font-bold text-white">{title}</h2>
+        <p className="text-sm text-slate-400">{subtitle}</p>
+      </div>
+    </div>
+  );
+}
+
+function TextInput({ label, value, onChange, placeholder }) {
+  return (
+    <label className="block">
+      <span className="text-sm font-medium text-slate-300">{label}</span>
+      <input
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+        className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+      />
+    </label>
+  );
+}
+
+function TimeRangeSelector({ startValue, endValue, onChange }) {
+  const startItems = splitTimeValue(startValue);
+  const endItems = splitTimeValue(endValue);
+  const isNoCondition = startItems.length === 0 && endItems.length === 0;
+  const rowCount = Math.max(startItems.length, endItems.length, 1);
+  const sourceRows = Array.from({ length: rowCount }, (_, index) => ({
+    start: startItems[index] || "",
+    end: endItems[index] || ""
+  }));
+  const [draftRows, setDraftRows] = useState(sourceRows);
+  const noConditionSelected = isNoCondition && draftRows.length === 0;
+  const rows = noConditionSelected ? sourceRows : draftRows;
+
+  useEffect(() => {
+    setDraftRows(isNoCondition ? [] : sourceRows);
+  }, [startValue, endValue]);
+
+  const commitRows = (nextRows) => {
+    setDraftRows(nextRows);
+
+    const cleanedRows = nextRows
+      .map((row) => ({ start: row.start.trim(), end: row.end.trim() }))
+      .filter((row) => row.start && row.end);
+
+    if (cleanedRows.length === 0) {
+      onChange(EMPTY_CONTEXT_VALUE, EMPTY_CONTEXT_VALUE);
+      return;
+    }
+
+    onChange(
+      cleanedRows.map((row) => row.start).join(","),
+      cleanedRows.map((row) => row.end).join(",")
+    );
+  };
+
+  const updateRow = (index, field, nextValue) => {
+    const nextRows = rows.map((row, rowIndex) => (
+      rowIndex === index ? { ...row, [field]: nextValue } : row
+    ));
+    commitRows(nextRows);
+  };
+
+  const addRow = () => {
+    setDraftRows([...(noConditionSelected ? [] : rows), { start: "", end: "" }]);
+  };
+
+  const removeRow = (index) => {
+    commitRows(rows.filter((_, rowIndex) => rowIndex !== index));
+  };
+
+  return (
+    <fieldset className="block">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium text-slate-300">시간 문맥</span>
+        <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">
+          {noConditionSelected ? 0 : rows.filter((row) => row.start && row.end).length}
+        </span>
+      </div>
+      <div className="mt-2 space-y-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
+          <input
+            type="checkbox"
+            checked={noConditionSelected}
+            onChange={() => {
+              setDraftRows([]);
+              onChange(EMPTY_CONTEXT_VALUE, EMPTY_CONTEXT_VALUE);
+            }}
+            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30"
+          />
+          선택 안 함
+        </label>
+        {!noConditionSelected && rows.map((row, index) => (
+          <div key={`time-range-${index}`} className="grid gap-2 rounded-md border border-slate-800 bg-slate-950/40 p-2 sm:grid-cols-[1fr_1fr_auto]">
+            <input
+              value={row.start}
+              onChange={(event) => updateRow(index, "start", event.target.value)}
+              placeholder="시작 시간"
+              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+            />
+            <input
+              value={row.end}
+              onChange={(event) => updateRow(index, "end", event.target.value)}
+              placeholder="종료 시간"
+              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+            />
+            <button
+              type="button"
+              onClick={() => removeRow(index)}
+              className="rounded-md border border-red-400/40 px-3 py-2 text-sm font-semibold text-red-100 transition hover:bg-red-500/20"
+            >
+              삭제
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          onClick={addRow}
+          className="w-full rounded-md border border-sky-400/40 px-3 py-2 text-sm font-semibold text-sky-100 transition hover:bg-sky-400/10"
+        >
+          시간 구간 추가
+        </button>
+      </div>
+    </fieldset>
+  );
+}
+
+function MultiContextSelector({ label, value, onChange, options, emptyText }) {
+  const selectedValues = splitContextValue(value);
+  const selectedSet = new Set(selectedValues);
+
+  const updateSelectedValues = (nextValues) => {
+    onChange(nextValues.length > 0 ? nextValues.join(",") : EMPTY_CONTEXT_VALUE);
+  };
+
+  const toggleValue = (optionValue) => {
+    if (selectedSet.has(optionValue)) {
+      updateSelectedValues(selectedValues.filter((item) => item !== optionValue));
+      return;
+    }
+
+    updateSelectedValues([...selectedValues, optionValue]);
+  };
+
+  return (
+    <fieldset className="block">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium text-slate-300">{label}</span>
+        <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">
+          {selectedValues.length}
+        </span>
+      </div>
+      <div className="mt-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
+          <input
+            type="checkbox"
+            checked={selectedValues.length === 0}
+            onChange={() => updateSelectedValues([])}
+            className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30"
+          />
+          선택 안 함
+        </label>
+        {options.length === 0 ? (
+          <p className="px-2 py-3 text-sm text-slate-500">{emptyText}</p>
+        ) : (
+          <div className="max-h-40 overflow-y-auto pt-1">
+            {options.map((option) => (
+              <label key={option.key} className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
+                <input
+                  type="checkbox"
+                  checked={selectedSet.has(option.value)}
+                  onChange={() => toggleValue(option.value)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30"
+                />
+                <span className="min-w-0 break-all">{option.label}</span>
+              </label>
+            ))}
+          </div>
+        )}
+      </div>
+    </fieldset>
+  );
+}
+
+function SelectInput({ label, value, onChange, children }) {
+  return (
+    <label className="block">
+      <span className="text-sm font-medium text-slate-300">{label}</span>
+      <select
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2.5 text-sm text-white outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+      >
+        {children}
+      </select>
+    </label>
+  );
+}
+
+export default App;

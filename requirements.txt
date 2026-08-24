@@ -1,3 +1,5 @@
+flask==3.1.2
+flask-cors==6.0.1
 inquirerpy==0.3.4
 markdown-it-py==3.0.0
 mdurl==0.1.2
