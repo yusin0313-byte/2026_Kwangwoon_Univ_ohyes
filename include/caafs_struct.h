@@ -1,42 +1,35 @@
 #ifndef CAAFS_STRUCT
 #define CAAFS_STRUCT
 
-
 #include <time.h>
-/*=============================== BT ===============================*/
-/*블루투스 용 */
-#include <glib.h> /*확장 버전 libc*/
-#include <gio/gio.h> /*io 관련*/
-
-/*블루투스 탐색 및 저장용*/
-#define MAX_BT_DEVICE 20
-#define EXPIRE_SEC 60
-#define RSSI_THRESHOLD -80
-/*=============================== WIFI ===============================*/
-
-#include <sys/timerfd.h> // define _POSIX_C_SOURCE 199309L // POSIX.1b (타이머 관련 표준) 활성화 => CLOCK_MONOTONIC용
-#include <time.h>
+#include <glib.h>
+#include <gio/gio.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 #include <stdint.h>
 
-
-#define WIFI_SCAN_LINE_LEN 512
-#define WIFI_SCAN_MAX 32 /*max scan wifi num*/
-#define WIFI_CONTEXT_NEEDED 5 /*5개만 받기*/
-
-
 /*=============================== BT ===============================*/
+
+#define MAX_BT_DEVICE 20
+#define MAX_CONNECTED_BT 8
+#define MAX_BT_SHOW 10
+#define BT_NAME_SIZE 248
+#define EXPIRE_SEC 60
+#define RSSI_THRESHOLD -80
 
 typedef struct
 {
     gchar mac[18];
+    char name[BT_NAME_SIZE];
     gint16 rssi;
     time_t last_seen;
-
 } BTDevice;
 
-
 /*=============================== WIFI ===============================*/
+
+#define WIFI_SCAN_LINE_LEN 512
+#define WIFI_SCAN_MAX 32
+#define WIFI_CONTEXT_NEEDED 5
 
 typedef struct
 {
@@ -45,31 +38,109 @@ typedef struct
     char ssid[33];
 } Wifi;
 
-/*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
+typedef struct
+{
+    Wifi Wifis[WIFI_SCAN_MAX];
+    Wifi connected_Wifi;
+} WifiContext;
 
+/*=============================== GATEWAY ===============================*/
 
-typedef enum {BT, WIFI} DetectorType;
+typedef struct
+{
+    char gw_mac[24];
+    char subnet[64];
+    int tun0;
+} Gateway;
 
-/*send to aggregator*/
+/*=============================== DEVICE ===============================*/
+
+#define DEVICE_MAX 64
+#define MAX_DEV_SHOW 12
+
+typedef struct
+{
+    char subsystem[16];
+    char name[64];
+    char model[64];
+    char serial[64];
+    time_t connected_at;
+} DeviceInfo;
+
+typedef struct
+{
+    DeviceInfo list[DEVICE_MAX];
+    int count;
+} DeviceTable;
+
+/*=============================== PROCESS ===============================*/
+
+#define MAX_PROCESS_CONTEXT 256
+#define PROCESS_BATCH_SIZE 32
+#define PROCESS_NAME_SIZE 128
+#define PROCESS_PATH_SIZE 256
+
+typedef struct
+{
+    int pid;
+    char name[PROCESS_NAME_SIZE];
+    char path[PROCESS_PATH_SIZE];
+} ProcessInfo;
+
+typedef struct
+{
+    int count;
+    int start_index;
+    int total_count;
+    int is_last;
+    ProcessInfo list[PROCESS_BATCH_SIZE];
+} ProcessContext;
+
+typedef struct
+{
+    int count;
+    ProcessInfo list[MAX_PROCESS_CONTEXT];
+} ProcessSharedContext;
+
+/*=============================== SOCKET CONTEXT ===============================*/
+
+typedef enum
+{
+    BT,
+    CONNECTED_BT,
+    WIFI,
+    CONNECTED_WIFI,
+    GATEWAY,
+    DEVICE,
+    PROCESS
+} DetectorType;
+
 typedef struct
 {
     DetectorType type;
     union
     {
         BTDevice bt[MAX_BT_DEVICE];
+        BTDevice connected_bt[MAX_CONNECTED_BT];
         Wifi Wifis[WIFI_SCAN_MAX];
+        WifiContext wifi_context;
+        Wifi connected_Wifi;
+        Gateway GW;
+        DeviceTable Devices;
+        ProcessContext process;
     } data;
 } DGRAM_Event;
-
 
 /*for shared mem between aggregator<->FUSE*/
 typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
+    BTDevice connected_bt[MAX_CONNECTED_BT];
     Wifi Wifis[WIFI_CONTEXT_NEEDED];
     Wifi connected_Wifi;
-
-
+    Gateway GW;
+    DeviceTable Devices;
+    ProcessSharedContext process;
 } Context;
 
 /*for FUSE -> external helper*/
@@ -77,8 +148,6 @@ typedef struct
 {
     char ops[20];
     char target_path[512];
-    // char auth; /*권한?*/
-}DGRAM_External;
+} DGRAM_External;
 
-
-#endif /*CAAFS_STRUCT*/
+#endif /* CAAFS_STRUCT */

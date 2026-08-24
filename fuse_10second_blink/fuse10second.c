@@ -15,14 +15,14 @@
 #include <sys/types.h>
 #include <stdint.h>
 
-// 원본 디렉토리 2개
+// ?�본 ?�렉?�리 2�?
 static const char *rootdir_a = "/tmp/fuse_root_a";
 static const char *rootdir_b = "/tmp/fuse_root_b";
 
-// 마운트 시작 시각
+// 마운???�작 ?�각
 static time_t mount_start_time;
 
-// 현재 10초 슬롯 기준으로 활성 원본 디렉토리 선택
+// ?�재 10�??�롯 기�??�로 ?�성 ?�본 ?�렉?�리 ?�택
 static const char *get_active_rootdir(void)
 {
     time_t now = time(NULL);
@@ -35,13 +35,13 @@ static const char *get_active_rootdir(void)
         return rootdir_b;
 }
 
-// 특정 root 기준으로 실제 경로 생성
+// ?�정 root 기�??�로 ?�제 경로 ?�성
 static void make_fullpath_with_root(char fullpath[PATH_MAX], const char *root, const char *path)
 {
     snprintf(fullpath, PATH_MAX, "%s%s", root, path);
 }
 
-// 로그 함수
+// 로그 ?�수
 static void write_log(const char *fmt, ...)
 {
     FILE *fp = fopen("/tmp/fuse_log.txt", "a");
@@ -77,7 +77,7 @@ static void write_log(const char *fmt, ...)
     fclose(fp);
 }
 
-// 성공/실패 로그 보조 함수
+// ?�공/?�패 로그 보조 ?�수
 static void log_result(const char *root, const char *op, const char *path, int result)
 {
     if (result < 0)

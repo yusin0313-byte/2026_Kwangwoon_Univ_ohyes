@@ -1,0 +1,218 @@
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MODULE_PATH = REPO_ROOT / "src" / "external_app.py"
+
+
+def load_external_app():
+    previous_cwd = os.getcwd()
+    try:
+        os.chdir(MODULE_PATH.parent)
+        spec = importlib.util.spec_from_file_location("external_app", MODULE_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        os.chdir(previous_cwd)
+
+
+external_app = load_external_app()
+
+
+def _fake_getxattr(policies):
+    """os.getxattr raises OSError (ENODATA) when a path has no xattr set --
+    mirror that instead of letting an unregistered path KeyError."""
+    def _get(path, _key):
+        if path not in policies:
+            raise OSError(61, "No data available")
+        return policies[path]
+
+    return _get
+
+
+class ContextRegistryRefreshTests(unittest.TestCase):
+    def test_refresh_discovers_file_created_after_initial_scan(self):
+        policies = {}
+        with tempfile.TemporaryDirectory() as mount_point:
+            registry = external_app.ContextRegistry(mount_point)
+            with mock.patch.object(
+                external_app.os,
+                "getxattr",
+                side_effect=_fake_getxattr(policies),
+                create=True,
+            ):
+                registry.build_initial_registry()
+                self.assertEqual({}, registry.registry)
+
+                new_file = os.path.join(mount_point, "created-later.txt")
+                Path(new_file).touch()
+                policies[new_file] = b"rule-1|X|X|wifi|bt|auto_run"
+
+                registry.refresh_registry()
+
+            registry_key = f"{new_file}#rule-1"
+            self.assertIn(registry_key, registry.registry)
+            self.assertEqual(
+                [(-1, -1)],
+                registry.registry[registry_key]["time_ranges"],
+            )
+
+    def test_refresh_discovers_folder_level_auto_run_policy(self):
+        # A folder can carry its own auto_run policy (e.g. "open a file
+        # manager here on context entry") separately from any file inside it.
+        policies = {}
+        with tempfile.TemporaryDirectory() as mount_point:
+            restricted_folder = os.path.join(mount_point, "restricted")
+            os.mkdir(restricted_folder)
+            policies[restricted_folder] = b"folder-rule|X|X|wifi|bt|auto_run"
+
+            registry = external_app.ContextRegistry(mount_point)
+            with mock.patch.object(
+                external_app.os,
+                "getxattr",
+                side_effect=_fake_getxattr(policies),
+                create=True,
+            ):
+                registry.build_initial_registry()
+
+            registry_key = f"{restricted_folder}#folder-rule"
+            self.assertIn(registry_key, registry.registry)
+            self.assertEqual(
+                restricted_folder,
+                registry.registry[registry_key]["file_path"],
+            )
+
+    def test_auto_close_is_an_option_on_auto_run_policy(self):
+        with tempfile.TemporaryDirectory() as mount_point:
+            target_file = os.path.join(mount_point, "report.txt")
+            Path(target_file).touch()
+            registry = external_app.ContextRegistry(mount_point)
+
+            with mock.patch.object(
+                external_app.os,
+                "getxattr",
+                return_value=b"rule-2|9|18|wifi|bt|X|auto_run|TRUE",
+                create=True,
+            ):
+                registry.refresh_registry()
+
+            registry_key = f"{target_file}#rule-2"
+            self.assertTrue(registry.registry[registry_key]["auto_close"])
+
+    def test_latest_policy_format_registers_all_context_dimensions(self):
+        with tempfile.TemporaryDirectory() as mount_point:
+            target_file = os.path.join(mount_point, "report.txt")
+            Path(target_file).touch()
+            registry = external_app.ContextRegistry(mount_point)
+            raw_policy = (
+                b"rule-3|9|18|aa:bb|11:22|/usr/bin/firefox|"
+                b"vpn:on|device:usb:disk:123:drive|auto_run|true"
+            )
+
+            with mock.patch.object(external_app.os, "getxattr", return_value=raw_policy, create=True):
+                registry.refresh_registry()
+
+            policy = registry.registry[f"{target_file}#rule-3"]
+            self.assertEqual(["aa:bb"], policy["wifi"])
+            self.assertEqual(["11:22"], policy["bt"])
+            self.assertEqual(["/usr/bin/firefox"], policy["process"])
+            self.assertEqual(["vpn:on"], policy["network"])
+            self.assertEqual(["device:usb:disk:123:drive"], policy["device"])
+            self.assertTrue(policy["auto_close"])
+
+
+class ContextMatchingTests(unittest.TestCase):
+    def test_all_configured_dimensions_must_match(self):
+        policy = {
+            "time_ranges": [(9, 18)],
+            "wifi": ["aa:bb"],
+            "bt": ["11:22"],
+            "process": ["/usr/bin/firefox"],
+            "network": ["vpn:on"],
+            "device": ["device:usb:disk:123:drive"],
+        }
+        context = {
+            "wifi": [{"bssid": "aa:bb"}],
+            "bt": [{"mac": "11:22"}],
+            "all_processes": [{"path": "/usr/bin/firefox"}],
+            "gateway": {"tun0": 1},
+            "devices": [{
+                "subsystem": "usb",
+                "model": "disk",
+                "serial": "123",
+                "name": "drive",
+            }],
+        }
+
+        self.assertTrue(external_app.policy_matches_context(policy, context, 12))
+        context["bt"] = []
+        self.assertFalse(external_app.policy_matches_context(policy, context, 12))
+
+    def test_x_means_no_condition(self):
+        policy = {
+            "time_ranges": [(-1, -1)],
+            "wifi": [],
+            "bt": [],
+            "process": [],
+            "network": [],
+            "device": [],
+        }
+        self.assertTrue(external_app.policy_matches_context(policy, {}, 3))
+
+
+class AutoCloseWindowTests(unittest.TestCase):
+    @mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/wmctrl")
+    def test_open_session_tracks_new_window(self, _which):
+        launcher = mock.Mock(pid=1234)
+        before = {"0x01": {"window_id": "0x01"}}
+        after = {
+            **before,
+            "0x02": {
+                "window_id": "0x02",
+                "pid": 4321,
+                "window_class": "evince.Evince",
+                "title": "report.pdf — Document Viewer",
+            },
+        }
+
+        with mock.patch.object(external_app, "list_open_windows", side_effect=[before, after]), \
+                mock.patch.object(external_app.subprocess, "Popen", return_value=launcher):
+            session = external_app.open_auto_run_session("/tmp/report.pdf", track_window=True)
+
+        self.assertEqual("0x02", session["window_id"])
+        self.assertEqual("evince.Evince", session["window_class"])
+
+    @mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/wmctrl")
+    def test_close_prefers_tracked_window_without_pkill(self, _which):
+        launcher = mock.Mock()
+        launcher.poll.return_value = 0
+        registry_key = "/tmp/report.pdf#rule"
+        registry = mock.Mock()
+        registry.registry = {registry_key: {"file_path": "/tmp/report.pdf"}}
+        registry.processes = {
+            registry_key: {
+                "launcher_process": launcher,
+                "window_id": "0x02",
+            }
+        }
+
+        wmctrl_result = mock.Mock(returncode=0)
+        with mock.patch.object(external_app.subprocess, "run", return_value=wmctrl_result) as run:
+            external_app.close_auto_run_process(registry, registry_key)
+
+        run.assert_called_once_with(
+            ["wmctrl", "-ic", "0x02"],
+            stdout=external_app.subprocess.DEVNULL,
+            stderr=external_app.subprocess.DEVNULL,
+            check=False,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

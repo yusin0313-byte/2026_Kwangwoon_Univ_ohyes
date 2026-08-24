@@ -37,10 +37,19 @@ void print_context(Context* ctx) {
         if (ctx->bt[i].rssi == 0) break;
         printf("[BT] MAC: %s, RSSI: %d\n", ctx->bt[i].mac, ctx->bt[i].rssi);
     }
-    for (int i = 0; i < WIFI_SCAN_MAX; i++) {
+    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
         if (ctx->Wifis[i].signal == 0) break;
         printf("[WIFI] BSSID: %s, Signal: %d, SSID: %s\n",
                ctx->Wifis[i].bssid, ctx->Wifis[i].signal, ctx->Wifis[i].ssid);
+    }
+    if (ctx->connected_Wifi.bssid[0] != '\0') {
+        printf("[CONN WIFI] BSSID: %s, SSID: %s\n",
+               ctx->connected_Wifi.bssid, ctx->connected_Wifi.ssid);
+    }
+    for (int i = 0; i < MAX_CONNECTED_BT; i++) {
+        if (ctx->connected_bt[i].mac[0] == '\0') break;
+        printf("[CONN BT] %s [%s]\n",
+               ctx->connected_bt[i].name, ctx->connected_bt[i].mac);
     }
 }
 
@@ -160,71 +169,290 @@ static int get_current_hour() {
     return tm_info->tm_hour;
 }
 
+static int is_no_condition(const char *value) {
+    return value == NULL || value[0] == '\0' || strcmp(value, "X") == 0;
+}
+
+static char *trim_spaces(char *value) {
+    while (*value == ' ' || *value == '\t' || *value == '\n' || *value == '\r') value++;
+
+    char *end = value + strlen(value);
+    while (end > value && (*(end - 1) == ' ' || *(end - 1) == '\t' || *(end - 1) == '\n' || *(end - 1) == '\r')) {
+        end--;
+    }
+    *end = '\0';
+    return value;
+}
+
+static int value_in_csv(const char *csv, const char *value) {
+    if (is_no_condition(csv) || value == NULL || value[0] == '\0') return 0;
+
+    char list_buf[4096];
+    snprintf(list_buf, sizeof(list_buf), "%s", csv);
+
+    char *saveptr = NULL;
+    char *token = strtok_r(list_buf, ",", &saveptr);
+    while (token != NULL) {
+        token = trim_spaces(token);
+        if (strcmp(token, value) == 0) return 1;
+        token = strtok_r(NULL, ",", &saveptr);
+    }
+    return 0;
+}
+
+static int hour_matches_ranges(const char *start_list, const char *end_list, int current_hour) {
+    if (is_no_condition(start_list)) return 1;
+    if (is_no_condition(end_list)) return 0;
+
+    char start_buf[1024];
+    char end_buf[1024];
+    snprintf(start_buf, sizeof(start_buf), "%s", start_list);
+    snprintf(end_buf, sizeof(end_buf), "%s", end_list);
+
+    char *start_saveptr = NULL;
+    char *end_saveptr = NULL;
+    char *start_token = strtok_r(start_buf, ",", &start_saveptr);
+    char *end_token = strtok_r(end_buf, ",", &end_saveptr);
+
+    while (start_token != NULL && end_token != NULL) {
+        start_token = trim_spaces(start_token);
+        end_token = trim_spaces(end_token);
+
+        if (start_token[0] >= '0' && start_token[0] <= '9' &&
+            end_token[0] >= '0' && end_token[0] <= '9') {
+            int start = atoi(start_token);
+            int end = atoi(end_token);
+
+            if (start <= end) {
+                if (current_hour >= start && current_hour <= end) return 1;
+            } else {
+                if (current_hour >= start || current_hour <= end) return 1;
+            }
+        }
+
+        start_token = strtok_r(NULL, ",", &start_saveptr);
+        end_token = strtok_r(NULL, ",", &end_saveptr);
+    }
+    return 0;
+}
+
+static int wifi_matches_context(const char *wifi_list) {
+    if (is_no_condition(wifi_list)) return 1;
+
+    Context *ctx = shm_read();
+    if (ctx == NULL) return 0;
+
+    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
+        if (ctx->Wifis[i].signal == 0) break;
+        if (value_in_csv(wifi_list, ctx->Wifis[i].bssid)) return 1;
+    }
+    return 0;
+}
+
+static int bt_matches_context(const char *bt_list) {
+    if (is_no_condition(bt_list)) return 1;
+
+    Context *ctx = shm_read();
+    if (ctx == NULL) return 0;
+
+    for (int i = 0; i < MAX_BT_DEVICE; i++) {
+        if (ctx->bt[i].rssi == 0) break;
+        if (value_in_csv(bt_list, ctx->bt[i].mac)) return 1;
+    }
+    return 0;
+}
+
+static int process_matches_context(const char *process_list) {
+    if (is_no_condition(process_list)) return 1;
+
+    Context *ctx = shm_read();
+    if (ctx == NULL) return 0;
+
+    int count = ctx->process.count;
+    if (count > MAX_PROCESS_CONTEXT) count = MAX_PROCESS_CONTEXT;
+
+    for (int i = 0; i < count; i++) {
+        if (ctx->process.list[i].path[0] == '\0') continue;
+        if (value_in_csv(process_list, ctx->process.list[i].path)) return 1;
+    }
+    return 0;
+}
+
+static int network_matches_context(const char *network_list) {
+    if (is_no_condition(network_list)) return 1;
+
+    Context *ctx = shm_read();
+    if (ctx == NULL) return 0;
+
+    char value[256];
+
+    if (ctx->GW.gw_mac[0] != '\0') {
+        snprintf(value, sizeof(value), "gw:%s", ctx->GW.gw_mac);
+        if (value_in_csv(network_list, value)) return 1;
+    }
+
+    if (ctx->GW.subnet[0] != '\0') {
+        snprintf(value, sizeof(value), "subnet:%s", ctx->GW.subnet);
+        if (value_in_csv(network_list, value)) return 1;
+    }
+
+    snprintf(value, sizeof(value), "vpn:%s", ctx->GW.tun0 ? "on" : "off");
+    if (value_in_csv(network_list, value)) return 1;
+
+    if (ctx->connected_Wifi.bssid[0] != '\0') {
+        snprintf(value, sizeof(value), "connected_wifi:%s", ctx->connected_Wifi.bssid);
+        if (value_in_csv(network_list, value)) return 1;
+    }
+
+    return 0;
+}
+
+static int device_matches_context(const char *device_list) {
+    if (is_no_condition(device_list)) return 1;
+
+    Context *ctx = shm_read();
+    if (ctx == NULL) return 0;
+
+    int count = ctx->Devices.count;
+    if (count > DEVICE_MAX) count = DEVICE_MAX;
+
+    for (int i = 0; i < count; i++) {
+        DeviceInfo *device = &ctx->Devices.list[i];
+        char value[512];
+        snprintf(value, sizeof(value), "device:%s:%s:%s:%s",
+                 device->subsystem,
+                 device->model,
+                 device->serial,
+                 device->name);
+        if (value_in_csv(device_list, value)) return 1;
+    }
+
+    return 0;
+}
+
+static int evaluate_policy_line(const char *policy_line, int current_hour, char *out_action) {
+    char policy_buf[4096];
+    snprintf(policy_buf, sizeof(policy_buf), "%s", policy_line);
+
+    char *saveptr;
+    char *parts[10] = {0};
+    int part_count = 0;
+    char *part = strtok_r(policy_buf, "|", &saveptr);
+    while (part != NULL && part_count < 10) {
+        parts[part_count++] = part;
+        part = strtok_r(NULL, "|", &saveptr);
+    }
+
+    char *rule_id = part_count > 0 ? parts[0] : NULL;
+    char *start_str = part_count > 1 ? parts[1] : NULL;
+    char *end_str = part_count > 2 ? parts[2] : NULL;
+    char *fourth_str = part_count > 3 ? parts[3] : NULL;
+    char *fifth_str = part_count > 4 ? parts[4] : NULL;
+    char *sixth_str = part_count > 5 ? parts[5] : NULL;
+    char *seventh_str = part_count > 6 ? parts[6] : NULL;
+    char *eighth_str = part_count > 7 ? parts[7] : NULL;
+    char *wifi_str = "X";
+    char *bt_str = "X";
+    char *process_str = "X";
+    char *network_str = "X";
+    char *device_str = "X";
+    char *action_str = NULL;
+    char *option_str = NULL;
+
+    if (part_count >= 9 && rule_id && start_str && end_str) {
+        wifi_str = fourth_str;
+        bt_str = fifth_str;
+        process_str = sixth_str;
+        network_str = seventh_str;
+        device_str = eighth_str;
+        action_str = parts[8];
+        option_str = part_count >= 10 ? parts[9] : NULL;
+    } else if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str && seventh_str) {
+        wifi_str = fourth_str;
+        bt_str = fifth_str;
+        if (eighth_str || (strcmp(seventh_str, "true") != 0 && strcmp(seventh_str, "false") != 0)) {
+            process_str = sixth_str;
+            action_str = seventh_str;
+            option_str = eighth_str;
+        } else {
+            action_str = sixth_str;
+            option_str = seventh_str;
+        }
+    } else if (rule_id && start_str && end_str && fourth_str && fifth_str && sixth_str) {
+        wifi_str = fourth_str;
+        bt_str = fifth_str;
+        action_str = sixth_str;
+    } else if (rule_id && start_str && end_str && fourth_str) {
+        action_str = fourth_str;
+    }
+
+    if (!action_str) return 0;
+
+    int condition_matched =
+        hour_matches_ranges(start_str, end_str, current_hour) &&
+        wifi_matches_context(wifi_str) &&
+        bt_matches_context(bt_str) &&
+        process_matches_context(process_str) &&
+        network_matches_context(network_str) &&
+        device_matches_context(device_str);
+
+    if (!condition_matched) return 0;
+
+    if (strstr(action_str, "hide")) {
+        strcpy(out_action, "DENY_ACCESS_HIDE");
+        return 4;
+    } else if (strstr(action_str, "deny")) {
+        int hide_enabled = option_str && strcmp(option_str, "true") == 0;
+        strcpy(out_action, hide_enabled ? "DENY_ACCESS_HIDE" : "DENY_ACCESS");
+        return hide_enabled ? 4 : 2;
+    } else if (strstr(action_str, "read_only")) {
+        strcpy(out_action, "READ_ONLY_MODE");
+        return 3;
+    }
+
+    return 0;
+}
+
 
 // ============================================================================
 // 3. CAAFS 핵심 정책 평가 엔진 (xattr 파싱)
 // ============================================================================
-// 반환값: 0 (허용), 1 (hide 처리), 2 (deny 처리), 3 (read_only 처리)
+// 반환값: 0 (허용), 1 (legacy hide), 2 (deny), 3 (read_only), 4 (deny + hide)
 static int evaluate_policy(const char *path, char *out_action) {
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    char policy_buf[1024];
+    char policy_buf[4096];
     ssize_t res = lgetxattr(fullpath, "user.cafs.policy", policy_buf, sizeof(policy_buf) - 1);
     if (res <= 0) return 0; // 정책이 없으면 통과
 
     policy_buf[res] = '\0';
-    int current_hour = get_current_hour(); 
-    
+    char raw_policy[4096];
+    snprintf(raw_policy, sizeof(raw_policy), "%s", policy_buf);
+    int current_hour = get_current_hour();
+
     // [엑스레이 디버그] 파이썬이 쓴 raw 문자열 확인
-    write_log("[POLICY] path: %s | hour: %d | raw_xattr: %s", path, current_hour, policy_buf);
+    write_log("[POLICY] path: %s | hour: %d | raw_xattr: %s", path, current_hour, raw_policy);
 
     // ====================================================================
-    // 🛡️ [파이썬 포맷 파싱] rule_id | start_t | end_t | action
+    // 🛡️ [파이썬 포맷 파싱]
+    // 최신: rule_id | start_t[,start_t...] | end_t[,end_t...] | wifi[,wifi...] | bt[,bt...] | process[,process...] | network[,network...] | device[,device...] | action | option
+    // 구버전: rule_id | start_t | end_t | action
     // ====================================================================
-    char *saveptr;
-    char *rule_id = strtok_r(policy_buf, "|", &saveptr);
-    char *start_str = strtok_r(NULL, "|", &saveptr);
-    char *end_str = strtok_r(NULL, "|", &saveptr);
-    char *action_str = strtok_r(NULL, "|", &saveptr);
+    char policies_buf[4096];
+    snprintf(policies_buf, sizeof(policies_buf), "%s", raw_policy);
 
-    // 4개의 토큰이 모두 정상적으로 분리되었다면
-    if (rule_id && start_str && end_str && action_str) {
-        int condition_matched = 0;
-
-        // 1. 시간 파싱 (첫 글자가 숫자인지 확인)
-        if (start_str[0] >= '0' && start_str[0] <= '9') {
-            int start = atoi(start_str);
-            int end = atoi(end_str);
-            
-            if (start <= end) {
-                // 주간 모드 (예: 0 ~ 23)
-                if (current_hour >= start && current_hour <= end) condition_matched = 1;
-            } else {
-                // 야간 역전 모드 (예: 22 ~ 06)
-                if (current_hour >= start || current_hour <= end) condition_matched = 1;
-            }
-        } else {
-            // "X" 이거나 시간 조건이 없는 경우 무조건 발동
-            condition_matched = 1;
-        }
-
-        // 2. 조건이 맞았을 때 Action 판별
-        if (condition_matched) {
-            if (strstr(action_str, "hide")) {
-                strcpy(out_action, "hide");
-                return 1;
-            } else if (strstr(action_str, "deny")) {
-                strcpy(out_action, "DENY_ACCESS");
-                return 2;
-            } else if (strstr(action_str, "read_only")) {
-                strcpy(out_action, "READ_ONLY_MODE");
-                return 3;
+    char *line_saveptr;
+    char *line = strtok_r(policies_buf, "\n", &line_saveptr);
+    while (line != NULL) {
+        line = trim_spaces(line);
+        if (line[0] != '\0') {
+            int policy_status = evaluate_policy_line(line, current_hour, out_action);
+            if (policy_status != 0) {
+                return policy_status;
             }
         }
-    } else {
-        // 파이썬 규격(토큰 4개)과 맞지 않는 쓰레기 데이터인 경우 무시
-        write_log("[POLICY ERROR] 파이썬 포맷 불일치: %s", policy_buf);
+        line = strtok_r(NULL, "\n", &line_saveptr);
     }
 
     return 0; // 걸리지 않으면 무사 통과
@@ -239,7 +467,12 @@ static void *caf_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
     cfg->attr_timeout = 0;
     cfg->negative_timeout = 0;
 
-    mkdir(rootdir, 0666);
+    if (mkdir(rootdir, 0755) == -1 && errno != EEXIST) {
+        fprintf(stderr, "Failed to create FUSE data directory %s: %s\n",
+                rootdir, strerror(errno));
+        write_log("op=init path=%s result=-1 error=%s", rootdir, strerror(errno));
+        return NULL;
+    }
 
     // 외부 파이썬 팝업용 소켓 셋업 (논블로킹)
     external_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -315,7 +548,8 @@ static int caf_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_
 
         // [파이프라인 변조] 평가 결과가 '1 (hide)'이면 filler를 호출하지 않고 건너뜀 (목록에서 증발)
         char action[64] = {0};
-        if (evaluate_policy(childpath, action) == 1) {
+        int policy_status = evaluate_policy(childpath, action);
+        if (policy_status == 1 || policy_status == 4) {
             continue; 
         }
 
@@ -431,7 +665,7 @@ static int caf_open(const char *path, struct fuse_file_info *fi) {
     int policy_status = evaluate_policy(path, action);
     
     // 1. 완벽한 차단 (deny)
-    if (policy_status == 2) { 
+    if (policy_status == 2 || policy_status == 4) {
         write_log("[BLOCK] Access Denied to %s. Triggering popup.", path);
         notify_external("DENY_ACCESS", path); 
         return -EACCES; 
@@ -478,7 +712,7 @@ static int caf_write(const char *path, const char *buf, size_t size, off_t offse
     // ====================================================================
     char action[64] = {0};
     int policy_status = evaluate_policy(path, action);
-    if (policy_status == 2 || policy_status == 3) {
+    if (policy_status == 2 || policy_status == 3 || policy_status == 4) {
         return -EACCES; // 쓰기 금지
     }
     // ====================================================================
@@ -525,6 +759,62 @@ static int caf_release(const char *path, struct fuse_file_info *fi)
     return res;
 }
 
+static int caf_setxattr(const char *path, const char *name, const char *value, size_t size, int flags)
+{
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = lsetxattr(fullpath, name, value, size, flags);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    write_log("op=setxattr path=%s name=%s size=%zu result=%d", path, name, size, res);
+    return res;
+}
+
+static int caf_getxattr(const char *path, const char *name, char *value, size_t size)
+{
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = lgetxattr(fullpath, name, value, size);
+    if (res == -1)
+        res = -errno;
+
+    write_log("op=getxattr path=%s name=%s size=%zu result=%d", path, name, size, res);
+    return res;
+}
+
+static int caf_listxattr(const char *path, char *list, size_t size)
+{
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = llistxattr(fullpath, list, size);
+    if (res == -1)
+        res = -errno;
+
+    write_log("op=listxattr path=%s size=%zu result=%d", path, size, res);
+    return res;
+}
+
+static int caf_removexattr(const char *path, const char *name)
+{
+    char fullpath[PATH_MAX];
+    make_fullpath(fullpath, path);
+
+    int res = lremovexattr(fullpath, name);
+    if (res == -1)
+        res = -errno;
+    else
+        res = 0;
+
+    write_log("op=removexattr path=%s name=%s result=%d", path, name, res);
+    return res;
+}
+
 static const struct fuse_operations caf_oper = {
     .init            = caf_init,
     .destroy         = caf_destroy,
@@ -540,7 +830,11 @@ static const struct fuse_operations caf_oper = {
     .read            = caf_read,
     .write           = caf_write,
     .chmod           = caf_chmod,
-    .release         = caf_release
+    .release         = caf_release,
+    .setxattr        = caf_setxattr,
+    .getxattr        = caf_getxattr,
+    .listxattr       = caf_listxattr,
+    .removexattr     = caf_removexattr
 };
 
 int main(int argc, char *argv[])
