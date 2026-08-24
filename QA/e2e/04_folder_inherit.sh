@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 #
+# QA-LEVEL: L2
+# QA-WHAT:  폴더 정책 상속과 override
+# QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
+# QA-RUN:   bash QA/e2e/04_folder_inherit.sh   (전체는 make qa-e2e)
+# QA-COVERS: E1(노드 내 위험도) E2(노드 간 거리) E5 E9(생성 차단)
+#
 # 04 — 폴더 정책 상속과 override
 #
 # 검증 항목: E1(노드 내 위험도) E2(노드 간 거리) E5 E9(생성 차단)

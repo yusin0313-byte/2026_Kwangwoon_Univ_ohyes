@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 #
+# QA-LEVEL: L2
+# QA-WHAT:  폴더 hide 의 비대칭 규칙
+# QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
+# QA-RUN:   bash QA/e2e/05_folder_hide_rule.sh   (전체는 make qa-e2e)
+# QA-COVERS: E3(matched_at_self) E11(readdir hide)
+#
 # 05 — 폴더 hide 의 비대칭 규칙
 #
 # 검증 항목: E3(matched_at_self) E11(readdir hide)

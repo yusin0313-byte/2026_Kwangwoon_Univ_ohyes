@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 #
+# QA-LEVEL: L2
+# QA-WHAT:  시간 조건 deny
+# QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
+# QA-RUN:   bash QA/e2e/01_time_deny.sh   (전체는 make qa-e2e)
+# QA-COVERS: D3(시간 범위 파싱) E2(조상 탐색) E7(open 차단) M1(시간 시나리오)
+#
 # 01 — 시간 조건 deny
 #
 # 검증 항목: D3(시간 범위 파싱) E2(조상 탐색) E7(open 차단) M1(시간 시나리오)

@@ -1,3 +1,9 @@
+#
+# QA-LEVEL: L0
+# QA-WHAT:  auto_run 등록·문맥 매칭·auto_close 판단 (함수 단위)
+# QA-NEEDS: python3 만
+# QA-RUN:   make test-python
+# QA-COVERS: H1 H2 H3 H4
 import importlib.util
 import builtins
 import os

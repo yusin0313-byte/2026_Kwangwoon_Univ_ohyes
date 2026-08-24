@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 #
+# QA-LEVEL: L2
+# QA-WHAT:  WiFi 조건 deny + hide
+# QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
+# QA-RUN:   bash QA/e2e/02_wifi_deny_hide.sh   (전체는 make qa-e2e)
+# QA-COVERS: D4(조건 5축 매칭) D7(액션+option) E7(open 차단) E11(readdir hide) M2
+#
 # 02 — WiFi 조건 deny + hide
 #
 # 검증 항목: D4(조건 5축 매칭) D7(액션+option) E7(open 차단) E11(readdir hide) M2

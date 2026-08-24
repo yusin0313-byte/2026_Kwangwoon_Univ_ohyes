@@ -177,7 +177,7 @@ static int resolve_policy(const char *path, char *out_action, bool *matched_at_s
 
 | 콜백 | 대상 경로 | 처리 |
 |---|---|---|
-| `caf_opendir` | `path` | **정책 게이트 없음 — 항상 성공** (아래 "폴더의 hide 처리" 참고) |
+| `caf_opendir` | `path` | **hide 게이트 있음**(2026-08-24 확인) — `HIDE`/`DENY_HIDE` 이고 `matched_at_self` 가 아니면 `-ENOENT`. `deny`(hide 아님)는 통과한다 (아래 "폴더의 hide 처리" 참고) |
 | `caf_readdir` (자식별) | `childpath` | 아래 "폴더의 hide 처리" 규칙대로 숨김 여부 결정 |
 | `caf_open` | `path` | 2/3/4 → 기존 분기 로직 그대로, 함수 호출만 교체 |
 | `caf_write` | `path` | 2/3/4 → 기존 분기 로직 그대로, 함수 호출만 교체 |

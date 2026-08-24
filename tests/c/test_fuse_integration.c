@@ -1,3 +1,10 @@
+/*
+ * QA-LEVEL: L1
+ * QA-WHAT:  실제 xattr 로 폴더 상속·우선순위·변경 콜백 차단
+ * QA-NEEDS: 리눅스(xattr). 마운트는 불필요
+ * QA-RUN:   make test-c
+ * QA-COVERS: E1 E2 E3 E8~E11 E14
+ */
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>

@@ -11,6 +11,15 @@ detector가 사용하는 순수 로직을 직접 컴파일하고 실행합니다
   사용해 폴더 정책 상속, 가장 가까운 비허용 정책 우선, 같은 노드의 정책
   강도 비교, deny+hide 목록 처리, read-only 부모 아래의 FUSE 변경 콜백
   차단을 검증합니다. 실제 FUSE 마운트는 필요하지 않습니다.
+- `test_policy_edge.c`: 정책 파서·판정의 **경계값과 실패 모드**.
+  빈 필드로 인한 파싱 밀림(D9/F-10), 미지원 필드 수의 조용한 격하(D11),
+  4096B 초과 시 fail-open(D10/F-2), 시간 조회 실패(E6/F-9),
+  끝이 열린 시간 범위(F-12).
+  **여기 있는 것 대부분은 이미 알려진 결함이라 `assert` 를 쓰지 않는다.**
+  올바른 동작을 assert 하면 `make test` 가 매번 죽어 아무도 안 돌리게 된다.
+  대신 e2e 의 `qa_known_fail` 과 같은 방식으로 집계한다 —
+  결함이면 KNOWN-FAIL, 고쳐졌으면 `* FIXED`, 예상 밖이면 FAIL.
+  **FAIL 0 이면 통과다.**
 - `test_detectors.c`: `/proc` PID 필터, BT/Wi-Fi 신호 정렬, BlueZ 경로의
   MAC 변환, 장치 중복 판정, 기본 라우트 파싱을 검증합니다. 하드웨어와
   D-Bus, `wpa_cli`, `libudev`가 필요 없는 부분만 자동화합니다.
@@ -25,4 +34,4 @@ make -C tests/c test
 `./test.sh check`를 사용합니다. `make test`는 먼저 `caafs_daemon`까지
 컴파일하므로 FUSE 소스 자체의 빌드 오류도 확인합니다. 실제
 Wi-Fi/Bluetooth/USB/FUSE 마운트는
-`tests/manual/` 체크리스트와 `./test.sh run`으로 별도 확인합니다.
+`QA/수동_체크리스트.md` 와 `./test.sh run` 으로 별도 확인합니다.

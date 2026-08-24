@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 #
+# QA-LEVEL: L2
+# QA-WHAT:  device 조건 read_only
+# QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
+# QA-RUN:   bash QA/e2e/03_device_read_only.sh   (전체는 make qa-e2e)
+# QA-COVERS: D4(조건 매칭) E7(읽기 허용) E8(쓰기 차단) E9(삭제 차단) M3
+#
 # 03 — device 조건 read_only
 #
 # 검증 항목: D4(조건 매칭) E7(읽기 허용) E8(쓰기 차단) E9(삭제 차단) M3

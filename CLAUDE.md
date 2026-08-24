@@ -99,36 +99,46 @@ make test-python   # python3 -m unittest discover -s tests -p 'test_*.py' -v
 - `tests/test_external_app.py` — `auto_run` 등록/갱신, 문맥 매칭, `auto_close`, 컨텍스트 API 오류 처리
 - `tests/c/test_fuse_policy.c` — `policy_eval_line()`의 정책 문자열·문맥 판정
 - `tests/c/test_fuse_integration.c` — 실제 xattr 기반 폴더 상속과 변경 콜백 차단 로직
+- `tests/c/test_policy_edge.c` — 정책 파서·판정의 **경계값과 실패 모드**(D9·D10·D11·E6·F-12).
+  알려진 결함은 KNOWN-FAIL 로 세고 넘어간다 — **고쳐지면 `* FIXED` 로 알려준다**
 - `tests/c/test_detectors.c` — 하드웨어 없이 검증 가능한 detector 순수 로직
 
-하드웨어가 필요한 확인은 `tests/manual/`(수동 체크리스트, `check_auto_run_scope.sh`)로 분리되어 있다.
+하드웨어·GUI 가 필요한 확인은 `QA/수동_체크리스트.md`(정본)와 `QA/autorun/` 에 있다.
+(2026-08-23: 중복이던 `tests/manual/` 을 폐기하고 위 둘로 흡수했다.)
 `Detector_test.sh` / `Run_All.sh`는 대화형으로 수동 실행하는 스크립트로(WiFi 자격증명 입력을 요구하고,
 컴포넌트마다 gnome-terminal 창을 띄우며, 실제 WiFi 동글이 필요함) — 비대화형으로 실행을 시도하지 말 것.
 
 ### QA 체계 (`QA/`)
 
-`tests/`가 함수 단위를 보는 반면, `QA/`는 **실제로 FUSE를 마운트하고 문맥을 바꿔가며**
-정책이 동작하는지 확인한다. `tests/`를 대체하지 않고 그 위에 얹는다
-(`QA/run_qa.sh`가 내부에서 `make test`를 호출한다).
+`tests/` 와 `QA/` 는 **"무엇이 필요한가"** 로 나뉜다 — 단위/통합이 아니다.
+`tests/` = 빌드나 파일시스템만 있으면 되는 것(L0~L1),
+`QA/` = 마운트·GUI·하드웨어가 필요한 것(L2~L4).
+그래서 `test_fuse_integration.c` 처럼 실제 xattr 을 쓰는 것도 `tests/` 에 있다 —
+마운트가 필요 없기 때문이다. `QA/run_qa.sh` 가 내부에서 `make test` 를 호출한다.
+
+검사 파일 머리 주석에는 `QA-LEVEL:` / `QA-WHAT:` / `QA-NEEDS:` / `QA-RUN:` 을 적어 둔다.
+**그 파일이 무엇이고 언제 돌리는지 파일 자신이 답하게** 하기 위한 것이다 —
+목록을 문서에 적으면 파일이 늘 때마다 낡기 때문이다.
 
 ```bash
 make qa            # 빌드 + 단위 테스트 + e2e 시나리오 → QA/.last_report.md
 make qa-e2e        # e2e 만
 make qa-list       # 테스트 대상 커버리지 요약
 make qa-manual     # 수동 QA 진행 도우미(대화형) → QA/.last_manual_report.md
+make qa-autorun    # auto_run/auto_close 13조건(X11 필요) → QA/.last_autorun.md
 bash QA/e2e/02_wifi_deny_hide.sh --only 3    # 케이스 하나만 재현
 bash QA/manual_qa.sh --from 5                # 수동 QA 를 §5 부터
-bash QA/tools/auto_close_probe.sh --pdf      # auto_close 를 USB 없이 실측(X11 필요)
+bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스트(X11 필요)
 ```
 
 | 파일 | 역할 |
 |---|---|
-| `QA/테스트_매트릭스.md` | 모듈·기능 92개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/테스트_매트릭스.md` | 모듈·기능 106개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
 | `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
 | `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다 |
 | `QA/tools/qa_lib.sh` | e2e 공통 함수(마운트·assert·집계) |
-| `QA/tools/auto_close_probe.sh` | `auto_run`/`auto_close` 를 **USB 없이** 재현하고 창 개폐를 자동 판정 → `QA/.last_auto_close_probe.md` |
+| `QA/autorun/` | `auto_run`/`auto_close` 를 **USB 없이** 13가지 조건으로 검증 → `QA/.last_autorun.md` |
 | `QA/e2e/01~07_*.sh` | 시나리오별 자동 검증 |
 
 주의사항:
@@ -160,6 +170,12 @@ setuid), `-o allow_other`도 `/etc/fuse.conf`의 `user_allow_other`로 일반 �
 `./test.sh webui`는 GUI 터미널 없이 aggregator·FUSE·API·프론트엔드만 헤드리스로 띄운다(감지기와
 `external_app.py`는 제외 — 실제 하드웨어가 필요하므로 문맥이 비어 있는 것이 정상). `./test.sh stop`으로
 정리한다.
+
+`Run_All.sh`와 `Detector_test.sh`는 **개발 중 모듈 동작을 확인하려고 만든 스크립트이며,
+현재 시연 경로가 아니다**(2026-08-24 확정). **QA 대상에서도 제외**한다 — `QA/테스트_매트릭스.md`
+L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `test.sh run` 으로 하고, 동글 강제
+라우팅이 필요하면 손으로 한다. `Run_All.sh` 는 인터페이스명이 하드코딩돼 있고 **기본 NIC 를
+내리므로**, 환경이 다르면 시연 중 네트워크가 끊긴 채 멈춘다.
 
 `Run_All.sh`는 같은 실행 순서의 하드웨어 종속 데모 버전이다 — 추가로 데모용 WiFi 동글을 가짜
 게이트웨이로 설정하고(인터페이스명 `wlx90de803214ba`가 하드코딩됨), 트래픽을 그쪽으로 강제하기 위해
@@ -197,8 +213,14 @@ setuid), `-o allow_other`도 `/etc/fuse.conf`의 `user_allow_other`로 일반 �
   - `evaluate_policy_node()` — 한 노드(파일/폴더)에 등록된 여러 정책 줄을 평가하고
     `policy_severity()` 순위(`show` 4 > `deny`/`hide` 3 > `read_only` 2 > `auto_run` 1)로 하나를 고른다.
   - `resolve_policy()` — 대상 경로 → 부모 → 루트 순으로 올라가며 가장 가까운 유효 정책을 찾는다
-    (폴더 정책 상속). `show`/`auto_run`은 차단 상태가 아니므로 자식의 그 정책만으로 부모의
-    `deny`/`read_only` 상속이 취소되지는 않는다.
+    (폴더 정책 상속). **`POLICY_ALLOW`가 아닌 상태를 처음 만난 노드에서 즉시 멈춘다**
+    (`fuse_passthrough.c:585`). `show`와 `auto_run`도 `ALLOW`가 아니므로 **자식의 그 한 줄이
+    조상 탐색을 끊는다 — 부모의 `deny`/`read_only`를 아예 안 본다.**
+    이는 **의도된 설계**다(`PolicyPriorityDesign.md` 규칙 4: "자기 자신에게 매치되는
+    `auto_run` 줄이 있으면 … 조상 탐색을 멈춘다"). 그래야 막아둔 폴더 안의 파일을
+    `auto_run`으로 열 수 있다.
+    다만 **막아둔 폴더 안에 `auto_run`을 걸면 그 파일의 차단이 풀린다**는 뜻이기도 하다
+    (결함 목록 F-5, 매트릭스 `E20`). 2026-08-23 이전 이 문서는 반대로 적혀 있었다.
 
   결과 코드는 `include/policy_eval.h`의 `enum PolicyStatus`다: `POLICY_ALLOW`(0), `POLICY_HIDE`(1),
   `POLICY_DENY`(2), `POLICY_READ_ONLY`(3), `POLICY_DENY_HIDE`(4), `POLICY_SHOW`(5),
@@ -285,7 +307,7 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
   **재스캔은 점(`.`)으로 시작하는 디렉터리를 통째로 건너뛴다**(`refresh_registry()`의
   `dirs[:] = [d for d in dirs if not d.startswith('.')]`). 숨김 폴더 안의 파일에 `auto_run`을
   걸면 조용히 무시된다 — QA 픽스처를 `.qa_*` 같은 이름으로 만들면 결함으로 오인하게 된다
-  (2026-08-20 `auto_close_probe.sh` 첫 실행에서 실제로 겪음).
+  (2026-08-20 QA 픽스처를 `.autoclose_probe_$$` 로 만들었다가 실제로 겪음).
 
 ### IPC 요약
 

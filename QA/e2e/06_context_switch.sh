@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 #
+# QA-LEVEL: L2
+# QA-WHAT:  문맥 전환으로 판정이 바뀌는가
+# QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
+# QA-RUN:   bash QA/e2e/06_context_switch.sh   (전체는 make qa-e2e)
+# QA-COVERS: A1(구조체 미러) E1(노드 내 위험도) E4(조건부 정책) K1(문맥 전파)
+#
 # 06 — 문맥 전환으로 판정이 바뀌는가
 #
 # 검증 항목: A1(구조체 미러) E1(노드 내 위험도) E4(조건부 정책) K1(문맥 전파)

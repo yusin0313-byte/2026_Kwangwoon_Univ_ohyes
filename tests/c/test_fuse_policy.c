@@ -1,3 +1,10 @@
+/*
+ * QA-LEVEL: L0
+ * QA-WHAT:  정책 문자열 파싱과 6축 문맥 판정 (policy_eval_line)
+ * QA-NEEDS: 빌드만
+ * QA-RUN:   make test-c
+ * QA-COVERS: D1~D8
+ */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

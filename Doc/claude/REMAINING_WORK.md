@@ -50,7 +50,7 @@ A(시나리오)·B(실환경 미검증)·D-1~D-4는 **변동 없이 그대로 �
 | 우선순위 | 항목 | 분류 | 예상 규모 |
 |---|---|---|---|
 | **P0** | A. 시나리오가 `classroom` 하나뿐, 정책 세팅 자동화 없음 | 시나리오 | 반나절 |
-| **P0** | B. auto_run / auto_close 실환경 e2e 미검증 | 검증 | 리허설 1회 |
+| **P0** | B. auto_run / auto_close 실환경 e2e 미검증 → **2026-08-23 실측 완료.** auto_run 정상, **auto_close 결함 4종 확정** | 검증→수정 | 코드 수정 대기 |
 | P1 | D-1. `/api/policies` 비재귀 — UI와 FUSE 판정 범위 불일치 | 코드 | 1~2시간 |
 | P1 | D-2. CLI 설정기 11필드 vs WEB/API 9/10필드 불일치 | 코드 | 결정 필요 |
 | P1 | B. Ubuntu 한글 인코딩 / xattr 지원 파일시스템 확인 | 검증 | 리허설 1회 |
@@ -124,6 +124,20 @@ setfattr -n user.cafs.policy \
 `docs/FUSE_CHECKLIST_COMPLETION.md` 5절의 체크박스 중 아직 열려 있는 것들이다. 전부
 **Ubuntu에서 실제로 돌려봐야만** 알 수 있어서, 시나리오 리허설과 같이 처리하면 된다.
 
+> **2026-08-23 갱신 — 아래 체크박스 3개는 확인됐다.** `QA/autorun/run.sh` 가
+> 하드웨어 없이 13가지 조건으로 실측했다(`QA/autorun/결과_및_다음단계.md`).
+>
+> | 항목 | 결과 |
+> |---|---|
+> | 10초 이내 한 번만 열리는가 | ✅ 전 확장자 통과 |
+> | 이탈 후 재진입하면 다시 열리는가 | ✅ 통과 (회차 13) |
+> | **`auto_close` 가 실제 앱 창을 닫는가** | ❌ **LibreOffice 는 평소 경로에서도 실패.** 실패 방식이 넷 |
+>
+> **B-1 의 "best-effort" 진단은 지금도 맞지만 원인 분석이 낡았다.**
+> 3단계 폴백이 문제가 아니라 **1단계에서 창을 잘못 지목하는 것**이 뿌리다
+> (LibreOffice 스플래시를 문서 창으로 착각). `pkill -f` 폴백은 제거 대상이고,
+> 고치는 방향은 `트러블슈팅/2026-08-18_auto_close가_자기창을_못닫음.md` 참조.
+
 - [ ] 시간 조건 진입 시 10초 이내에 대상 파일이 **한 번만** 열리는가 (`auto_run`)
 - [ ] 같은 활성 구간에서 중복 실행되지 않고, 이탈 후 재진입하면 다시 열리는가
 - [ ] `auto_close`가 LibreOffice / Evince / Gedit 같은 실제 앱의 창을 닫는가
@@ -192,7 +206,7 @@ sudo setfattr -n trusted.caafs.probe -v 1 "$TF"   # CHECK.sh:192
 | `src/external_app.py:56` | `self.xattr_key = "user.cafs.policy"` |
 | `policy-manager/Policy_CLI/cli_configurator.py:343` | 동일 |
 | `tests/c/test_fuse_integration.c:53` | `lsetxattr(..., "user.cafs.policy", ...)` |
-| `tests/manual/check_auto_run_scope.sh:29` | `XATTR_KEY="user.cafs.policy"` |
+| ~~`tests/manual/check_auto_run_scope.sh:29`~~ (2026-08-23 폐기 → `QA/autorun/`) | `XATTR_KEY="user.cafs.policy"` |
 | `src/frontend/src/App.jsx:581` | UI 안내 문구 |
 
 두 네임스페이스는 제약이 **정반대**라서, 이 검사는 실제 동작을 검증하지 못한다.

@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 #
+# QA-LEVEL: L4
+# QA-WHAT:  수동 체크리스트를 대화형으로 진행 (사람이 p/f/h/s 판정)
+# QA-NEEDS: 하드웨어·GUI·사람
+# QA-RUN:   make qa-manual
+# QA-COVERS: -
+#
 # manual_qa.sh — 수동 QA 진행 도우미
 #
 # 하는 일

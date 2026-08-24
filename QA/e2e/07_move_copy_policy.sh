@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 #
+# QA-LEVEL: L2
+# QA-WHAT:  이동·복사 시 정책 거동  (Doc/claude/Questions.md 6번)
+# QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
+# QA-RUN:   bash QA/e2e/07_move_copy_policy.sh   (전체는 make qa-e2e)
+# QA-COVERS: E10(rename) E14(setxattr, 결함 F-1) E16(chown/utimens 미구현) M6
+#
 # 07 — 이동·복사 시 정책 거동  (Doc/claude/Questions.md 6번)
 #
 # 검증 항목: E10(rename) E14(setxattr, 결함 F-1) E16(chown/utimens 미구현) M6

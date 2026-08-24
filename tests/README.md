@@ -1,9 +1,15 @@
 # 테스트 안내
 
-> **`QA/` 와의 관계**: 이 디렉터리(`tests/`)는 **함수 단위**를 봅니다 — 프로세스를 띄우지
-> 않고 코드를 직접 호출합니다. 실제로 FUSE를 마운트하고 문맥을 바꿔가며 확인하는 것은
-> `QA/` 가 담당합니다. `QA/run_qa.sh` 가 내부에서 `make test` 를 호출하므로
-> **여기 있는 것을 `QA/` 에서 다시 구현하지 마세요.** 자세한 내용은 `QA/README.md`.
+> **각 파일 머리 주석의 `QA-LEVEL:` / `QA-WHAT:` 을 보면** 그게 무엇이고 언제 돌리는지 나온다.
+> `tests/` 는 대체로 L0~L1(빌드·파일시스템만), `QA/` 는 L2~L4(마운트·GUI·하드웨어)다.
+
+> **`QA/` 와의 관계**: 나누는 기준은 "단위 vs 통합" 이 아니라 **무엇이 필요한가** 입니다.
+> `tests/` 는 **빌드나 파일시스템만 있으면 되는 것**(L0~L1), `QA/` 는 **마운트·GUI·하드웨어가
+> 필요한 것**(L2~L4)입니다. 그게 실제로 궁금한 것 — "지금 이걸 돌릴 수 있나" — 이기 때문입니다.
+>
+> 그래서 `test_fuse_integration.c` 처럼 **실제 xattr 을 쓰는 것도 `tests/` 에 있습니다.**
+> 마운트가 필요 없으니까요. `QA/run_qa.sh` 가 내부에서 `make test` 를 부르므로
+> **여기 있는 것을 `QA/` 에서 다시 구현하지 마세요.**
 
 테스트는 실행 비용과 필요한 환경에 따라 세 단계로 나뉩니다.
 
@@ -24,6 +30,9 @@ make test
   컨텍스트 판정 로직
 - `tests/c/test_fuse_integration.c`: 실제 xattr 기반 폴더 상속과 FUSE 변경
   콜백의 접근 차단 로직
+- `tests/c/test_policy_edge.c`: 정책 파서·판정의 경계값과 실패 모드
+  (빈 필드 밀림·미지원 필드 수·4096B 초과·시간 조회 실패). 알려진 결함은
+  KNOWN-FAIL 로 집계하고 고쳐지면 알려준다 — **FAIL 0 이면 통과**
 - `tests/c/test_detectors.c`: 하드웨어 없이 검증 가능한 detector 순수 로직
 
 빌드와 자동 테스트, 프론트엔드 빌드를 한 번에 확인하려면 다음을 사용합니다.
@@ -53,9 +62,8 @@ Ubuntu/VM에서 다음을 실행합니다.
 ```
 
 Wi-Fi, Bluetooth, process, gateway, device detector까지 별도 터미널에서
-실행됩니다. `tests/manual/webui_manual_checklist.md`와
-`tests/manual/check_auto_run_scope.sh`를 따라 정책 생성, FUSE 차단,
-auto_run을 확인합니다.
+실행됩니다. 정책 생성·FUSE 차단·auto_run 확인은 `QA/수동_체크리스트.md`(정본)와
+`QA/autorun/run.sh` 를 따릅니다.
 
 FUSE 마운트와 Wi-Fi/Bluetooth/USB 검사는 커널, 권한, 실제 장치 상태에
 의존하므로 자동 단위 테스트와 분리되어 있습니다.

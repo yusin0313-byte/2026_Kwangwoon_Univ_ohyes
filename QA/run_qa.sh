@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 #
+# QA-LEVEL: L2
+# QA-WHAT:  빌드 + 단위 테스트 + e2e 전 시나리오를 한 번에
+# QA-NEEDS: 리눅스 + fuse3
+# QA-RUN:   make qa
+# QA-COVERS: -
+#
 # run_qa.sh — CAAFS QA 전체 실행기
 #
 #     bash QA/run_qa.sh            빌드 + 단위 테스트 + e2e

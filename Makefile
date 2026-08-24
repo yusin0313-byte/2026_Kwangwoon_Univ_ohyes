@@ -25,7 +25,7 @@ TARGET_FUSE := caafs_daemon
 
 # =====================================================================
 
-.PHONY: all clean test test-c test-python qa qa-e2e qa-list qa-manual
+.PHONY: all clean test test-c test-python qa qa-e2e qa-list qa-manual qa-autorun
 
 all: $(TARGET_CTX) $(TARGET_FUSE)
 
@@ -76,3 +76,8 @@ qa-list:
 # 대화형이라 반드시 사람이 직접 실행해야 한다.  결과는 QA/.last_manual_report.md
 qa-manual:
 	bash QA/manual_qa.sh
+
+
+# auto_run/auto_close 실측 (X11 필요). 다른 QA 와 달리 GUI 앱을 띄운다.
+qa-autorun:
+	bash QA/autorun/run.sh

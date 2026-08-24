@@ -1,3 +1,9 @@
+#
+# QA-LEVEL: L0
+# QA-WHAT:  정책 직렬화·파일 탐색·정책 CRUD·문맥 API (함수 단위)
+# QA-NEEDS: python3 만
+# QA-RUN:   make test-python
+# QA-COVERS: F1 F2 F3 F4 F5 F6
 import importlib.util
 import os
 from pathlib import Path

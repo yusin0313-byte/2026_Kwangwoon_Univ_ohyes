@@ -1,3 +1,10 @@
+/*
+ * QA-LEVEL: L0
+ * QA-WHAT:  감지기의 순수 로직 (PID 필터·신호 정렬·MAC 변환)
+ * QA-NEEDS: 빌드만
+ * QA-RUN:   make test-c
+ * QA-COVERS: C3 C5 C7 C9 C11
+ */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
