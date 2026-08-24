@@ -3,9 +3,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOUNT_DIR="${CAAFS_MOUNT_DIR:-/tmp/fuse_mount}"
+DATA_DIR="/tmp/fuse_root"
 API_PORT="${PORT:-5000}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 RUN_MODE="${1:-check}"
+
+WEBUI_STATE_DIR="${ROOT_DIR}/.webui_test"
+WEBUI_LOG_DIR="${WEBUI_STATE_DIR}/logs"
+WEBUI_PID_DIR="${WEBUI_STATE_DIR}/pids"
 
 cd "$ROOT_DIR"
 
@@ -45,7 +50,7 @@ build_all() {
     run_step make caafs_daemon
     run_step make -C external_module
     run_step make -C detector wifi_detector bt_detector_dbus process_detector gateway_detector dev_detector
-    run_step python3 -m py_compile src/backend/api_server.py
+    run_step python3 -m py_compile src/backend/api_server.py src/external_app.py
 
     if [ -f src/frontend/package.json ]; then
         need_cmd npm
@@ -81,23 +86,180 @@ prepare_wifi_cli() {
     sudo wpa_supplicant -B -i "$wifi_if" -c <(printf 'ctrl_interface=/var/run/wpa_supplicant\n') || true
 }
 
+# ============================================================================
+# Headless web UI check (no GUI terminals, no manual FUSE mount step).
+# Starts just enough of the stack to exercise the dashboard: aggregator,
+# FUSE mount, API server, frontend dev server. Detectors and external_app
+# are intentionally skipped here -- they need real hardware (Wi-Fi/BT/USB)
+# that a VM may not have, and the dashboard/folder-policy/priority-preview
+# features being verified don't depend on them (an empty context is fine).
+# ============================================================================
+start_background_service() {
+    local name="$1"
+    shift
+    log "  -> $name (log: ${WEBUI_LOG_DIR}/${name}.log)"
+    setsid "$@" >"${WEBUI_LOG_DIR}/${name}.log" 2>&1 </dev/null &
+    echo "$!" >"${WEBUI_PID_DIR}/${name}.pid"
+}
+
+wait_for_mount() {
+    local mount_dir="$1" timeout="${2:-20}" waited=0
+    while ! mountpoint -q "$mount_dir"; do
+        sleep 1
+        waited=$((waited + 1))
+        if [ "$waited" -ge "$timeout" ]; then
+            return 1
+        fi
+    done
+    log "[OK] ${mount_dir} mounted"
+}
+
+wait_for_port() {
+    local port="$1" label="$2" timeout="${3:-20}" waited=0
+    while ! (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; do
+        sleep 1
+        waited=$((waited + 1))
+        if [ "$waited" -ge "$timeout" ]; then
+            return 1
+        fi
+    done
+    exec 3>&- 3<&- 2>/dev/null || true
+    log "[OK] ${label} responding on port ${port}"
+}
+
+run_webui() {
+    need_cmd mountpoint
+    need_cmd script
+    need_cmd sudo
+
+    if [ -d "$WEBUI_PID_DIR" ] && find "$WEBUI_PID_DIR" -name '*.pid' -print -quit 2>/dev/null | grep -q .; then
+        printf 'A webui session looks like it is already running. Run `%s stop` first.\n' "$0" >&2
+        exit 1
+    fi
+
+    build_all
+
+    mkdir -p "$MOUNT_DIR"
+    mkdir -p -m 0755 "$DATA_DIR"
+    mkdir -p "$WEBUI_LOG_DIR" "$WEBUI_PID_DIR"
+
+    log "sudo is needed to mount FUSE -- asking once up front."
+    sudo -v
+
+    log "[1/4] Starting context_aggregator"
+    # Runs inside a pty via `script`: it uses ncurses, which needs a real
+    # terminal device to initialize even when nothing is watching it live.
+    setsid script -qec "${ROOT_DIR}/context_aggregator" "${WEBUI_LOG_DIR}/aggregator.log" \
+        </dev/null >/dev/null 2>&1 &
+    echo "$!" >"${WEBUI_PID_DIR}/aggregator.pid"
+    sleep 1
+
+    log "[2/4] Mounting caafs_daemon (FUSE) at ${MOUNT_DIR}"
+    # Deliberately NOT run via setsid: some sudo configs cache credentials
+    # per-tty (tty_tickets), and detaching into a new session here can make
+    # sudo prompt again despite the `sudo -v` above. Keeping it attached to
+    # this shell's session avoids that, and it still survives this script
+    # exiting (background jobs aren't SIGHUP'd when a non-interactive
+    # script's shell exits).
+    sudo "${ROOT_DIR}/caafs_daemon" "$MOUNT_DIR" -f -s -d -o allow_other \
+        >"${WEBUI_LOG_DIR}/fuse.log" 2>&1 &
+    echo "$!" >"${WEBUI_PID_DIR}/fuse.pid"
+    if ! wait_for_mount "$MOUNT_DIR" 20; then
+        log "FUSE did not mount within 20s. Check ${WEBUI_LOG_DIR}/fuse.log (sudo rights, already mounted, libfuse install)."
+        exit 1
+    fi
+
+    log "[3/4] Starting API server"
+    (
+        export PORT="$API_PORT"
+        export CAAFS_FILE_ROOT="$MOUNT_DIR"
+        start_background_service "api" python3 "${ROOT_DIR}/src/backend/api_server.py"
+    )
+    if ! wait_for_port "$API_PORT" "API server" 20; then
+        log "API server did not come up within 20s. Check ${WEBUI_LOG_DIR}/api.log."
+        exit 1
+    fi
+
+    if [ -f "${ROOT_DIR}/src/frontend/package.json" ]; then
+        log "[4/4] Starting frontend dev server"
+        (
+            cd "${ROOT_DIR}/src/frontend"
+            start_background_service "frontend" npm run dev -- --port "$FRONTEND_PORT" --host 127.0.0.1
+        )
+        if ! wait_for_port "$FRONTEND_PORT" "Frontend" 40; then
+            log "Frontend did not come up within 40s. Check ${WEBUI_LOG_DIR}/frontend.log."
+            exit 1
+        fi
+    fi
+
+    log ""
+    log "Everything is up."
+    log "  Web UI : http://127.0.0.1:${FRONTEND_PORT}"
+    log "  API    : http://127.0.0.1:${API_PORT}/api/context"
+    log "  Mount  : ${MOUNT_DIR}"
+    log "  Logs   : ${WEBUI_LOG_DIR}/"
+    log ""
+    log "Stop with: $0 stop"
+    log "Note: detectors and external_app are not started in this mode --"
+    log "empty Wi-Fi/BT/process context is expected while checking the web UI."
+}
+
+stop_webui() {
+    local fuse_pid=""
+
+    if [ -d "$WEBUI_PID_DIR" ]; then
+        for pid_file in "$WEBUI_PID_DIR"/*.pid; do
+            [ -e "$pid_file" ] || continue
+            local name pid
+            name="$(basename "$pid_file" .pid)"
+            pid="$(cat "$pid_file")"
+            if [ "$name" = "fuse" ]; then
+                fuse_pid="$pid" # torn down below via unmount (needs sudo either way)
+                continue
+            fi
+            if kill -0 "$pid" 2>/dev/null; then
+                log "Stopping $name (pid $pid)"
+                kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+            fi
+            rm -f "$pid_file"
+        done
+    fi
+
+    if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
+        log "Unmounting FUSE at ${MOUNT_DIR}"
+        sudo fusermount3 -u "$MOUNT_DIR" 2>/dev/null \
+            || sudo fusermount -u "$MOUNT_DIR" 2>/dev/null \
+            || sudo umount "$MOUNT_DIR" 2>/dev/null \
+            || log "Could not unmount ${MOUNT_DIR} -- check manually."
+    fi
+
+    if [ -n "$fuse_pid" ] && kill -0 "$fuse_pid" 2>/dev/null; then
+        log "caafs_daemon (pid $fuse_pid) still alive after unmount attempt -- killing it directly."
+        sudo kill -TERM "$fuse_pid" 2>/dev/null || true
+    fi
+    rm -f "${WEBUI_PID_DIR}/fuse.pid"
+
+    log "Cleaned up."
+}
+
 run_all() {
     build_all
 
     mkdir -p "$MOUNT_DIR"
+    mkdir -p -m 0755 "$DATA_DIR"
     export DISPLAY="${DISPLAY:-:0}"
 
     log "Launching CAAFS services in separate terminals."
     terminal_cmd "aggregator" "cd '$ROOT_DIR' && ./context_aggregator" &
     sleep 1
 
-    terminal_cmd "helper" "cd '$ROOT_DIR' && ./external_module/ext_helper" &
-    sleep 1
-
     terminal_cmd "fuse" "cd '$ROOT_DIR' && sudo ./caafs_daemon '$MOUNT_DIR' -f -s -d -o allow_other" &
     sleep 1
 
     terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' python3 src/backend/api_server.py" &
+    sleep 1
+
+    terminal_cmd "external-app" "cd '$ROOT_DIR' && CAAFS_DATA_ROOT='$DATA_DIR' CAAFS_CONTEXT_API='http://127.0.0.1:$API_PORT/api/context' python3 src/external_app.py" &
     sleep 1
 
     if [ -f src/frontend/package.json ]; then
@@ -136,8 +298,14 @@ case "$RUN_MODE" in
     run)
         run_all
         ;;
+    webui)
+        run_webui
+        ;;
+    stop)
+        stop_webui
+        ;;
     *)
-        printf 'Usage: %s [check|run]\n' "$0" >&2
+        printf 'Usage: %s [check|run|webui|stop]\n' "$0" >&2
         exit 1
         ;;
 esac

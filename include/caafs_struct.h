@@ -7,18 +7,15 @@
 #include <sys/timerfd.h>
 #include <unistd.h>
 #include <stdint.h>
-#include <libudev.h>
 
-/* 한글 출력 용*/
-#include <locale.h>
 /*=============================== BT ===============================*/
 
 #define MAX_BT_DEVICE 20
+#define MAX_CONNECTED_BT 8
+#define MAX_BT_SHOW 10
 #define BT_NAME_SIZE 248
 #define EXPIRE_SEC 60
 #define RSSI_THRESHOLD -80
-#define MAX_BT_SHOW 10
-#define MAX_CONNECTED_BT 8
 
 typedef struct
 {
@@ -41,6 +38,12 @@ typedef struct
     char ssid[33];
 } Wifi;
 
+typedef struct
+{
+    Wifi Wifis[WIFI_SCAN_MAX];
+    Wifi connected_Wifi;
+} WifiContext;
+
 /*=============================== GATEWAY ===============================*/
 
 typedef struct
@@ -50,11 +53,25 @@ typedef struct
     int tun0;
 } Gateway;
 
+/*=============================== DEVICE ===============================*/
+
+#define DEVICE_MAX 64
+#define MAX_DEV_SHOW 12
+
 typedef struct
 {
-    Wifi Wifis[WIFI_SCAN_MAX];
-    Wifi connected_Wifi;
-} WifiContext;
+    char subsystem[16];
+    char name[64];
+    char model[64];
+    char serial[64];
+    time_t connected_at;
+} DeviceInfo;
+
+typedef struct
+{
+    DeviceInfo list[DEVICE_MAX];
+    int count;
+} DeviceTable;
 
 /*=============================== PROCESS ===============================*/
 
@@ -85,27 +102,7 @@ typedef struct
     ProcessInfo list[MAX_PROCESS_CONTEXT];
 } ProcessSharedContext;
 
-/*=============================== DEVICE ===============================*/
-
-#define DEVICE_MAX 64
-#define MAX_DEV_SHOW 12
-
-typedef struct
-{
-    char subsystem[16];
-    char name[64];
-    char model[64];
-    char serial[64];
-    time_t connected_at;
-} DeviceInfo;
-
-typedef struct
-{
-    DeviceInfo list[DEVICE_MAX];
-    int count;
-} DeviceTable;
-
-/*=============================== 공통 : 소켓용 데이터 구조체 ===============================*/
+/*=============================== SOCKET CONTEXT ===============================*/
 
 typedef enum
 {
@@ -113,45 +110,40 @@ typedef enum
     CONNECTED_BT,
     WIFI,
     CONNECTED_WIFI,
-    PROCESS,
     GATEWAY,
-    DEVICE
+    DEVICE,
+    PROCESS
 } DetectorType;
 
 typedef struct
 {
     DetectorType type;
-    time_t timestamp; /*감지기가 이 값을 감지/전송한 시각 (time(NULL))*/
-
+    time_t timestamp; /* 감지기가 이 값을 감지/전송한 시각 */
     union
     {
         BTDevice bt[MAX_BT_DEVICE];
         BTDevice connected_bt[MAX_CONNECTED_BT];
         Wifi Wifis[WIFI_SCAN_MAX];
         WifiContext wifi_context;
-        Wifi connected_Wifi; //연결된 wifi,없을 시 '\0'
-        ProcessContext process;
-
+        Wifi connected_Wifi;
         Gateway GW;
         DeviceTable Devices;
+        ProcessContext process;
     } data;
-
 } DGRAM_Event;
 
-/*=============================== 공유메모리 Context ===============================*/
-
+/*for shared mem between aggregator<->FUSE*/
 typedef struct
 {
     BTDevice bt[MAX_BT_DEVICE];
     BTDevice connected_bt[MAX_CONNECTED_BT];
     Wifi Wifis[WIFI_CONTEXT_NEEDED];
-    ProcessSharedContext process;
-    Wifi connected_Wifi; //연결된 wifi,없을 시 '\0'
+    Wifi connected_Wifi;
     Gateway GW;
     DeviceTable Devices;
+    ProcessSharedContext process;
 
-    /*감지기(섹션)별 마지막 갱신 시각. DetectorType 하나당 하나씩,
-      문맥(Context) 전체가 아니라 갱신된 섹션의 값만 바뀜.*/
+    /* 감지기별 마지막 갱신 시각 */
     time_t bt_updated_at;
     time_t connected_bt_updated_at;
     time_t wifi_updated_at;
@@ -159,11 +151,9 @@ typedef struct
     time_t process_updated_at;
     time_t gateway_updated_at;
     time_t device_updated_at;
-
 } Context;
 
-/*=============================== FUSE -> external helper ===============================*/
-
+/*for FUSE -> external helper*/
 typedef struct
 {
     char ops[20];

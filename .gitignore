@@ -1,11 +1,14 @@
 .venv/
+src/backend/venv/
 __pycache__/
 node_modules/
+src/frontend/dist/
 # Build outputs
 *.o
 caafs_daemon
 context_aggregator
 fuse_caafs
+fuse_10second_blink/fuse10second
 gateway_detector
 process_detector
 
@@ -24,3 +27,6 @@ external_module/ext_helper
 *.log
 out.log
 fuse_log.txt
+
+# test.sh webui mode state (logs, pids)
+.webui_test/

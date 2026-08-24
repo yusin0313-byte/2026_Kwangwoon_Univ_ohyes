@@ -1,17 +1,17 @@
-#define _POSIX_C_SOURCE 199309L // POSIX.1b (타이머 관련 표준) 활성화
+#define _POSIX_C_SOURCE 199309L // POSIX.1b (?�?�머 관???��?) ?�성??
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h> /*strrchr(자르기), snprintf(스트링 만들기)*/
+#include <string.h> /*strrchr(?�르�?, snprintf(?�트�?만들�?*/
 #include <errno.h>
 
-#include <ctype.h> /* isalpha (ANSI제거용)*/
+#include <ctype.h> /* isalpha (ANSI?�거??*/
 
 #include "caafs_socket.h" /*socket headers and name*/
 
 #include "caafs_struct.h" /*Wifi*/
 
-#include <ncurses.h> /*모니터링용 출력*/
+#include <ncurses.h> /*모니?�링??출력*/
 
 /*============================ socket =============================*/
 /* socket for sending data*/
@@ -21,37 +21,37 @@ int set_socket()
 {
     fprintf(stdout,"WIFI detector's set_socket()\n");
 
-    /* 경로 생성*/
+    /* 경로 ?�성*/
     fprintf(stdout,"WIFI sock_path: %s\n",AGGREGATOR_SOCKET);
 
-    /*소켓 만들기*/
+    /*?�켓 만들�?/
     /*sock_fd setting*/
-    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0); 
-    
-    /*목적지 설정*/
-    addr.sun_family = AF_UNIX; /*Unix domain socket임을 명시*/
+    aggregator_sock_fd = socket(AF_UNIX,SOCK_DGRAM,0);
+
+    /*목적지 ?�정*/
+    addr.sun_family = AF_UNIX; /*Unix domain socket?�을 명시*/
     strcpy(addr.sun_path,AGGREGATOR_SOCKET); /*set socket path*/
     return 0;
 }
 
 
 /*============================================================ Wifi ===================================================*/
-/*신호 세기 기준 비교해주는 함수*/
+/*?�호 ?�기 기�? 비교?�주???�수*/
 int cmp(const void *a, const void *b) {
     return ((Wifi*)b)->signal - ((Wifi*)a)->signal;
 }
 
 int scan_wifi(Wifi* Wifis)
 {
-    system("wpa_cli scan > /dev/null 2>&1");  // 스캔 직접 트리거, 출력 결과는 날리기
-    sleep(5);                // 완료 대기
-    
-    FILE* fp = popen("wpa_cli scan_results","r");/* 스캔 결과 얻기*/
+    system("wpa_cli scan > /dev/null 2>&1");  // ?�캔 직접 ?�리�? 출력 결과???�리�?
+    sleep(5);                // ?�료 ?��?
+
+    FILE* fp = popen("wpa_cli scan_results","r");/* ?�캔 결과 ?�기*/
     if(!fp){printf("popen failure.\n"); return -1;}
-        
+
     char line[ WIFI_SCAN_LINE_LEN ] = {0};
 
-        /*첫 두 줄 skip*/
+        /*�???�?skip*/
     fgets(line, sizeof(line),fp);
     fgets(line, sizeof(line),fp);
 
@@ -74,10 +74,10 @@ int scan_wifi(Wifi* Wifis)
         mvprintw(i+2,0,"[WIFI] BSSID: %s, %d dBm, SSID: %s\n", Wifis[i].bssid,Wifis[i].signal,Wifis[i].ssid);
     }
     mvprintw(printcounter+2,0,"====================================================================");
-    
+
     refresh();
-    
-    return n; /* 스캔 한 수 만큼 리턴*/
+
+    return n; /* ?�캔 ????만큼 리턴*/
 }
 
 int get_connected_wifi(Wifi* out)
@@ -90,21 +90,61 @@ int get_connected_wifi(Wifi* out)
 
     while(fgets(line,sizeof(line),fp))
     {
-        if(!strncmp(line,"bssid=",6)) //명령어 출력물 중 일치하는 부분 추출
+        if(!strncmp(line,"bssid=",6)) //명령??출력�?�??�치?�는 부�?추출
             sscanf(line+6,"%17s",w.bssid);
         else if(!strncmp(line,"ssid=",5))
             sscanf(line+5,"%32[^\n]",w.ssid);
         else if(!strncmp(line,"wpa_state=COMPLETED",19)) connected=1;
     }
     pclose(fp);
-    
+
     if(!connected) return -1;
     *out = w;
     return 0;
 
 }
 
-/* sudo ./wifi_detector로 실행*/
+/* sudo ./wifi_detector�??�행*/
+int scan_connected_wifi(Wifi* connected_wifi, Wifi* scanned_wifis, int scanned_count)
+{
+    memset(connected_wifi, 0, sizeof(Wifi));
+
+    FILE* fp = popen("wpa_cli status 2>/dev/null", "r");
+    if (!fp) return -1;
+
+    char line[WIFI_SCAN_LINE_LEN] = {0};
+    char bssid[sizeof(connected_wifi->bssid)] = {0};
+    char ssid[sizeof(connected_wifi->ssid)] = {0};
+
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "bssid=", 6) == 0) {
+            sscanf(line + 6, "%17s", bssid);
+        } else if (strncmp(line, "ssid=", 5) == 0) {
+            sscanf(line + 5, "%32[^\n]", ssid);
+        }
+    }
+
+    pclose(fp);
+
+    if (bssid[0] == '\0') return 0;
+
+    snprintf(connected_wifi->bssid, sizeof(connected_wifi->bssid), "%s", bssid);
+    snprintf(connected_wifi->ssid, sizeof(connected_wifi->ssid), "%s", ssid);
+
+    for (int i = 0; i < scanned_count; i++) {
+        if (strcmp(scanned_wifis[i].bssid, bssid) == 0) {
+            connected_wifi->signal = scanned_wifis[i].signal;
+            if (connected_wifi->ssid[0] == '\0') {
+                snprintf(connected_wifi->ssid, sizeof(connected_wifi->ssid), "%s", scanned_wifis[i].ssid);
+            }
+            return 1;
+        }
+    }
+
+    connected_wifi->signal = 1;
+    return 1;
+}
+
 int main ()
 {
     int sock_create_ret = set_socket();
@@ -122,46 +162,48 @@ int main ()
     scan_wifi(Wifis);
     uint64_t exp;
 
-    initscr(); /* ncurses(모니터링화면) 시작*/
+    initscr(); /* ncurses(모니?�링?�면) ?�작*/
 
     int ticks = 0;
-    /* 30초 마다 wifi 스캔 결과 얻기 ( wpa 설정으로 30초 마다 refresh 하게 사전 설정 필요)*/
+    /* 30�?마다 wifi ?�캔 결과 ?�기 ( wpa ?�정?�로 30�?마다 refresh ?�게 ?�전 ?�정 ?�요)*/
     while(1)
     {
-        /* 모니터링 용 출력, 작동 여부 확인용*/
+        /* 모니?�링 ??출력, ?�동 ?��? ?�인??/
         struct tm *t = localtime(&(time_t){time(NULL)});
         mvprintw(0, 0, "%02d-%02d %02d:%02d:%02d  WIFI event :%.*s", t->tm_mon+1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec, ticks%20, "||||||||||||");
         ticks++;
         if(ticks > 2000000000) ticks = 0;
         refresh();
 
-        /*읽은 wifi 수를 반환*/
+        /*?��? wifi ?��? 반환*/
         int n = scan_wifi(Wifis);
         if( n == -1) /* wifi scan failed.*/
         {
             return 1;
         }
 
-        /*전송*/
-        DGRAM_Event sent_data;
+        /*?�송*/
+        DGRAM_Event sent_data = {0};
         sent_data.type = WIFI;
-        sent_data.timestamp = time(NULL); /*이 스캔 결과를 보내는 시각*/
-        memcpy(sent_data.data.Wifis,Wifis,sizeof(Wifi)*n);
+        sent_data.timestamp = time(NULL);
+        int copy_count = n > WIFI_SCAN_MAX ? WIFI_SCAN_MAX : n;
+        memcpy(sent_data.data.wifi_context.Wifis, Wifis, sizeof(Wifi) * copy_count);
+        scan_connected_wifi(&sent_data.data.wifi_context.connected_Wifi, Wifis, copy_count);
 
         sendto(aggregator_sock_fd,&sent_data,sizeof(DGRAM_Event),0,(struct sockaddr*)&addr, sizeof(addr));
 
-        /*연결된 wifi 전송*/
-        DGRAM_Event connected_wifi;
+        /*?�결??wifi ?�송*/
+        DGRAM_Event connected_wifi = {0};
         connected_wifi.type = CONNECTED_WIFI;
-        connected_wifi.timestamp = time(NULL); /*연결된 AP 정보를 보내는 시각*/
+        connected_wifi.timestamp = time(NULL);
 
-        if(get_connected_wifi(&connected_wifi.data.connected_Wifi) !=0) //연결된 WIFI 얻기
-        { 
-            memset(&connected_wifi.data.connected_Wifi,0,sizeof(Wifi)); //연결된 AP없을 시 0으로 set
+        if(get_connected_wifi(&connected_wifi.data.connected_Wifi) !=0) //?�결??WIFI ?�기
+        {
+            memset(&connected_wifi.data.connected_Wifi,0,sizeof(Wifi)); //?�결??AP?�을 ??0?�로 set
         }
-        
-        /*모니터링 용 값 출력*/
-        /*연결 AP 화면 출력*/
+
+        /*모니?�링 ??�?출력*/
+        /*?�결 AP ?�면 출력*/
         mvprintw(9,0,"===================== [CONNECTED WIFI] =====================");
         if(connected_wifi.data.connected_Wifi.bssid[0] == '\0')
             mvprintw(10,0,"(not connected)");
@@ -177,7 +219,7 @@ int main ()
 
 
         read(tfd,&exp,sizeof(exp)); /*30sec wait*/
-        
+
     }
     endwin();
 }
@@ -187,7 +229,7 @@ int main ()
 
 
 /*
-명령어로 스캔한 결과 예시
+명령?�로 ?�캔??결과 ?�시
 
 user@user-virtual-machine:~/CAAFS$ sudo wpa_cli scan_results
 Selected interface 'wlxfc23cdf565fc'
@@ -218,6 +260,7 @@ b4:a9:4f:5c:4b:26       2447    -78     [WPA-PSK-CCMP+TKIP][WPA2-PSK-CCMP+TKIP][
 1c:39:29:16:1b:1b       2462    -82     [WPA2-PSK-CCMP][WPS][ESS]       AT_401_PAC_910604_WW_1b1b
 
 */
+
 
 
 
