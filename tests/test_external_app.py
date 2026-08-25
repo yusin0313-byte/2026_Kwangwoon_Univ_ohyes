@@ -189,50 +189,71 @@ class ContextMatchingTests(unittest.TestCase):
 
 class AutoCloseWindowTests(unittest.TestCase):
     @mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/wmctrl")
-    def test_open_session_tracks_new_window(self, _which):
+    def test_open_session_does_not_track_windows(self, _which):
+        # 열 때 잡은 창은 LibreOffice 로고 창이라 못 쓴다. 닫을 때 다시 찾는다.
         launcher = mock.Mock(pid=1234)
-        before = {"0x01": {"window_id": "0x01"}}
-        after = {
-            **before,
-            "0x02": {
-                "window_id": "0x02",
-                "pid": 4321,
-                "window_class": "evince.Evince",
-                "title": "report.pdf — Document Viewer",
-            },
-        }
 
-        with mock.patch.object(external_app, "list_open_windows", side_effect=[before, after]), \
+        with mock.patch.object(external_app, "list_open_windows") as list_windows, \
                 mock.patch.object(external_app.subprocess, "Popen", return_value=launcher):
             session = external_app.open_auto_run_session("/tmp/report.pdf", track_window=True)
 
-        self.assertEqual("0x02", session["window_id"])
-        self.assertEqual("evince.Evince", session["window_class"])
+        list_windows.assert_not_called()
+        self.assertIsNone(session["window_id"])
+
+    def test_find_windows_for_file_skips_splash(self):
+        windows = {
+            "0x01": {"window_id": "0x01", "title": "probe.pptx - LibreOffice Impress"},
+            "0x02": {"window_id": "0x02", "title": "LibreOffice"},   # 로고 창
+        }
+
+        with mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/wmctrl"), \
+                mock.patch.object(external_app, "list_open_windows", return_value=windows):
+            found = external_app.find_windows_for_file("/tmp/probe.pptx")
+
+        self.assertEqual(["0x01"], [window["window_id"] for window in found])
 
     @mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/wmctrl")
-    def test_close_prefers_tracked_window_without_pkill(self, _which):
+    def test_close_researches_window_by_file_name(self, _which):
+        # 기억해 둔 0x02 가 아니라 지금 떠 있는 0x77 을 닫아야 한다.
         launcher = mock.Mock()
         launcher.poll.return_value = 0
         registry_key = "/tmp/report.pdf#rule"
         registry = mock.Mock()
         registry.registry = {registry_key: {"file_path": "/tmp/report.pdf"}}
         registry.processes = {
-            registry_key: {
-                "launcher_process": launcher,
-                "window_id": "0x02",
-            }
+            registry_key: {"launcher_process": launcher, "window_id": "0x02"}
         }
 
-        wmctrl_result = mock.Mock(returncode=0)
-        with mock.patch.object(external_app.subprocess, "run", return_value=wmctrl_result) as run:
+        found = [{"window_id": "0x77", "title": "report.pdf"}]
+        with mock.patch.object(external_app, "find_windows_for_file",
+                               side_effect=[found, []]), \
+                mock.patch.object(external_app.subprocess, "run") as run:
             external_app.close_auto_run_process(registry, registry_key)
 
         run.assert_called_once_with(
-            ["wmctrl", "-ic", "0x02"],
+            ["wmctrl", "-ic", "0x77"],
             stdout=external_app.subprocess.DEVNULL,
             stderr=external_app.subprocess.DEVNULL,
             check=False,
         )
+
+    @mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/wmctrl")
+    def test_close_reports_failure_when_window_survives(self, _which):
+        # 저장 대화상자에 막힌 경우 — wmctrl 은 성공을 반환하지만 창은 남는다.
+        registry_key = "/tmp/report.pdf#rule"
+        registry = mock.Mock()
+        registry.registry = {registry_key: {"file_path": "/tmp/report.pdf"}}
+        registry.processes = {registry_key: {"launcher_process": None, "window_id": None}}
+
+        found = [{"window_id": "0x77", "title": "report.pdf"}]
+        with mock.patch.object(external_app, "find_windows_for_file", return_value=found), \
+                mock.patch.object(external_app.time, "sleep"), \
+                mock.patch.object(external_app.subprocess, "run"), \
+                mock.patch("builtins.print") as printed:
+            external_app.close_auto_run_process(registry, registry_key)
+
+        printed_text = " ".join(str(call) for call in printed.call_args_list)
+        self.assertIn("닫히지 않았다", printed_text)
 
     def test_open_session_skips_window_lookup_when_not_tracking(self):
         launcher = mock.Mock(pid=999)
@@ -249,8 +270,8 @@ class AutoCloseWindowTests(unittest.TestCase):
         self.assertIsNone(session["window_title"])
 
     @mock.patch.object(external_app.shutil, "which", return_value=None)
-    def test_close_falls_back_to_pkill_without_wmctrl(self, _which):
-        # No wmctrl and/or no tracked window (Wayland, reused window, etc.)
+    def test_close_never_uses_pkill(self, _which):
+        # pkill -f 폴백은 지웠다 — 경로 문자열이 든 남의 프로세스까지 죽는다.
         launcher = mock.Mock()
         launcher.poll.return_value = 0
         registry_key = "/tmp/report.pdf#rule"
@@ -263,12 +284,7 @@ class AutoCloseWindowTests(unittest.TestCase):
         with mock.patch.object(external_app.subprocess, "run") as run:
             external_app.close_auto_run_process(registry, registry_key)
 
-        run.assert_called_once_with(
-            ["pkill", "-f", "/tmp/report.pdf"],
-            stdout=external_app.subprocess.DEVNULL,
-            stderr=external_app.subprocess.DEVNULL,
-            check=False,
-        )
+        run.assert_not_called()
 
     @mock.patch.object(external_app.shutil, "which", return_value=None)
     def test_close_kills_process_if_terminate_times_out(self, _which):

@@ -338,7 +338,12 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
   (`parse_policy_string()` / `format_policy_string()`), 그리고 `external_app.py`의
   `ContextRegistry._parse_policy()`. 포맷을 바꾸면 셋 다 맞춰야 한다.
 - `auto_run` / `auto_close`는 FUSE 데몬이 아니라 `external_app.py`가 집행한다(마운트 경로를 주기적으로
-  재스캔 → 전 문맥 AND 평가 → `xdg-open`, 종료 시 `wmctrl`로 해당 창 우선 종료).
+  재스캔 → 전 문맥 AND 평가 → `xdg-open`, 문맥 이탈 시 창 종료).
+  **닫을 때는 파일명으로 창을 다시 찾는다**(`find_windows_for_file()`, 2026-08-25 변경) — 열 때
+  잡아둔 창 ID 를 쓰면 LibreOffice 로고 창을 닫게 되어 `.docx`/`.pptx` 가 안 닫혔다. `wmctrl -ic`
+  뒤에는 반환값이 아니라 **창이 실제로 사라졌는지**를 다시 조회해 판정한다(저장 대화상자에 막히면
+  `닫히지 않았다` 로그). **`pkill -f` 폴백은 없다** — LibreOffice 는 문서 여러 개를 한 프로세스가
+  들고 있어 사용자 문서까지 죽는다.
   **재스캔은 점(`.`)으로 시작하는 디렉터리를 통째로 건너뛴다**(`refresh_registry()`의
   `dirs[:] = [d for d in dirs if not d.startswith('.')]`). 숨김 폴더 안의 파일에 `auto_run`을
   걸면 조용히 무시된다 — QA 픽스처를 `.qa_*` 같은 이름으로 만들면 결함으로 오인하게 된다

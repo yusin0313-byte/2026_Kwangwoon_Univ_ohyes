@@ -194,8 +194,34 @@ def list_open_windows():
     return windows
 
 
+def find_windows_for_file(file_path):
+    """이 파일의 창을 제목으로 찾는다 (닫을 때 쓴다).
+
+    열 때 잡아둔 창 ID 를 믿으면 안 된다 — LibreOffice 로고 창이 먼저 뜨고,
+    이미 떠 있으면 빈 창을 재사용해 "새 창"이 아예 안 생긴다.
+    """
+    if not shutil.which("wmctrl"):
+        return []
+
+    file_name = os.path.basename(file_path).casefold()
+    file_stem = os.path.splitext(file_name)[0]
+
+    matches = []
+    for window in list_open_windows().values():
+        title = window["title"].casefold()
+
+        # 확장자를 뗀 이름은 너무 짧으면 쓰지 않는다 — 무관한 창까지 걸린다.
+        if file_name in title or (len(file_stem) >= 3 and file_stem in title):
+            matches.append(window)
+
+    return matches
+
+
 def find_opened_window(previous_windows, file_path, launcher_pid, timeout=4):
-    """Find the new X11 window most likely created for file_path."""
+    """Find the new X11 window most likely created for file_path.
+
+    현재 미사용 — 자동 닫기는 `find_windows_for_file()` 로 바뀌었다.
+    """
     if not shutil.which("wmctrl"):
         return None
 
@@ -228,14 +254,16 @@ def find_opened_window(previous_windows, file_path, launcher_pid, timeout=4):
 
 
 def open_auto_run_session(file_path, track_window=False):
-    previous_windows = list_open_windows() if track_window else {}
+    """파일을 연다. 창은 잡아두지 않는다 — 닫을 때 파일명으로 다시 찾는다.
+
+    `track_window` 는 옛 호출부 호환용이며 쓰이지 않는다.
+    """
     process = subprocess.Popen(["xdg-open", file_path])
-    window = find_opened_window(previous_windows, file_path, process.pid) if track_window else None
     return {
         "launcher_process": process,
-        "window_id": window["window_id"] if window else None,
-        "window_class": window["window_class"] if window else None,
-        "window_title": window["title"] if window else None,
+        "window_id": None,
+        "window_class": None,
+        "window_title": None,
         "file_path": file_path,
     }
 
@@ -244,23 +272,30 @@ def close_auto_run_process(registry_obj, registry_key):
     policy = registry_obj.registry.get(registry_key, {})
     file_path = policy.get("file_path", registry_key)
     session = registry_obj.processes.pop(registry_key, None)
-    if isinstance(session, dict):
-        process = session.get("launcher_process")
-        window_id = session.get("window_id")
-    else:
-        process = session
-        window_id = None
+    # 옛 형식(프로세스 객체만 저장)도 받는다 — legacy_context_monitor_thread 가 쓴다.
+    process = session.get("launcher_process") if isinstance(session, dict) else session
 
-    window_closed = False
-    if window_id and shutil.which("wmctrl"):
-        result = subprocess.run(
-            ["wmctrl", "-ic", window_id],
+    # 기억해 둔 window_id 는 쓰지 않는다. 지금 떠 있는 창을 파일명으로 다시 찾는다.
+    targets = find_windows_for_file(file_path)
+
+    for window in targets:
+        subprocess.run(
+            ["wmctrl", "-ic", window["window_id"]],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
-        window_closed = result.returncode == 0
 
+    # `wmctrl -ic` 는 × 버튼과 같아 저장 대화상자에 막힐 수 있다.
+    # 반환값이 아니라 창이 실제로 사라졌는지로 판정한다.
+    remaining = targets
+    for _ in range(3):
+        if not remaining:
+            break
+        time.sleep(0.3)
+        remaining = find_windows_for_file(file_path)
+
+    # 런처(xdg-open)는 보통 이미 끝나 있다.
     if process and process.poll() is None:
         process.terminate()
         try:
@@ -268,12 +303,15 @@ def close_auto_run_process(registry_obj, registry_key):
         except subprocess.TimeoutExpired:
             process.kill()
 
-    if not window_closed:
-        # Fallback for Wayland, reused application windows, or apps without a trackable X11 window.
-        subprocess.run(["pkill", "-f", file_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-    close_method = f"window {window_id}" if window_closed else "process fallback"
-    print(f"[auto_close] closed via {close_method}: {file_path}")
+    # `pkill -f <경로>` 폴백은 두지 않는다 — LibreOffice 는 문서 여러 개를 한
+    # 프로세스가 들고 있어 사용자가 따로 열어둔 문서까지 죽는다.
+    if not targets:
+        print(f"[auto_close] 창을 찾지 못했다 (이미 닫혔거나 제목이 다르다): {file_path}")
+    elif remaining:
+        print(f"[auto_close] 닫히지 않았다 — 창 {len(remaining)}개 남음 "
+              f"(저장 대화상자로 막혔을 수 있다): {file_path}")
+    else:
+        print(f"[auto_close] closed {len(targets)} window(s): {file_path}")
 
 
 def fetch_current_context():
