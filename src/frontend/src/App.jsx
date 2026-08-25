@@ -31,15 +31,30 @@ import {
 } from "./policyCondition";
 import {
   convertLegacyRange,
+  hasScheduleRestriction,
   isLegacyHour,
   normalizeScheduleForSave,
+  normalizeScheduleWeekdays,
+  parseScheduleWeekdays,
+  pickerTimeParts,
+  serializePickerTime,
+  serializeScheduleWeekdays,
   splitTimeValue,
   timeInputValue
 } from "./policySchedule";
+import {
+  hasConfiguredPolicyCondition,
+  hasNegatedContextCondition,
+  normalizePolicyMode,
+  POLICY_MODE_MATCH,
+  POLICY_MODE_MISMATCH
+} from "./policyMode";
 
 const API_BASE_URL = "http://localhost:5000/api";
 const ACTIONS = ["deny", "read_only", "auto_run", "show"];
 const WEEKDAY_LABELS = ["월", "화", "수", "목", "금", "토", "일"];
+const PICKER_HOURS = Array.from({ length: 12 }, (_, index) => String(index + 1));
+const PICKER_MINUTES = ["00", "30"];
 
 const parentDirectory = (path) => {
   const normalized = String(path || "").replace(/\/+$/, "");
@@ -60,8 +75,9 @@ const splitContextValue = (value) => {
 };
 
 const formatWeekdays = (value) => {
-  const days = splitContextValue(value).map(Number).filter((day) => day >= 1 && day <= 7);
-  return days.length ? days.map((day) => WEEKDAY_LABELS[day - 1]).join(", ") : "제한 없음";
+  const { days, negated } = parseScheduleWeekdays(value);
+  const label = days.length ? days.map(Number).map((day) => WEEKDAY_LABELS[day - 1]).join(", ") : "모든 요일";
+  return negated ? `${label} 이외` : (days.length ? label : "제한 없음");
 };
 
 const formatFileSize = (size) => {
@@ -113,6 +129,7 @@ function App() {
     process: EMPTY_CONTEXT_VALUE,
     network: EMPTY_CONTEXT_VALUE,
     device: EMPTY_CONTEXT_VALUE,
+    mode: POLICY_MODE_MATCH,
     action: "deny",
     hide: false,
     auto_close: false
@@ -216,9 +233,15 @@ function App() {
     const normalizedSchedule = normalizeScheduleForSave(
       policyForm.start, policyForm.end, policyForm.time_modified
     );
+    const normalizedForm = { ...policyForm, ...normalizedSchedule };
+    if (normalizePolicyMode(policyForm.mode) === POLICY_MODE_MISMATCH &&
+        !hasConfiguredPolicyCondition(normalizedForm)) {
+      showNotice("error", "‘조건 중 하나라도 만족하지 않으면 적용’은 시간·요일 또는 문맥 조건을 하나 이상 설정해야 합니다.");
+      return;
+    }
     const payload = {
-      ...policyForm,
-      ...normalizedSchedule,
+      ...normalizedForm,
+      mode: normalizePolicyMode(policyForm.mode),
       target_file: targetFile,
       rule_id: ruleId,
       policy_root: policyRoot
@@ -257,6 +280,7 @@ function App() {
       process: policy.process || EMPTY_CONTEXT_VALUE,
       network: policy.network || EMPTY_CONTEXT_VALUE,
       device: policy.device || EMPTY_CONTEXT_VALUE,
+      mode: normalizePolicyMode(policy.mode),
       action: policy.action || "deny",
       hide: Boolean(policy.hide),
       auto_close: Boolean(policy.auto_close)
@@ -279,6 +303,7 @@ function App() {
       process: EMPTY_CONTEXT_VALUE,
       network: EMPTY_CONTEXT_VALUE,
       device: EMPTY_CONTEXT_VALUE,
+      mode: POLICY_MODE_MATCH,
       action: "deny",
       hide: false,
       auto_close: false
@@ -558,6 +583,11 @@ function ContextList({ icon: Icon, title, items, emptyText, renderItem, action, 
 function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onTargetSelect, onSubmit }) {
   const [isFileBrowserOpen, setIsFileBrowserOpen] = useState(false);
   const [targetKind, setTargetKind] = useState("file");
+  const [showAdvancedConditions, setShowAdvancedConditions] = useState(false);
+  const contextHasNegation = hasNegatedContextCondition(form);
+  useEffect(() => {
+    if (contextHasNegation) setShowAdvancedConditions(true);
+  }, [contextHasNegation, form.rule_id, form.target_file]);
   const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
   const btOptions = useMemo(() => context.bt || [], [context.bt]);
   const networkOptions = useMemo(() => {
@@ -669,21 +699,53 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
           </button>
         </label>
         <TextInput label="정책 ID" value={form.rule_id} onChange={(value) => update("rule_id", value)} placeholder="night_hide" />
+        <PolicyModeSelector value={form.mode} onChange={(value) => update("mode", value)} />
+        <ScheduleModeSelector
+          startValue={form.start}
+          endValue={form.end}
+          weekdays={form.weekdays}
+          onChange={(negated) => onChange((prev) => {
+            const { days } = parseScheduleWeekdays(prev.weekdays);
+            return {
+              ...prev,
+              weekdays: serializeScheduleWeekdays(
+                days, negated, hasScheduleRestriction(prev.start, prev.end, prev.weekdays)
+              )
+            };
+          })}
+        />
         <TimeRangeSelector
           startValue={form.start}
           endValue={form.end}
           onChange={(nextStart, nextEnd) => {
             onChange((prev) => ({
-              ...prev, start: nextStart, end: nextEnd, time_modified: true
+              ...prev,
+              start: nextStart,
+              end: nextEnd,
+              weekdays: normalizeScheduleWeekdays(prev.weekdays, nextStart, nextEnd),
+              time_modified: true
             }));
           }}
         />
-        <WeekdaySelector value={form.weekdays} onChange={(value) => update("weekdays", value)} />
+        <WeekdaySelector
+          value={form.weekdays}
+          startValue={form.start}
+          endValue={form.end}
+          onChange={(value) => update("weekdays", value)}
+        />
+        <button
+          type="button"
+          onClick={() => setShowAdvancedConditions((visible) => !visible)}
+          className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-sm font-semibold text-slate-300 transition hover:border-sky-400/50 hover:text-sky-100"
+        >
+          {showAdvancedConditions ? "고급 조건 설정 닫기" : "고급 조건 설정"}
+        </button>
         <MultiContextSelector
           label="Wi-Fi 문맥"
           value={form.wifi}
           onChange={(value) => update("wifi", value)}
           emptyText="감지된 Wi-Fi가 없습니다."
+          showMatchMode={showAdvancedConditions}
           options={wifiOptions.map((item, index) => ({
             key: `${item.bssid}-${index}`,
             value: item.bssid,
@@ -695,6 +757,7 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
           value={form.bt}
           onChange={(value) => update("bt", value)}
           emptyText="감지된 Bluetooth 장치가 없습니다."
+          showMatchMode={showAdvancedConditions}
           options={btOptions.map((item, index) => ({
             key: `${item.mac}-${index}`,
             value: item.mac,
@@ -706,6 +769,7 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
           value={form.process}
           onChange={(value) => update("process", value)}
           emptyText="감지된 실행 프로그램이 없습니다."
+          showMatchMode={showAdvancedConditions}
           options={processOptions.map((item, index) => ({
             key: `${item.path || item.name}-${item.pid}-${index}`,
             value: item.path,
@@ -717,6 +781,7 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
           value={form.network}
           onChange={(value) => update("network", value)}
           emptyText="감지된 망 정보가 없습니다."
+          showMatchMode={showAdvancedConditions}
           options={networkOptions}
         />
         <MultiContextSelector
@@ -724,6 +789,7 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
           value={form.device}
           onChange={(value) => update("device", value)}
           emptyText="감지된 장치가 없습니다."
+          showMatchMode={showAdvancedConditions}
           options={deviceOptions}
         />
         <button
@@ -1276,13 +1342,58 @@ function TextInput({ label, value, onChange, placeholder }) {
   );
 }
 
-function WeekdaySelector({ value, onChange }) {
-  const selectedDays = new Set(splitContextValue(value));
+function ScheduleModeSelector({ startValue, endValue, weekdays, onChange }) {
+  const { negated } = parseScheduleWeekdays(weekdays);
+  const enabled = hasScheduleRestriction(startValue, endValue, weekdays);
+
+  return (
+    <fieldset className="block">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium text-slate-300">일정 적용 방식</span>
+        {!enabled && <span className="text-xs text-slate-500">시간 또는 요일을 선택하면 변경할 수 있습니다.</span>}
+      </div>
+      <div className="mt-2 grid grid-cols-2 gap-1 rounded-lg border border-slate-700 bg-slate-950/60 p-1 text-sm font-semibold">
+        <button type="button" disabled={!enabled} onClick={() => onChange(false)} className={`rounded-md px-2 py-2 transition ${!negated || !enabled ? "bg-sky-400/20 text-sky-100" : "text-slate-400 hover:text-slate-100"} disabled:cursor-not-allowed disabled:opacity-60`}>
+          선택한 요일·시간대에 적용
+        </button>
+        <button type="button" disabled={!enabled} onClick={() => onChange(true)} className={`rounded-md px-2 py-2 transition ${negated && enabled ? "bg-sky-400 text-slate-950" : "text-slate-400 hover:text-slate-100"} disabled:cursor-not-allowed disabled:opacity-60`}>
+          선택한 요일·시간대 이외에 적용
+        </button>
+      </div>
+    </fieldset>
+  );
+}
+
+function PolicyModeSelector({ value, onChange }) {
+  const mode = normalizePolicyMode(value);
+  return (
+    <fieldset className="block">
+      <span className="text-sm font-medium text-slate-300">정책 적용 기준</span>
+      <div className="mt-2 grid grid-cols-2 gap-1 rounded-lg border border-slate-700 bg-slate-950/60 p-1 text-sm font-semibold">
+        <button type="button" onClick={() => onChange(POLICY_MODE_MATCH)} className={`rounded-md px-2 py-2 transition ${mode === POLICY_MODE_MATCH ? "bg-sky-400 text-slate-950" : "text-slate-400 hover:text-slate-100"}`}>
+          모든 조건을 만족할 때 적용
+        </button>
+        <button type="button" onClick={() => onChange(POLICY_MODE_MISMATCH)} className={`rounded-md px-2 py-2 transition ${mode === POLICY_MODE_MISMATCH ? "bg-sky-400 text-slate-950" : "text-slate-400 hover:text-slate-100"}`}>
+          조건 중 하나라도 만족하지 않으면 적용
+        </button>
+      </div>
+    </fieldset>
+  );
+}
+
+function WeekdaySelector({ value, startValue, endValue, onChange }) {
+  const { days, negated } = parseScheduleWeekdays(value);
+  const selectedDays = new Set(days);
   const toggleDay = (day) => {
     const nextDays = new Set(selectedDays);
     if (nextDays.has(String(day))) nextDays.delete(String(day));
     else nextDays.add(String(day));
-    onChange(nextDays.size ? [...nextDays].sort((a, b) => Number(a) - Number(b)).join(",") : EMPTY_CONTEXT_VALUE);
+    const nextValue = [...nextDays].sort((a, b) => Number(a) - Number(b));
+    onChange(serializeScheduleWeekdays(
+      nextValue,
+      negated,
+      hasScheduleRestriction(startValue, endValue, nextValue.join(","))
+    ));
   };
 
   return (
@@ -1302,6 +1413,66 @@ function WeekdaySelector({ value, onChange }) {
           );
         })}
       </div>
+    </fieldset>
+  );
+}
+
+function ClickTimePicker({ label, value, isEnd, disabled = false, onChange }) {
+  const [parts, setParts] = useState(() => pickerTimeParts(value, isEnd));
+
+  useEffect(() => {
+    setParts(pickerTimeParts(value, isEnd));
+  }, [value, isEnd]);
+
+  const updatePart = (field, nextValue) => {
+    const nextParts = { ...parts, [field]: nextValue };
+    setParts(nextParts);
+    const serialized = serializePickerTime(nextParts);
+    if (serialized) onChange(serialized);
+  };
+
+  if (disabled) {
+    return (
+      <div className="rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-slate-300" aria-label={label}>
+        {timeInputValue(value, isEnd) || "시간 미설정"}
+      </div>
+    );
+  }
+
+  return (
+    <fieldset className="grid grid-cols-3 gap-1.5" aria-label={label}>
+      <legend className="sr-only">{label}</legend>
+      <label className="sr-only" htmlFor={`${label}-period`}>{label} 오전/오후</label>
+      <select
+        id={`${label}-period`}
+        value={parts.period}
+        onChange={(event) => updatePart("period", event.target.value)}
+        className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-2 py-2 text-sm text-white outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+      >
+        <option value="">오전/오후</option>
+        <option value="AM">오전</option>
+        <option value="PM">오후</option>
+      </select>
+      <label className="sr-only" htmlFor={`${label}-hour`}>{label} 시</label>
+      <select
+        id={`${label}-hour`}
+        value={parts.hour}
+        onChange={(event) => updatePart("hour", event.target.value)}
+        className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-2 py-2 text-sm text-white outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+      >
+        <option value="">시</option>
+        {PICKER_HOURS.map((hour) => <option key={hour} value={hour}>{hour}시</option>)}
+      </select>
+      <label className="sr-only" htmlFor={`${label}-minute`}>{label} 분</label>
+      <select
+        id={`${label}-minute`}
+        value={parts.minute}
+        onChange={(event) => updatePart("minute", event.target.value)}
+        className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-2 py-2 text-sm text-white outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+      >
+        <option value="">분</option>
+        {PICKER_MINUTES.map((minute) => <option key={minute} value={minute}>{minute}분</option>)}
+      </select>
     </fieldset>
   );
 }
@@ -1330,10 +1501,12 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
       .map((row) => ({ start: row.start.trim(), end: row.end.trim() }))
       .filter((row) => row.start && row.end);
 
-    if (cleanedRows.length === 0) {
+    if (nextRows.length === 0) {
       onChange(EMPTY_CONTEXT_VALUE, EMPTY_CONTEXT_VALUE);
       return;
     }
+
+    if (cleanedRows.length !== nextRows.length) return;
 
     onChange(
       cleanedRows.map((row) => row.start).join(","),
@@ -1362,6 +1535,12 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
     commitRows(rows.filter((_, rowIndex) => rowIndex !== index));
   };
 
+  const isOvernightRange = (row) => {
+    const start = timeInputValue(row.start, false);
+    const end = timeInputValue(row.end, true);
+    return /^\d{2}:\d{2}$/.test(start) && /^\d{2}:\d{2}$/.test(end) && start > end;
+  };
+
   return (
     <fieldset className="block">
       <div className="flex items-center gap-2">
@@ -1371,7 +1550,7 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
         </span>
       </div>
       <div className="mt-2 space-y-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
-        <p className="px-2 text-xs text-slate-500">새 시간은 30분 단위(:00, :30)만 저장됩니다. 기존 정수 시간은 원래 범위를 유지하며, 변환을 선택할 때만 새 형식으로 바뀝니다.</p>
+        <p className="px-2 text-xs text-slate-500">오전/오후, 시, 분을 클릭해 설정합니다. 새 시간은 30분 단위(:00, :30)로 저장됩니다.</p>
         <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
           <input
             type="checkbox"
@@ -1388,28 +1567,22 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
           <div key={`time-range-${index}`} className="rounded-md border border-slate-800 bg-slate-950/40 p-2">
             <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
             <div>
-              <input
-                type="time"
-                step="1800"
-                min="00:00"
-                max="23:30"
-                value={timeInputValue(row.start, false)}
-                readOnly={isLegacyHour(row.start) || isLegacyHour(row.end)}
-                onChange={(event) => updateRow(index, "start", event.target.value)}
-                className="w-full min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+              <ClickTimePicker
+                label={`시간 구간 ${index + 1} 시작`}
+                value={row.start}
+                isEnd={false}
+                disabled={isLegacyHour(row.start) || isLegacyHour(row.end)}
+                onChange={(value) => updateRow(index, "start", value)}
               />
               {isLegacyHour(row.start) && <p className="mt-1 text-xs text-slate-500">기존 의미: {timeInputValue(row.start, false)}</p>}
             </div>
             <div>
-              <input
-                type="time"
-                step="1800"
-                min="00:00"
-                max="23:30"
-                value={timeInputValue(row.end, true)}
-                readOnly={isLegacyHour(row.start) || isLegacyHour(row.end)}
-                onChange={(event) => updateRow(index, "end", event.target.value)}
-                className="w-full min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+              <ClickTimePicker
+                label={`시간 구간 ${index + 1} 종료`}
+                value={row.end}
+                isEnd
+                disabled={isLegacyHour(row.start) || isLegacyHour(row.end)}
+                onChange={(value) => updateRow(index, "end", value)}
               />
               {isLegacyHour(row.end) && <p className="mt-1 text-xs text-slate-500">기존 의미: {String(Number(row.end)).padStart(2, "0")}:59</p>}
             </div>
@@ -1421,6 +1594,9 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
               삭제
             </button>
             </div>
+            {isOvernightRange(row) && (
+              <p className="mt-2 px-1 text-xs text-sky-200">자정을 넘어 다음 날까지 적용됩니다.</p>
+            )}
             {(isLegacyHour(row.start) || isLegacyHour(row.end)) && (
               <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-amber-400/30 bg-amber-400/5 px-2 py-2 text-xs text-amber-100">
                 <span>기존 범위({timeInputValue(row.start, false)}~{timeInputValue(row.end, true)})를 새 30분 단위로 바꾸면 종료가 {convertLegacyRange(row).end}가 되어 범위가 줄어듭니다.</span>
@@ -1441,7 +1617,7 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
   );
 }
 
-function MultiContextSelector({ label, value, onChange, options, emptyText }) {
+function MultiContextSelector({ label, value, onChange, options, emptyText, showMatchMode = false }) {
   const { values: selectedValues, negated } = parseContextCondition(value);
   const selectedSet = new Set(selectedValues);
 
@@ -1467,7 +1643,7 @@ function MultiContextSelector({ label, value, onChange, options, emptyText }) {
         </span>
       </div>
       <div className="mt-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
-        <div className="mb-2 grid grid-cols-2 gap-1 rounded-md bg-slate-900/80 p-1 text-xs font-semibold">
+        {showMatchMode && <div className="mb-2 grid grid-cols-2 gap-1 rounded-md bg-slate-900/80 p-1 text-xs font-semibold">
           <button
             type="button"
             onClick={() => updateSelectedValues(selectedValues, false)}
@@ -1482,7 +1658,7 @@ function MultiContextSelector({ label, value, onChange, options, emptyText }) {
           >
             불일치
           </button>
-        </div>
+        </div>}
         <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
           <input
             type="checkbox"

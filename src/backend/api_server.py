@@ -490,6 +490,7 @@ def create_app():
         payload.setdefault("network", "X")
         payload.setdefault("device", "X")
         payload.setdefault("weekdays", "X")
+        payload.setdefault("mode", "match")
         required_fields = ["target_file", "policy_root", "rule_id", "start", "end", "wifi", "bt", "process", "network", "device", "action"]
         missing_fields = [field for field in required_fields if field not in payload]
         if missing_fields:
@@ -537,14 +538,24 @@ def create_app():
         try:
             payload["weekdays"] = normalize_weekdays(payload.get("weekdays"))
             validate_time_ranges(payload["start"], payload["end"])
+            payload["weekdays"] = normalize_schedule_weekdays(
+                payload["weekdays"], payload["start"], payload["end"]
+            )
         except ValueError as e:
             return jsonify({"error": "invalid_schedule", "message": str(e)}), 400
 
         try:
             for field in CONTEXT_CONDITION_FIELDS:
                 payload[field] = normalize_context_condition(payload.get(field))
+            payload["mode"] = normalize_policy_mode(payload.get("mode"))
         except ValueError as e:
             return jsonify({"error": "invalid_policy_condition", "message": str(e)}), 400
+
+        if payload["mode"] == "mismatch" and not policy_has_configured_condition(payload):
+            return jsonify({
+                "error": "invalid_policy_condition",
+                "message": "At least one time, weekday, or context condition is required for mismatch mode."
+            }), 400
 
         policy_string = format_policy_string(payload)
         with POLICY_WRITE_LOCK:
@@ -873,6 +884,13 @@ def parse_policy_string(policy_string):
     option_enabled = False
     network = device = "X"
     weekdays = "X"
+    mode = "match"
+    if parts and parts[-1].strip().startswith("mode:"):
+        try:
+            mode = normalize_policy_mode(parts[-1].strip()[5:])
+        except ValueError:
+            return None
+        parts = parts[:-1]
     if len(parts) == 4:
         rule_id, start, end, action = parts
         wifi = bt = process = "X"
@@ -911,6 +929,8 @@ def parse_policy_string(policy_string):
     )
     try:
         weekdays = normalize_weekdays(weekdays)
+        weekdays = normalize_schedule_weekdays(weekdays, start, end)
+        validate_time_ranges(start, end, allow_legacy=True)
         wifi, bt, process, network, device = (
             normalize_context_condition(value)
             for value in (wifi, bt, process, network, device)
@@ -918,7 +938,7 @@ def parse_policy_string(policy_string):
     except ValueError:
         return None
     action = "deny" if raw_action == "hide" else raw_action
-    return {
+    parsed_policy = {
         "rule_id": rule_id,
         "start": start,
         "end": end,
@@ -928,10 +948,14 @@ def parse_policy_string(policy_string):
         "network": network,
         "device": device,
         "weekdays": weekdays,
+        "mode": mode,
         "action": action,
         "hide": raw_action == "hide" or (action == "deny" and option_enabled),
         "auto_close": action.strip() == "auto_run" and option_enabled
     }
+    if mode == "mismatch" and not policy_has_configured_condition(parsed_policy):
+        return None
+    return parsed_policy
 
 
 def format_policy_string(payload):
@@ -944,9 +968,12 @@ def format_policy_string(payload):
         fields.append("true" if payload.get("hide") is True else "false")
     elif fields[-1] == "auto_run":
         fields.append("true" if payload.get("auto_close") is True else "false")
-    weekdays = normalize_weekdays(payload.get("weekdays"))
+    weekdays = normalize_schedule_weekdays(
+        normalize_weekdays(payload.get("weekdays")), payload.get("start"), payload.get("end")
+    )
     if weekdays != "X":
         fields.append(weekdays)
+    fields.append(f"mode:{normalize_policy_mode(payload.get('mode'))}")
     return "|".join(fields)
 
 
@@ -975,6 +1002,30 @@ def normalize_policy_value(value):
 
 
 CONTEXT_CONDITION_FIELDS = ("wifi", "bt", "process", "network", "device")
+
+
+def normalize_policy_mode(value):
+    mode = str(value or "match").strip().lower()
+    if mode not in ("match", "mismatch"):
+        raise ValueError("Policy mode must be match or mismatch.")
+    return mode
+
+
+def policy_has_configured_condition(policy):
+    """Return whether the policy has a real schedule or context predicate."""
+    try:
+        weekdays = normalize_weekdays(policy.get("weekdays"))
+        schedule_restricted = (
+            normalize_policy_value(policy.get("start")) != "X" or
+            normalize_policy_value(policy.get("end")) != "X" or
+            weekdays.lstrip("!") != "X"
+        )
+        if schedule_restricted:
+            return True
+        return any(parse_context_condition(policy.get(field)) not in ((False, []), None)
+                   for field in CONTEXT_CONDITION_FIELDS)
+    except ValueError:
+        return False
 
 
 def normalize_context_condition(value):
@@ -1019,18 +1070,32 @@ def normalize_weekdays(value):
     """Return ISO weekday CSV (Monday=1 ... Sunday=7), or X when unrestricted."""
     if value is None or value == "":
         return "X"
-    raw_values = value if isinstance(value, list) else str(value).split(",")
+    raw_value = ",".join(str(item) for item in value) if isinstance(value, list) else str(value)
+    raw_value = raw_value.strip()
+    is_negative = raw_value.startswith("!")
+    values_text = raw_value[1:].strip() if is_negative else raw_value
+    if values_text.upper() == "X":
+        return "!X" if is_negative else "X"
+    raw_values = values_text.split(",")
     days = []
     for raw_value in raw_values:
         text = str(raw_value).strip()
-        if not text or text.upper() == "X":
-            continue
         if not text.isdigit() or not 1 <= int(text) <= 7:
             raise ValueError("Weekdays must be a CSV of ISO values 1 through 7.")
         day = int(text)
         if day not in days:
             days.append(day)
-    return ",".join(str(day) for day in sorted(days)) if days else "X"
+    normalized = ",".join(str(day) for day in sorted(days)) if days else "X"
+    return f"!{normalized}" if is_negative else normalized
+
+
+def normalize_schedule_weekdays(weekdays, start, end):
+    """Drop an otherwise meaningless !X when the whole schedule is unrestricted."""
+    if weekdays != "!X":
+        return weekdays
+    if str(start or "").strip().upper() == "X" and str(end or "").strip().upper() == "X":
+        return "X"
+    return weekdays
 
 
 # ============================================================================
@@ -1081,15 +1146,15 @@ def _parse_time_token(raw_value, is_end, allow_legacy=True):
     return hour * 60 + minute if 0 <= hour <= 23 and minute in (0, 30) else None
 
 
-def validate_time_ranges(start_raw, end_raw):
+def validate_time_ranges(start_raw, end_raw, allow_legacy=False):
     starts = _condition_values(start_raw)
     ends = _condition_values(end_raw)
     if starts is None and ends is None:
         return
     if starts is None or ends is None or len(starts) != len(ends):
         raise ValueError("Start and end times must be paired.")
-    if any(_parse_time_token(start, False, allow_legacy=False) is None or
-           _parse_time_token(end, True, allow_legacy=False) is None
+    if any(_parse_time_token(start, False, allow_legacy=allow_legacy) is None or
+           _parse_time_token(end, True, allow_legacy=allow_legacy) is None
            for start, end in zip(starts, ends)):
         raise ValueError("Times must use HH:MM with minutes 00 or 30.")
 
@@ -1121,27 +1186,30 @@ def _time_matches(start_raw, end_raw, current_hour, current_minute=0):
 
 def _schedule_matches(policy, current_hour, current_minute=0, iso_weekday=None):
     iso_weekday = datetime.now().isoweekday() if iso_weekday is None else iso_weekday
-    weekdays = _condition_values(policy.get("weekdays"))
-    if weekdays is not None:
-        try:
-            weekday_set = {int(value) for value in weekdays}
-        except ValueError:
-            return False
-        if not weekday_set or not weekday_set <= set(range(1, 8)):
-            return False
-    else:
-        weekday_set = None
+    try:
+        normalized_weekdays = normalize_weekdays(policy.get("weekdays"))
+    except ValueError:
+        return False
+    schedule_negated = normalized_weekdays.startswith("!")
+    weekdays_value = normalized_weekdays[1:] if schedule_negated else normalized_weekdays
+    weekday_set = None if weekdays_value == "X" else {int(value) for value in weekdays_value.split(",")}
 
     starts = _condition_values(policy.get("start"))
     ends = _condition_values(policy.get("end"))
     if starts is None:
-        return ends is None and (weekday_set is None or iso_weekday in weekday_set)
+        if ends is not None:
+            return False
+        if weekday_set is None:
+            return True
+        schedule_matches = iso_weekday in weekday_set
+        return not schedule_matches if schedule_negated else schedule_matches
     if ends is None:
         return False
     if len(starts) != len(ends):
         return False
 
     now = current_hour * 60 + current_minute
+    schedule_matches = False
     for start_text, end_text in zip(starts, ends):
         start = _parse_time_token(start_text, False)
         end = _parse_time_token(end_text, True)
@@ -1158,32 +1226,23 @@ def _schedule_matches(policy, current_hour, current_minute=0, iso_weekday=None):
         else:
             matches = False
         if matches and (weekday_set is None or anchor_weekday in weekday_set):
-            return True
-    return False
+            schedule_matches = True
+            break
+    return not schedule_matches if schedule_negated else schedule_matches
 
 
 def policy_matches_now(policy, context, current_hour, current_minute=0, iso_weekday=None):
-    if not _schedule_matches(policy, current_hour, current_minute, iso_weekday):
-        return False
-
     wifi_values = [item.get("bssid", "") for item in context.get("wifi", [])]
     connected_wifi = context.get("connected_wifi") or {}
     if connected_wifi.get("bssid"):
         wifi_values.append(connected_wifi["bssid"])
-    if not _context_condition_matches(policy.get("wifi"), wifi_values):
-        return False
-
     bt_values = [item.get("mac", "") for item in context.get("bt", [])]
     bt_values.extend(item.get("mac", "") for item in context.get("connected_bt", []))
-    if not _context_condition_matches(policy.get("bt"), bt_values):
-        return False
 
     process_values = [
         item.get("path", "")
         for item in context.get("all_processes", context.get("process", []))
     ]
-    if not _context_condition_matches(policy.get("process"), process_values):
-        return False
 
     network_values = []
     gateway = context.get("gateway") or {}
@@ -1194,8 +1253,6 @@ def policy_matches_now(policy, context, current_hour, current_minute=0, iso_week
     network_values.append(f"vpn:{'on' if gateway.get('tun0') else 'off'}")
     if connected_wifi.get("bssid"):
         network_values.append(f"connected_wifi:{connected_wifi['bssid']}")
-    if not _context_condition_matches(policy.get("network"), network_values):
-        return False
 
     device_values = [
         "device:{subsystem}:{model}:{serial}:{name}".format(
@@ -1206,10 +1263,21 @@ def policy_matches_now(policy, context, current_hour, current_minute=0, iso_week
         )
         for item in context.get("devices", [])
     ]
-    if not _context_condition_matches(policy.get("device"), device_values):
+    all_conditions_match = all((
+        _schedule_matches(policy, current_hour, current_minute, iso_weekday),
+        _context_condition_matches(policy.get("wifi"), wifi_values),
+        _context_condition_matches(policy.get("bt"), bt_values),
+        _context_condition_matches(policy.get("process"), process_values),
+        _context_condition_matches(policy.get("network"), network_values),
+        _context_condition_matches(policy.get("device"), device_values),
+    ))
+    try:
+        mode = normalize_policy_mode(policy.get("mode"))
+    except ValueError:
         return False
-
-    return True
+    if mode == "mismatch":
+        return policy_has_configured_condition(policy) and not all_conditions_match
+    return all_conditions_match
 
 
 def _policy_severity(policy):

@@ -92,13 +92,21 @@ class ContextRegistry:
                     field: self._parse_context_condition(policy[field])
                     for field in ("wifi", "bt", "process", "network", "device")
                 }
+                time_ranges = self._parse_time_ranges(policy["start"], policy["end"])
+                weekday_condition = self._parse_weekdays(policy["weekdays"])
+                if not time_ranges or weekday_condition is None:
+                    continue
+                if (policy["mode"] == "mismatch" and
+                        not self._has_configured_condition(time_ranges, weekday_condition[1], conditions)):
+                    continue
 
                 registry_key = f"{file_path}#{policy['rule_id']}"
                 target_registry[registry_key] = {
                     "file_path": file_path,
                     "rule_id": policy["rule_id"],
-                    "time_ranges": self._parse_time_ranges(policy["start"], policy["end"]),
-                    "weekdays": self._parse_weekdays(policy["weekdays"]),
+                    "time_ranges": time_ranges,
+                    "weekdays": weekday_condition[1],
+                    "schedule_negated": weekday_condition[0],
                     "wifi": conditions["wifi"][1],
                     "wifi_negated": conditions["wifi"][0],
                     "bt": conditions["bt"][1],
@@ -109,6 +117,7 @@ class ContextRegistry:
                     "network_negated": conditions["network"][0],
                     "device": conditions["device"][1],
                     "device_negated": conditions["device"][0],
+                    "mode": policy["mode"],
                     "auto_close": policy["auto_close"],
                 }
         except OSError:
@@ -120,6 +129,12 @@ class ContextRegistry:
         option = "false"
         network = device = "X"
         weekdays = "X"
+        mode = "match"
+        if parts and parts[-1].startswith("mode:"):
+            mode = parts[-1][5:].strip().lower()
+            if mode not in ("match", "mismatch"):
+                return None
+            parts = parts[:-1]
 
         if len(parts) == 4:
             rule_id, start, end, action = parts
@@ -166,9 +181,15 @@ class ContextRegistry:
             "network": network,
             "device": device,
             "weekdays": weekdays,
+            "mode": mode,
             "action": action,
             "auto_close": action == "auto_run" and option.lower() == "true",
         }
+
+    @staticmethod
+    def _has_configured_condition(time_ranges, weekdays, conditions):
+        return (bool(weekdays) or any(start != -1 for start, _end in time_ranges) or
+                any(values for _negated, values in conditions.values()))
 
     @staticmethod
     def _parse_values(raw_value):
@@ -226,17 +247,24 @@ class ContextRegistry:
 
     @staticmethod
     def _parse_weekdays(raw_value):
-        if not raw_value or raw_value.strip().upper() == "X":
-            return []
+        value = (raw_value or "").strip()
+        if not value or value.upper() == "X":
+            return False, []
+        is_negative = value.startswith("!")
+        values_text = value[1:].strip() if is_negative else value
+        if not values_text:
+            return None
+        if values_text.upper() == "X":
+            return is_negative, []
         days = []
-        for value in raw_value.split(","):
-            value = value.strip()
-            if not value.isdigit() or not 1 <= int(value) <= 7:
+        for day_value in values_text.split(","):
+            day_value = day_value.strip()
+            if not day_value.isdigit() or not 1 <= int(day_value) <= 7:
                 return None
-            day = int(value)
+            day = int(day_value)
             if day not in days:
                 days.append(day)
-        return days
+        return is_negative, days
 
 
 def list_open_windows():
@@ -376,9 +404,10 @@ def _matches_context_condition(required, available, is_negative=False):
 
 
 def policy_matches_context(policy, context, current_hour, current_minute=0, iso_weekday=None):
-    """Evaluate every policy dimension using the same AND semantics as FUSE."""
+    """Evaluate the AND condition set, then apply the optional whole-policy mode."""
     iso_weekday = datetime.now().isoweekday() if iso_weekday is None else iso_weekday
     weekdays = policy.get("weekdays", [])
+    schedule_negated = policy.get("schedule_negated", False)
     now = current_hour * 60 + current_minute
     time_matches = False
     for start_t, end_t in policy["time_ranges"]:
@@ -395,9 +424,9 @@ def policy_matches_context(policy, context, current_hour, current_minute=0, iso_
         if matches and (not weekdays or anchor_weekday in weekdays):
             time_matches = True
             break
-    if not time_matches:
-        return False
-
+    has_schedule_constraint = bool(weekdays) or any(start_t != -1 for start_t, _end_t in policy["time_ranges"])
+    if schedule_negated and has_schedule_constraint:
+        time_matches = not time_matches
     wifi_values = [item.get("bssid", "") for item in context.get("wifi", [])]
     connected_wifi = context.get("connected_wifi") or {}
     if connected_wifi.get("bssid"):
@@ -431,13 +460,20 @@ def policy_matches_context(policy, context, current_hour, current_minute=0, iso_
         for item in context.get("devices", [])
     ]
 
-    return all((
+    all_conditions_match = all((
+        time_matches,
         _matches_context_condition(policy["wifi"], wifi_values, policy.get("wifi_negated", False)),
         _matches_context_condition(policy["bt"], bt_values, policy.get("bt_negated", False)),
         _matches_context_condition(policy["process"], process_values, policy.get("process_negated", False)),
         _matches_context_condition(policy["network"], network_values, policy.get("network_negated", False)),
         _matches_context_condition(policy["device"], device_values, policy.get("device_negated", False)),
     ))
+    mode = policy.get("mode", "match")
+    if mode == "mismatch":
+        has_condition = has_schedule_constraint or any(policy.get(field, []) for field in
+                                                        ("wifi", "bt", "process", "network", "device"))
+        return has_condition and not all_conditions_match
+    return mode == "match" and all_conditions_match
 # ====================================================================
 # ⏰ [모듈 2] 문맥 모니터링 및 자동 실행 스레드
 # ====================================================================

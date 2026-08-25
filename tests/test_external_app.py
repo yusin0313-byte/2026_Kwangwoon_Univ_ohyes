@@ -165,6 +165,27 @@ class ContextRegistryRefreshTests(unittest.TestCase):
                 with mock.patch.object(external_app.os, "getxattr", return_value=f"bad|X|X|{wifi}|X|auto_run".encode(), create=True):
                     registry.refresh_registry()
                 self.assertEqual({}, registry.registry, wifi)
+                with mock.patch.object(external_app.os, "getxattr", return_value=f"bad|X|X|{wifi}|X|X|X|X|auto_run|false|mode:mismatch".encode(), create=True):
+                    registry.refresh_registry()
+                self.assertEqual({}, registry.registry, f"mismatch:{wifi}")
+
+    def test_malformed_weekday_csv_does_not_register_auto_run_policy(self):
+        parser = external_app.ContextRegistry._parse_weekdays
+        self.assertEqual((False, [1, 2, 3]), parser("1,2,3"))
+        self.assertEqual((True, [1, 2, 3]), parser("!1,2,3"))
+        self.assertEqual((True, []), parser("!X"))
+        invalid_values = ("!", ",", ",,", "1,", ",1", "1,,2", "1, ,2",
+                          "!1,", "!,1", "!1,,2", "!X,1", "0", "8", "mon")
+        with tempfile.TemporaryDirectory() as mount_point:
+            target_file = os.path.join(mount_point, "report.txt")
+            Path(target_file).touch()
+            registry = external_app.ContextRegistry(mount_point)
+            for weekdays in invalid_values:
+                self.assertIsNone(parser(weekdays), weekdays)
+                raw_policy = f"bad|09:00|18:00|X|X|X|X|X|auto_run|false|{weekdays}".encode()
+                with mock.patch.object(external_app.os, "getxattr", return_value=raw_policy, create=True):
+                    registry.refresh_registry()
+                self.assertEqual({}, registry.registry, weekdays)
 
     def test_context_condition_parser_rejects_empty_or_mixed_csv_items(self):
         parser = external_app.ContextRegistry._parse_context_condition
@@ -243,6 +264,23 @@ class ContextMatchingTests(unittest.TestCase):
         self.assertFalse(external_app.policy_matches_context(policy, {"wifi": [{"bssid": "office"}]}, 3))
         self.assertFalse(external_app.policy_matches_context(policy, {"wifi": [{"bssid": "guest"}]}, 3))
 
+    def test_whole_policy_mismatch_inverts_all_configured_dimensions(self):
+        policy = {
+            "time_ranges": [(9 * 60, 18 * 60)], "weekdays": [1, 2, 3, 4, 5],
+            "wifi": ["office"], "bt": [], "process": [], "network": ["vpn:on"], "device": [],
+            "mode": "mismatch",
+        }
+        office_context = {"wifi": [{"bssid": "office"}], "gateway": {"tun0": 1}}
+        self.assertFalse(external_app.policy_matches_context(policy, office_context, 10, 0, 1))
+        self.assertTrue(external_app.policy_matches_context(policy, office_context, 19, 0, 1))
+        self.assertTrue(external_app.policy_matches_context(
+            policy, {"wifi": [{"bssid": "outside"}], "gateway": {"tun0": 1}}, 10, 0, 1
+        ))
+        self.assertFalse(external_app.policy_matches_context({
+            "time_ranges": [(-1, -1)], "weekdays": [],
+            "wifi": [], "bt": [], "process": [], "network": [], "device": [], "mode": "mismatch",
+        }, {}, 10, 0, 1))
+
     def test_minute_and_weekday_schedule_matches_fuse_semantics(self):
         policy = {
             "time_ranges": [(22 * 60 + 30, 6 * 60)],
@@ -255,6 +293,25 @@ class ContextMatchingTests(unittest.TestCase):
         self.assertFalse(external_app.policy_matches_context(policy, {}, 1, 0, 7))
         self.assertTrue(external_app.policy_matches_context(policy, {}, 6, 0, 6))
         self.assertFalse(external_app.policy_matches_context(policy, {}, 6, 1, 6))
+
+    def test_schedule_mismatch_inverts_the_complete_weekday_and_time_result(self):
+        policy = {
+            "time_ranges": [(9 * 60, 18 * 60)], "weekdays": [1, 2, 3, 4, 5],
+            "schedule_negated": True,
+            "wifi": [], "bt": [], "process": [], "network": [], "device": [],
+        }
+        self.assertFalse(external_app.policy_matches_context(policy, {}, 10, 0, 1))
+        self.assertTrue(external_app.policy_matches_context(policy, {}, 19, 0, 1))
+        self.assertTrue(external_app.policy_matches_context(policy, {}, 10, 0, 6))
+
+        overnight = {
+            "time_ranges": [(22 * 60 + 30, 6 * 60)], "weekdays": [5],
+            "schedule_negated": True,
+            "wifi": [], "bt": [], "process": [], "network": [], "device": [],
+        }
+        self.assertFalse(external_app.policy_matches_context(overnight, {}, 22, 30, 5))
+        self.assertFalse(external_app.policy_matches_context(overnight, {}, 1, 0, 6))
+        self.assertTrue(external_app.policy_matches_context(overnight, {}, 12, 0, 6))
 
     def test_invalid_stored_times_never_become_unrestricted_auto_run(self):
         registry = external_app.ContextRegistry("/tmp/not-used")
@@ -273,6 +330,26 @@ class ContextMatchingTests(unittest.TestCase):
         )
         self.assertEqual("1,3,5", policy["weekdays"])
         self.assertTrue(policy["auto_close"])
+
+    def test_parser_reads_schedule_mismatch_weekdays(self):
+        policy = external_app.ContextRegistry._parse_policy(
+            "r|09:00|18:00|X|X|X|X|X|auto_run|!1,2,3,4,5"
+        )
+        self.assertEqual("!1,2,3,4,5", policy["weekdays"])
+        self.assertEqual((True, [1, 2, 3, 4, 5]), external_app.ContextRegistry._parse_weekdays(policy["weekdays"]))
+
+    def test_parser_reads_whole_policy_mode_and_rejects_empty_mismatch_registry(self):
+        policy = external_app.ContextRegistry._parse_policy(
+            "r|09:00|18:00|office|X|X|X|X|auto_run|false|mode:mismatch"
+        )
+        self.assertEqual("mismatch", policy["mode"])
+        with tempfile.TemporaryDirectory() as mount_point:
+            target = os.path.join(mount_point, "report.txt")
+            Path(target).touch()
+            registry = external_app.ContextRegistry(mount_point)
+            with mock.patch.object(external_app.os, "getxattr", return_value=b"r|X|X|X|X|X|X|X|auto_run|false|mode:mismatch", create=True):
+                registry.refresh_registry()
+            self.assertEqual({}, registry.registry)
 
 
 class AutoCloseWindowTests(unittest.TestCase):

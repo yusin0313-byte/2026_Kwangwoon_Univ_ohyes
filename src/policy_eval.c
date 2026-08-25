@@ -122,27 +122,45 @@ static int parse_context_condition(const char *raw, int *is_negative,
     return 1;
 }
 
-static int weekday_matches(const char *weekdays, int iso_weekday)
+static int parse_weekday_condition(const char *weekdays, int *is_negative,
+                                   int *has_weekday_condition, char wanted[8])
 {
+    *is_negative = 0;
+    *has_weekday_condition = 0;
+    memset(wanted, 0, 8);
     if (is_no_condition(weekdays)) return 1;
-    if (iso_weekday < 1 || iso_weekday > 7) return 0;
 
     char weekdays_buf[128];
     snprintf(weekdays_buf, sizeof(weekdays_buf), "%s", weekdays);
-    char wanted[8] = {0};
-    char *saveptr = NULL;
-    for (char *token = strtok_r(weekdays_buf, ",", &saveptr);
-         token != NULL;
-         token = strtok_r(NULL, ",", &saveptr)) {
+    char *values = trim_spaces(weekdays_buf);
+    if (values[0] == '!') {
+        *is_negative = 1;
+        values = trim_spaces(values + 1);
+        if (values[0] == '\0') return 0;
+        if (is_no_condition(values)) return 1; /* !X: invert a time-only schedule. */
+    } else if (is_no_condition(values)) {
+        return 1;
+    }
+
+    /* Do not use strtok_r here: it collapses consecutive delimiters and
+     * would turn !1,,2 into a valid !1,2 policy. */
+    char *token = values;
+    while (1) {
+        char *comma = strchr(token, ',');
+        if (comma != NULL) *comma = '\0';
         int day = 0;
         char extra = '\0';
         token = trim_spaces(token);
-        if (sscanf(token, "%d%c", &day, &extra) != 1 || day < 1 || day > 7) {
+        if (token[0] == '\0' || sscanf(token, "%d%c", &day, &extra) != 1 ||
+            day < 1 || day > 7) {
             return 0;
         }
         wanted[day] = 1;
+        if (comma == NULL) break;
+        token = comma + 1;
     }
-    return wanted[iso_weekday];
+    *has_weekday_condition = 1;
+    return 1;
 }
 
 static int schedule_matches_ranges(const char *start_list, const char *end_list,
@@ -152,8 +170,18 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
     if (current_hour < 0 || current_hour > 23 || current_minute < 0 || current_minute > 59) {
         return 0;
     }
+    int schedule_negated = 0;
+    int has_weekday_condition = 0;
+    char wanted_weekdays[8];
+    if (!parse_weekday_condition(weekdays, &schedule_negated,
+                                 &has_weekday_condition, wanted_weekdays)) {
+        return 0;
+    }
     if (is_no_condition(start_list)) {
-        return is_no_condition(end_list) && weekday_matches(weekdays, iso_weekday);
+        if (!is_no_condition(end_list)) return 0;
+        if (!has_weekday_condition) return 1;
+        int schedule_matches = iso_weekday >= 1 && iso_weekday <= 7 && wanted_weekdays[iso_weekday];
+        return schedule_negated ? !schedule_matches : schedule_matches;
     }
     if (is_no_condition(end_list)) return 0;
 
@@ -189,7 +217,9 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
                 matches = 1;
                 anchored_weekday = iso_weekday == 1 ? 7 : iso_weekday - 1;
             }
-            if (matches && weekday_matches(weekdays, anchored_weekday)) {
+            if (matches && (!has_weekday_condition ||
+                            (anchored_weekday >= 1 && anchored_weekday <= 7 &&
+                             wanted_weekdays[anchored_weekday]))) {
                 matched_any = 1;
             }
         }
@@ -197,7 +227,40 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
         start_token = strtok_r(NULL, ",", &start_saveptr);
         end_token = strtok_r(NULL, ",", &end_saveptr);
     }
-    return start_token == NULL && end_token == NULL ? matched_any : 0;
+    if (start_token != NULL || end_token != NULL) return 0;
+    return schedule_negated ? !matched_any : matched_any;
+}
+
+/* Whole-policy mismatch must not turn a malformed stored schedule into an
+ * active policy. This validates the schedule structure independently of
+ * whether it happens to match the current clock. */
+static int schedule_condition_is_valid(const char *start_list, const char *end_list,
+                                       const char *weekdays)
+{
+    int is_negative = 0;
+    int has_weekday_condition = 0;
+    char wanted_weekdays[8];
+    if (!parse_weekday_condition(weekdays, &is_negative, &has_weekday_condition,
+                                 wanted_weekdays)) return 0;
+    if (is_no_condition(start_list)) return is_no_condition(end_list);
+    if (is_no_condition(end_list)) return 0;
+
+    char start_buf[1024];
+    char end_buf[1024];
+    snprintf(start_buf, sizeof(start_buf), "%s", start_list);
+    snprintf(end_buf, sizeof(end_buf), "%s", end_list);
+    char *start_saveptr = NULL;
+    char *end_saveptr = NULL;
+    char *start_token = strtok_r(start_buf, ",", &start_saveptr);
+    char *end_token = strtok_r(end_buf, ",", &end_saveptr);
+    while (start_token && end_token) {
+        int start = 0, end = 0;
+        if (!parse_time_token(trim_spaces(start_token), 0, &start) ||
+            !parse_time_token(trim_spaces(end_token), 1, &end)) return 0;
+        start_token = strtok_r(NULL, ",", &start_saveptr);
+        end_token = strtok_r(NULL, ",", &end_saveptr);
+    }
+    return start_token == NULL && end_token == NULL;
 }
 
 static int wifi_matches(const char *list, const Context *context)
@@ -306,6 +369,26 @@ static int device_matches(const char *list, const Context *context)
     return is_negative ? !matched : matched;
 }
 
+static int context_condition_is_valid(char *list)
+{
+    int is_negative = 0;
+    const char *values = NULL;
+    return parse_context_condition(list, &is_negative, &values);
+}
+
+static int policy_has_configured_condition(const char *start, const char *end,
+                                           const char *weekdays, const char *wifi,
+                                           const char *bt, const char *process,
+                                           const char *network, const char *device)
+{
+    const char *weekday_values = weekdays;
+    if (weekday_values && weekday_values[0] == '!') weekday_values++;
+    return !is_no_condition(start) || !is_no_condition(end) ||
+           !is_no_condition(weekday_values) || !is_no_condition(wifi) ||
+           !is_no_condition(bt) || !is_no_condition(process) ||
+           !is_no_condition(network) || !is_no_condition(device);
+}
+
 static void set_action(char *out_action, size_t size, const char *value)
 {
     if (out_action && size > 0) {
@@ -324,35 +407,45 @@ int policy_eval_line_at(const char *policy_line, int current_hour,
     snprintf(policy_buf, sizeof(policy_buf), "%s", policy_line);
     char *normalized_policy = trim_spaces(policy_buf);
 
-    char *parts[12] = {0};
+    char *parts[13] = {0};
     int part_count = 0;
     char *saveptr = NULL;
     for (char *part = strtok_r(normalized_policy, "|", &saveptr);
-         part != NULL && part_count < 12;
+         part != NULL && part_count < 13;
          part = strtok_r(NULL, "|", &saveptr)) {
         parts[part_count++] = part;
     }
-    if (part_count > 11) return POLICY_ALLOW;
+    if (part_count > 12) return POLICY_ALLOW;
 
-    char *rule_id = part_count > 0 ? parts[0] : NULL;
-    char *start = part_count > 1 ? parts[1] : NULL;
-    char *end = part_count > 2 ? parts[2] : NULL;
-    char *fourth = part_count > 3 ? parts[3] : NULL;
-    char *fifth = part_count > 4 ? parts[4] : NULL;
-    char *sixth = part_count > 5 ? parts[5] : NULL;
-    char *seventh = part_count > 6 ? parts[6] : NULL;
-    char *eighth = part_count > 7 ? parts[7] : NULL;
+    char *mode = "match";
+    int format_part_count = part_count;
+    if (part_count > 0 && strncmp(trim_spaces(parts[part_count - 1]), "mode:", 5) == 0) {
+        mode = trim_spaces(parts[part_count - 1] + 5);
+        if (!equals_ignore_case(mode, "match") && !equals_ignore_case(mode, "mismatch")) {
+            return POLICY_ALLOW;
+        }
+        format_part_count--;
+    }
+
+    char *rule_id = format_part_count > 0 ? parts[0] : NULL;
+    char *start = format_part_count > 1 ? parts[1] : NULL;
+    char *end = format_part_count > 2 ? parts[2] : NULL;
+    char *fourth = format_part_count > 3 ? parts[3] : NULL;
+    char *fifth = format_part_count > 4 ? parts[4] : NULL;
+    char *sixth = format_part_count > 5 ? parts[5] : NULL;
+    char *seventh = format_part_count > 6 ? parts[6] : NULL;
+    char *eighth = format_part_count > 7 ? parts[7] : NULL;
     char *wifi = "X", *bt = "X", *process = "X", *network = "X", *device = "X";
     char *action = NULL, *option = NULL, *weekdays = "X";
 
-    if (part_count >= 9 && rule_id && start && end) {
+    if (format_part_count >= 9 && rule_id && start && end) {
         wifi = fourth; bt = fifth; process = sixth; network = seventh; device = eighth;
         action = parts[8];
-        if (part_count >= 10) {
+        if (format_part_count >= 10) {
             if (equals_ignore_case(trim_spaces(parts[9]), "true") ||
                 equals_ignore_case(trim_spaces(parts[9]), "false")) {
                 option = parts[9];
-                if (part_count >= 11) weekdays = parts[10];
+                if (format_part_count >= 11) weekdays = parts[10];
             } else {
                 weekdays = parts[9];
             }
@@ -370,13 +463,24 @@ int policy_eval_line_at(const char *policy_line, int current_hour,
         action = fourth;
     }
 
-    if (!action ||
-        !schedule_matches_ranges(start, end, weekdays, current_hour, current_minute, iso_weekday) ||
-        !wifi_matches(wifi, context) || !bt_matches(bt, context) ||
-        !process_matches(process, context) || !network_matches(network, context) ||
-        !device_matches(device, context)) {
+    if (!action || !context_condition_is_valid(wifi) || !context_condition_is_valid(bt) ||
+        !context_condition_is_valid(process) || !context_condition_is_valid(network) ||
+        !context_condition_is_valid(device)) {
         return POLICY_ALLOW;
     }
+    if (equals_ignore_case(mode, "mismatch") &&
+        !schedule_condition_is_valid(start, end, weekdays)) return POLICY_ALLOW;
+
+    int all_conditions_match = schedule_matches_ranges(start, end, weekdays, current_hour,
+                                                        current_minute, iso_weekday) &&
+                               wifi_matches(wifi, context) && bt_matches(bt, context) &&
+                               process_matches(process, context) && network_matches(network, context) &&
+                               device_matches(device, context);
+    int policy_applies = equals_ignore_case(mode, "mismatch")
+        ? (policy_has_configured_condition(start, end, weekdays, wifi, bt, process, network, device) &&
+           !all_conditions_match)
+        : all_conditions_match;
+    if (!policy_applies) return POLICY_ALLOW;
 
     if (strstr(action, "deny") && strstr(action, "hide")) {
         set_action(out_action, out_action_size, "DENY_ACCESS_HIDE");

@@ -86,6 +86,16 @@ static void test_minute_accurate_and_weekday_schedules(void)
     assert(policy_eval_line_at(weekday_rule, 9, 30, 3, NULL, NULL, 0) == POLICY_DENY);
     assert(policy_eval_line_at(weekday_rule, 9, 31, 1, NULL, NULL, 0) == POLICY_ALLOW);
 
+    const char *weekday_rule_outside = "r|09:00|18:00|X|X|X|X|X|deny|!1,2,3,4,5";
+    assert(policy_eval_line_at(weekday_rule_outside, 10, 0, 1, NULL, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line_at(weekday_rule_outside, 19, 0, 1, NULL, NULL, 0) == POLICY_DENY);
+    assert(policy_eval_line_at(weekday_rule_outside, 10, 0, 6, NULL, NULL, 0) == POLICY_DENY);
+
+    const char *multi_range_outside = "r|09:00,13:00|10:00,14:00|X|X|X|X|X|deny|!1,2,3,4,5";
+    assert(policy_eval_line_at(multi_range_outside, 9, 30, 1, NULL, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line_at(multi_range_outside, 11, 0, 1, NULL, NULL, 0) == POLICY_DENY);
+    assert(policy_eval_line_at(multi_range_outside, 13, 30, 1, NULL, NULL, 0) == POLICY_ALLOW);
+
     const char *friday_night = "r|22:30|06:00|X|X|X|X|X|deny|false|5";
     assert(policy_eval_line_at(friday_night, 22, 29, 5, NULL, NULL, 0) == POLICY_ALLOW);
     assert(policy_eval_line_at(friday_night, 22, 30, 5, NULL, NULL, 0) == POLICY_DENY);
@@ -93,6 +103,11 @@ static void test_minute_accurate_and_weekday_schedules(void)
     assert(policy_eval_line_at(friday_night, 6, 0, 6, NULL, NULL, 0) == POLICY_DENY);
     assert(policy_eval_line_at(friday_night, 6, 1, 6, NULL, NULL, 0) == POLICY_ALLOW);
     assert(policy_eval_line_at(friday_night, 1, 0, 7, NULL, NULL, 0) == POLICY_ALLOW);
+
+    const char *friday_night_outside = "r|22:30|06:00|X|X|X|X|X|deny|false|!5";
+    assert(policy_eval_line_at(friday_night_outside, 22, 30, 5, NULL, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line_at(friday_night_outside, 1, 0, 6, NULL, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line_at(friday_night_outside, 12, 0, 6, NULL, NULL, 0) == POLICY_DENY);
 
     assert(policy_eval_line_at("r|23:30|00:00|deny", 23, 30, 7, NULL, NULL, 0) == POLICY_DENY);
     assert(policy_eval_line_at("r|23:30|00:00|deny", 0, 0, 1, NULL, NULL, 0) == POLICY_DENY);
@@ -108,6 +123,26 @@ static void test_invalid_new_time_formats_never_activate(void)
         assert(policy_eval_line_at(policy, 9, 30, 1, NULL, NULL, 0) == POLICY_ALLOW);
     }
     assert(policy_eval_line_at("r|X|09:15|deny", 9, 30, 1, NULL, NULL, 0) == POLICY_ALLOW);
+}
+
+static void test_weekday_csv_validation_matches_other_policy_evaluators(void)
+{
+    const char *valid_rule = "r|09:00|18:00|X|X|X|X|X|deny|1,2,3";
+    const char *negated_rule = "r|09:00|18:00|X|X|X|X|X|deny|!1,2,3";
+    const char *time_only_negated = "r|09:00|18:00|X|X|X|X|X|deny|!X";
+    assert(policy_eval_line_at(valid_rule, 10, 0, 1, NULL, NULL, 0) == POLICY_DENY);
+    assert(policy_eval_line_at(negated_rule, 10, 0, 1, NULL, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line_at(time_only_negated, 10, 0, 1, NULL, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line_at(time_only_negated, 19, 0, 1, NULL, NULL, 0) == POLICY_DENY);
+
+    const char *invalid_weekdays[] = {
+        "1,", ",1", "1,,2", "!1,", "!,1", "!1,,2", "1, ,2"
+    };
+    for (size_t i = 0; i < sizeof(invalid_weekdays) / sizeof(invalid_weekdays[0]); i++) {
+        char policy[160];
+        snprintf(policy, sizeof(policy), "r|09:00|18:00|X|X|X|X|X|deny|%s", invalid_weekdays[i]);
+        assert(policy_eval_line_at(policy, 10, 0, 1, NULL, NULL, 0) == POLICY_ALLOW);
+    }
 }
 
 static void test_legacy_hour_and_unrestricted_weekdays_remain_compatible(void)
@@ -178,6 +213,30 @@ static void test_negative_context_conditions(void)
     }
 }
 
+static void test_whole_policy_mismatch_mode(void)
+{
+    Context context = sample_context();
+    const char *rule =
+        "outside|09:00|18:00|AA:BB:CC:DD:EE:FF|X|X|vpn:on|X|deny|false|1,2,3,4,5|mode:mismatch";
+
+    /* The base AND matches during office hours on the office network. */
+    assert(policy_eval_line_at(rule, 10, 0, 1, &context, NULL, 0) == POLICY_ALLOW);
+    /* Any configured predicate failing activates the policy. */
+    assert(policy_eval_line_at(rule, 19, 0, 1, &context, NULL, 0) == POLICY_DENY);
+    assert(policy_eval_line_at(rule, 10, 0, 6, &context, NULL, 0) == POLICY_DENY);
+    snprintf(context.Wifis[0].bssid, sizeof(context.Wifis[0].bssid), "outside-wifi");
+    assert(policy_eval_line_at(rule, 10, 0, 1, &context, NULL, 0) == POLICY_DENY);
+    context = sample_context();
+    context.GW.tun0 = 0;
+    assert(policy_eval_line_at(rule, 10, 0, 1, &context, NULL, 0) == POLICY_DENY);
+
+    /* A global mismatch without an actual condition is never active. */
+    assert(policy_eval_line_at("empty|X|X|X|X|X|X|X|deny|false|mode:mismatch",
+                               10, 0, 1, &context, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line_at("bad|X|X|office,|X|X|X|X|deny|false|mode:mismatch",
+                               10, 0, 1, &context, NULL, 0) == POLICY_ALLOW);
+}
+
 static void test_deny_hide_and_read_only_statuses(void)
 {
     char action[64] = {0};
@@ -230,8 +289,10 @@ int main(void)
     test_overnight_and_multiple_time_ranges();
     test_minute_accurate_and_weekday_schedules();
     test_invalid_new_time_formats_never_activate();
+    test_weekday_csv_validation_matches_other_policy_evaluators();
     test_legacy_hour_and_unrestricted_weekdays_remain_compatible();
     test_negative_context_conditions();
+    test_whole_policy_mismatch_mode();
     test_deny_hide_and_read_only_statuses();
     test_legacy_policy_formats_remain_supported();
     test_show_and_auto_run_are_explicit_allowing_overrides();
