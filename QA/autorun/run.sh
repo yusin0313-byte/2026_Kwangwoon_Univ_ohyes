@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # QA-LEVEL: L3
-# QA-WHAT:  auto_run/auto_close 를 13가지 조건으로 실측 (USB 없이)
+# QA-WHAT:  auto_run/auto_close 를 15가지 조건으로 실측 (USB 없이)
 # QA-NEEDS: X11 + gedit·LibreOffice·Evince
 # QA-RUN:   bash QA/autorun/run.sh
 # QA-COVERS: H5 H6 H7 H9 H10 H11 H12 H13 H14 H15
@@ -9,7 +9,7 @@
 # run.sh — auto_run / auto_close 조합 테스트
 #
 # 무엇을 하나
-#   문맥을 넣었다 뺐다 하면서 파일이 열리고 닫히는지를 13가지 조건으로 확인하고,
+#   문맥을 넣었다 뺐다 하면서 파일이 열리고 닫히는지를 15가지 조건으로 확인하고,
 #   끝나면 리포트를 만든다.  →  QA/.last_autorun.md
 #
 # 하드웨어가 왜 필요 없나
@@ -160,6 +160,8 @@ ROUNDS=(
   "11|clean|-|probe_memo.txt|true|edit|저장 안 한 변경이 있으면"
   "12|clean|-|probe_memo.txt|false|-|auto_close=false 면 안 닫혀야"
   "13|clean|-|probe_memo.txt|true|re|재진입 시 다시 열리나"
+  "14|clean|cold|probe_doc.docx|true|edit|Writer 를 고친 뒤에도 닫히나"
+  "15|clean|cold|probe_slides.pptx|true|edit|Impress 를 고친 뒤에도 닫히나"
 )
 
 # ---------------------------------------------------------------------------
@@ -277,11 +279,25 @@ write_report() {
         r11="$(verdict_of 11 auto_close)"
         if [ "$r11" = "FAIL" ]; then
             n_concl=$((n_concl+1))
-            echo "- 11번 실패 = **저장 안 한 변경이 있으면 창이 안 닫힌다.** 다른 회차의 PASS 는"
-            echo "  \"문서를 안 건드렸을 때\" 라는 조건이 붙은 PASS 다."
+            echo "- 11번 실패 = **저장 안 한 변경이 있으면 창이 안 닫힌다**(gedit). UNO 가 없는"
+            echo "  프로그램의 PASS 는 \"문서를 안 건드렸을 때\" 라는 조건이 붙은 PASS 다."
         elif [ "$r11" = "PASS" ]; then
             n_concl=$((n_concl+1))
             echo "- 11번 통과 = 저장 안 한 변경이 있어도 닫힌다."
+        fi
+
+        # 14·15 는 UNO 의 저장 후 닫기 — 이 기능을 넣은 이유 자체다.
+        local r14 r15
+        r14="$(verdict_of 14 auto_close)"
+        r15="$(verdict_of 15 auto_close)"
+        if [ "$r14" = "PASS" ] && [ "$r15" = "PASS" ]; then
+            n_concl=$((n_concl+1))
+            echo "- 14·15 통과 = **고친 \`.docx\`/\`.pptx\` 도 저장 후 조용히 닫힌다.**"
+            echo "  UNO 경로가 의도대로 동작한다는 뜻이다."
+        elif [ "$r14" = "FAIL" ] || [ "$r15" = "FAIL" ]; then
+            n_concl=$((n_concl+1))
+            echo "- 14 또는 15 실패 = **UNO 의 저장 후 닫기가 안 먹었다.** 리스너가 없었는지"
+            echo "  (\`[auto_save]\` 줄 유무), \`read_only\` 가 걸려 \`store()\` 가 막혔는지 확인해라."
         fi
 
         # 창 지목이 어떻게 실패하는가 — 비고에 남은 문구를 모아 유형별로 센다.
@@ -690,8 +706,8 @@ for cmd in wmctrl setfattr getfattr python3 xdg-open curl; do
 done
 ok "필수 명령 확인"
 
-# 11번(저장 안 한 변경)은 창에 글자를 넣어야 한다.
-# 11번을 안 돌리는 실행에서는 이 얘기를 꺼내지 않는다 — 돌리지도 않은 회차가
+# edit 회차(11·14·15)는 창에 글자를 넣어야 한다.
+# 그 회차를 안 돌리는 실행에서는 이 얘기를 꺼내지 않는다 — 돌리지도 않은 회차가
 # 환경 메모에 뜨면 리포트를 읽는 사람이 헷갈린다.
 round_selected() {
     local want="$1" r
@@ -701,12 +717,22 @@ round_selected() {
     return 1
 }
 
+# edit 회차가 하나라도 선택됐나. 번호를 박아 두면 회차를 늘릴 때마다 낡는다.
+edit_rounds_selected() {
+    local r _n _a1 _a2 _f _o variant _d
+    for r in "${SELECTED[@]}"; do
+        IFS='|' read -r _n _a1 _a2 _f _o variant _d <<< "$r"
+        [ "$variant" = "edit" ] && return 0
+    done
+    return 1
+}
+
 if command -v xdotool >/dev/null 2>&1; then
     HAS_XDOTOOL=1
-    round_selected 11 && ok "xdotool 있음 — 11번(저장 안 한 변경) 실행 가능"
-elif round_selected 11; then
-    warn "xdotool 이 없다 — 11번은 SKIP 한다 (sudo apt install xdotool)"
-    ENV_NOTES+=("\`xdotool\` 이 없어 11번(저장 안 한 변경)을 건너뛰었다")
+    edit_rounds_selected && ok "xdotool 있음 — 저장 안 한 변경(11·14·15) 실행 가능"
+elif edit_rounds_selected; then
+    warn "xdotool 이 없다 — 11·14·15 는 SKIP 한다 (sudo apt install xdotool)"
+    ENV_NOTES+=("\`xdotool\` 이 없어 저장 안 한 변경 회차(11·14·15)를 건너뛰었다")
 fi
 
 # aggregator 와 fake_context 는 둘 다 공유 메모리 writer 다.
@@ -1074,14 +1100,29 @@ run_round() {
     # 누가 열었는지 안 따진다 — 사용자가 미리 연 창도 닫혀야 한다(2026-08-20 결정).
     local before_close; before_close="$(find_target_windows "$f_open" "$file")"
 
-    # --- 11번: 창 내용을 고친다 (저장하지 않는다) --------------------------
+    # --- edit 회차(11·14·15): 창 내용을 고친다 (저장하지 않는다) -----------
     if [ "$variant" = "edit" ] && [ -n "$before_close" ]; then
         local edit_wid; edit_wid="$(printf '%s' "$before_close" | head -1)"
         dim "창에 글자를 넣는다 (저장하지 않음)"
         wmctrl -ia "$edit_wid" 2>/dev/null
         sleep 2
+
+        # Impress 는 슬라이드 뷰에서 그냥 타이핑하면 어디에도 안 들어간다.
+        # Tab 으로 첫 개체를 고르고 F2 로 텍스트 편집에 들어가야 한다.
+        # (gedit·Writer 는 커서가 이미 본문에 있어 그럴 필요가 없다)
+        if [ "${file##*.}" = "pptx" ]; then
+            xdotool key --clearmodifiers Escape 2>/dev/null
+            xdotool key --clearmodifiers Tab 2>/dev/null
+            sleep 1
+            xdotool key --clearmodifiers F2 2>/dev/null
+            sleep 1
+        fi
+
         xdotool type --delay 40 "DIRTY" 2>/dev/null
         sleep 2
+
+        # 편집 모드에서 빠져나온다 — 수정된 상태 자체는 그대로 남는다.
+        [ "${file##*.}" = "pptx" ] && xdotool key --clearmodifiers Escape 2>/dev/null
         ok "수정됨 — 이제 닫으려 하면 저장 여부를 물을 것이다"
     fi
 
@@ -1193,9 +1234,28 @@ run_round() {
         note="${note:+$note / }무관한 창 ${n_coll}개가 죽었다"
     fi
 
+    # --- edit + LibreOffice: 정말 "수정된 상태" 로 닫혔나 -------------------
+    #
+    # 타이핑이 창에 안 들어갔으면 문서는 깨끗한 채로 닫힌다. 그건 이 회차가
+    # 보려던 것이 아닌데 화면에는 PASS 로 보인다. `external_app` 이 남기는
+    # `[auto_save]` 줄로 실제 저장 여부를 확인해 그 PASS 를 걸러낸다.
+    if [ "$variant" = "edit" ] && [[ "$file" == *.docx || "$file" == *.pptx ]]; then
+        if tail -n "+$log_start" "$EXT_LOG" | grep -q '\[auto_save\] saved:'; then
+            ok "UNO 가 저장 후 닫았다 — 이 회차가 보려던 경로다"
+        elif tail -n "+$log_start" "$EXT_LOG" | grep -q '\[auto_save\] no changes:'; then
+            warn "문서가 수정되지 않았다 — 타이핑이 안 들어갔다. 이 회차의 판정은 무효다"
+            v_close="SKIP"
+            note="${note:+$note / }수정 주입 실패(no changes) — 판정 무효"
+            ENV_NOTES+=("회차 $n — 타이핑이 창에 안 들어가 \`no changes\` 로 닫혔다. 판정 무효")
+        else
+            warn "[auto_save] 줄이 없다 — UNO 경로를 안 탔다 (리스너가 없었나)"
+            note="${note:+$note / }UNO 경로 미진입"
+        fi
+    fi
+
     # --- 근거 로그 ---------------------------------------------------------
     local logs
-    logs="$(tail -n "+$log_start" "$EXT_LOG" | grep -E '\[auto_run|\[auto_close' || true)"
+    logs="$(tail -n "+$log_start" "$EXT_LOG" | grep -E '\[auto_run|\[auto_close|\[auto_save' || true)"
     if [ -n "$logs" ]; then
         echo ""
         dim "external_app 로그"

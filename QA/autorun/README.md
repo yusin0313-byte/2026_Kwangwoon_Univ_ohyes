@@ -13,7 +13,7 @@ USB·WiFi 동글 없이 돈다.
 ```bash
 bash QA/autorun/fixtures.sh          # 시험 문서 만들기 (한 번만)
 bash QA/autorun/run.sh --only 1      # 1번 회차만 — 처음엔 이것부터
-bash QA/autorun/run.sh               # 전 회차 (13회, 30~40분)
+bash QA/autorun/run.sh               # 전 회차 (15회, 35~45분)
 ```
 
 결과는 `QA/.last_autorun.md` 에 나온다. 직전 것은 `.md.1` 로 밀린다.
@@ -21,7 +21,7 @@ bash QA/autorun/run.sh               # 전 회차 (13회, 30~40분)
 | 파일 | 역할 |
 |---|---|
 | `fixtures.sh` | 진짜 docx/pptx/pdf/txt 시험 문서 생성. 이름·내용 전부 ASCII |
-| `run.sh` | 13회차 실행 + 리포트 생성 |
+| `run.sh` | 15회차 실행 + 리포트 생성 |
 
 ## 왜 하드웨어가 필요 없나
 
@@ -65,6 +65,8 @@ bash QA/autorun/run.sh               # 전 회차 (13회, 30~40분)
 | 11 | clean / - / txt, 수정 후 저장 안 함 | 저장 대화상자에 막히나 |
 | 12 | clean / - / txt, `auto_close=false` | **안 닫히는 게 맞다** |
 | 13 | clean / - / txt, 재진입 | 두 번째에도 열리나 |
+| 14 | clean / cold / docx, 수정 후 저장 안 함 | **UNO 가 저장하고 닫나** (11번의 LibreOffice 판) |
+| 15 | clean / cold / pptx, 수정 후 저장 안 함 | Impress 도 마찬가지인가 |
 
 **3번 실패 + 10번 통과 = 원인은 4초 타임아웃.** 리포트가 이 결론을 자동으로 뽑는다.
 
@@ -114,7 +116,9 @@ bash QA/autorun/run.sh               # 전 회차 (13회, 30~40분)
   사용자가 열어둔 문서도 같이 죽는다. 시작 전에 한 번 물어본다(`--yes` 로 생략)
 - **돌아가는 동안 다른 창을 열거나 닫지 마라.** 제목 필터로 상당 부분 걸러지지만
   완전하지는 않다
-- 11번은 `xdotool` 이 필요하다. 없으면 그 회차만 SKIP 하고 리포트에 이유를 남긴다
+- 11·14·15 번은 `xdotool` 이 필요하다. 없으면 그 회차만 SKIP 하고 리포트에 이유를 남긴다.
+  14·15 는 타이핑이 창에 안 들어갔을 수 있으므로 `[auto_save] saved:` 로그로 한 번 더
+  확인한다 — `no changes` 면 **PASS 로 보여도 판정을 SKIP 으로 내린다**
 - 픽스처 폴더 이름은 **점으로 시작하면 안 된다.** `external_app.py:68` 이 숨김
   디렉터리를 통째로 건너뛴다 (2026-08-20 에 실제로 겪었다)
 

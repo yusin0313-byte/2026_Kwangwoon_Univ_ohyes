@@ -135,7 +135,7 @@ make qa            # 빌드 + 단위 테스트 + e2e 시나리오 → QA/.last_r
 make qa-e2e        # e2e 만
 make qa-list       # 테스트 대상 커버리지 요약
 make qa-manual     # 수동 QA 진행 도우미(대화형) → QA/.last_manual_report.md
-make qa-autorun    # auto_run/auto_close 13조건(X11 필요) → QA/.last_autorun.md
+make qa-autorun    # auto_run/auto_close 15조건(X11 필요) → QA/.last_autorun.md
 bash QA/e2e/02_wifi_deny_hide.sh --only 3    # 케이스 하나만 재현
 bash QA/manual_qa.sh --from 5                # 수동 QA 를 §5 부터
 bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스트(X11 필요)
@@ -143,12 +143,12 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
 
 | 파일 | 역할 |
 |---|---|
-| `QA/테스트_매트릭스.md` | 모듈·기능 107개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/테스트_매트릭스.md` | 모듈·기능 109개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
 | `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
 | `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다 |
 | `QA/tools/qa_lib.sh` | e2e 공통 함수(마운트·assert·집계) |
-| `QA/autorun/` | `auto_run`/`auto_close` 를 **USB 없이** 13가지 조건으로 검증 → `QA/.last_autorun.md` |
+| `QA/autorun/` | `auto_run`/`auto_close` 를 **USB 없이** 15가지 조건으로 검증 → `QA/.last_autorun.md` |
 | `QA/e2e/01~07_*.sh` | 시나리오별 자동 검증 |
 
 주의사항:
@@ -344,6 +344,18 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
   뒤에는 반환값이 아니라 **창이 실제로 사라졌는지**를 다시 조회해 판정한다(저장 대화상자에 막히면
   `닫히지 않았다` 로그). **`pkill -f` 폴백은 없다** — LibreOffice 는 문서 여러 개를 한 프로세스가
   들고 있어 사용자 문서까지 죽는다.
+  **`.pptx`/`.docx` 는 `wmctrl` 이 아니라 UNO 로 저장 후 닫는다**(2026-08-25 확인 —
+  `save_and_close_libreoffice_document()`. 수정된 문서를 `wmctrl` 로 닫으면 저장 대화상자에
+  막혀 안 닫히므로, `store()` 로 "수정됨" 상태를 없앤 뒤 `doc.close()` 한다. 실패하면 위
+  `wmctrl` 경로로 폴백하므로 UNO 가 없어도 동작은 한다). 붙으려면 LibreOffice 가
+  `--accept=socket,host=127.0.0.1,port=2002;urp;` 로 떠 있어야 해서 `main()` 이 시작할 때
+  `start_uno_listener()` 로 선점해 두고(`--headless` 는 쓰면 안 된다 — 그 인스턴스에 붙은
+  문서는 창이 안 뜬다), 닫기 직전 `ensure_uno_listener()` 가 포트에 붙어 보고 죽었으면
+  다시 띄운다. `import uno` 는 **함수 안에서** 한다 — `python3-uno` 가 없는 PC 에서
+  최상단 import 는 모듈 전체를 죽여 `auto_run` 과 팝업까지 못 쓰게 만든다.
+  한계: 사용자가 LibreOffice 를 **먼저** 열어 두면 단일 인스턴스라 리스너가 안 붙고,
+  `read_only` 가 같이 걸린 파일은 `store()` 를 데몬이 막아 대화상자가 다시 뜬다.
+  UNO 호출에는 타임아웃이 없다.
   **재스캔은 점(`.`)으로 시작하는 디렉터리를 통째로 건너뛴다**(`refresh_registry()`의
   `dirs[:] = [d for d in dirs if not d.startswith('.')]`). 숨김 폴더 안의 파일에 `auto_run`을
   걸면 조용히 무시된다 — QA 픽스처를 `.qa_*` 같은 이름으로 만들면 결함으로 오인하게 된다

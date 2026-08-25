@@ -1,4 +1,3 @@
-import uno
 import socket
 import os
 import threading
@@ -268,6 +267,50 @@ def open_auto_run_session(file_path, track_window=False):
         "file_path": file_path,
     }
 
+UNO_PORT = 2002
+
+
+def start_uno_listener():
+    """LibreOffice 를 UNO 리스너로 띄운다.
+
+    LibreOffice 는 단일 인스턴스라, 먼저 리스너를 열어 두면 이후 `xdg-open` 으로
+    연 문서도 같은 인스턴스에 들어와 UNO 로 잡힌다.
+    `--headless` 를 쓰면 안 된다 — 그 인스턴스에 붙은 문서는 창이 안 뜬다.
+    `--nodefault` 는 리스너만 열고 Start Center 를 띄우지 않는다.
+    """
+    if not shutil.which("soffice"):
+        return
+
+    subprocess.Popen(
+        ["soffice",
+         f"--accept=socket,host=127.0.0.1,port={UNO_PORT};urp;",
+         "--norestore", "--nologo", "--nodefault"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def ensure_uno_listener(port=UNO_PORT):
+    """리스너가 살아 있으면 그대로, 죽었으면 다시 띄운다.
+
+    마지막 문서를 `doc.close()` 로 닫으면 soffice 가 같이 종료되면서 리스너도
+    사라진다. 프로세스 목록을 뒤지는 대신 포트에 직접 붙어 확인한다 —
+    soffice 가 살아 있어도 리스너가 없는 경우까지 걸러내기 때문이다.
+    """
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(0.3)
+
+    try:
+        probe.connect(("127.0.0.1", port))
+        return True                 # 살아 있다
+    except OSError:
+        start_uno_listener()
+        time.sleep(2)               # 기동 대기
+        return False
+    finally:
+        probe.close()
+
+
 def save_and_close_libreoffice_document(file_path):
     lower_path = file_path.lower()
 
@@ -286,6 +329,13 @@ def save_and_close_libreoffice_document(file_path):
         pass
 
     try:
+        # UNO 는 시스템 패키지(python3-uno)라 없는 PC 도 있다. 최상단에서 import 하면
+        # 모듈 전체가 ImportError 로 죽어 auto_run 과 팝업까지 못 쓰게 된다.
+        import uno
+
+        # 리스너가 죽어 있으면 여기서 되살린다.
+        ensure_uno_listener()
+
         local_ctx = uno.getComponentContext()
 
         resolver = local_ctx.ServiceManager.createInstanceWithContext(
@@ -415,15 +465,15 @@ def close_auto_run_process(registry_obj, registry_key):
     # ↓ 여기부터 원래 있던 종료 로직
     if isinstance(session, dict):
         process = session.get("launcher_process")
-        window_id = session.get("window_id")
     else:
         process = session
-        window_id = None
 
-    window_closed = False
-    if window_id and shutil.which("wmctrl"):
-        result = subprocess.run(
-            ["wmctrl", "-ic", window_id],
+    # 열 때 잡아둔 창 ID 는 믿을 수 없다(로고 창·창 재사용).
+    # 닫을 때 파일명으로 창을 다시 찾는다.
+    targets = find_windows_for_file(file_path)
+    for window in targets:
+        subprocess.run(
+            ["wmctrl", "-ic", window["window_id"]],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -596,7 +646,12 @@ def context_monitor_thread(registry_obj):
                     print(f"[auto_run failed] {file_path}: {e}")
             elif not is_active_context and registry_key in registry_obj.triggered:
                 if policy.get("auto_close"):
-                    close_auto_run_process(registry_obj, registry_key)
+                    # 닫기가 실패해도 감시 스레드는 계속 돌아야 한다 —
+                    # 여기서 예외가 새면 auto_run 까지 같이 멈춘다.
+                    try:
+                        close_auto_run_process(registry_obj, registry_key)
+                    except Exception as e:
+                        print(f"[auto_close failed] {file_path}: {e}")
                 registry_obj.triggered.remove(registry_key)
                 print(f"[auto_run reset] {file_path}")
 
@@ -659,6 +714,11 @@ def show_popup(opcode, target_path):
 # ====================================================================
 def main():
     tk = load_tkinter()
+
+    # 사용자가 LibreOffice 를 먼저 열어 버리면(단일 인스턴스) 그 뒤로는 리스너를
+    # 붙일 수 없다. 그래서 시작할 때 선점해 둔다.
+    start_uno_listener()
+
     registry = ContextRegistry(MOUNT_POINT)
     registry.build_initial_registry()
 
