@@ -348,7 +348,7 @@ def legacy_context_monitor_thread(registry_obj):
     """지정된 주기마다 조건이 맞으면 파일을 자동 실행"""
     while True:
         current_hour = datetime.now().hour
-        
+
         for registry_key, policy in registry_obj.registry.items():
             file_path = policy["file_path"]
             is_active_context = False
@@ -373,7 +373,7 @@ def legacy_context_monitor_thread(registry_obj):
                     registry_obj.triggered.add(registry_key)
                 except Exception as e:
                     print(f"[실행 실패] {file_path} : {e}")
-                    
+
             # 조건 이탈 시 상태 초기화
             elif not is_active_context and file_path in registry_obj.triggered:
                 if policy.get("auto_close"):
@@ -433,7 +433,7 @@ def udp_server_thread():
             data, _ = server.recvfrom(2048)
             decoded_data = data.decode('utf-8', errors='ignore').strip('\x00')
             parts = [p for p in decoded_data.split('\x00') if p.strip()]
-            
+
             if len(parts) >= 2:
                 opcode, target_path = parts[0].strip(), parts[1].strip()
                 print(f"[수신 정상] OP: {opcode} | PATH: {target_path}")
@@ -454,23 +454,22 @@ def check_queue(root):
 def show_popup(opcode, target_path):
     """안전한 기본 렌더링 팝업창"""
     os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1' # X11 하드웨어 가속 충돌 방지
-    
-    valid_actions = ["DENY", "hide", "read_only"] 
+
+    valid_actions = ["DENY", "hide", "read_only"]
     if not any(action in opcode for action in valid_actions): return
 
     tk = load_tkinter()
     popup = tk.Toplevel()
     popup.title("CAAFS Security")
     popup.geometry("450x150")
-    popup.attributes('-topmost', True) 
-    
+    popup.attributes('-topmost', True)
+
     # 💥 [안전 패치] 이모지 제외, font 속성 완전 제거하여 Render 에러 차단
     lbl_title = tk.Label(popup, text="ACCESS DENIED", fg="red")
     lbl_title.pack(pady=10)
-    
+
     lbl_info = tk.Label(popup, text=f"[발동된 정책] {opcode}\n[타겟 경로] {target_path}")
     lbl_info.pack(pady=5)
-    
     btn_ok = tk.Button(popup, text="확인 (닫기)", command=popup.destroy, width=15)
     btn_ok.pack(pady=10)
 

@@ -1,4 +1,5 @@
 .venv/
+src/backend/venv/
 __pycache__/
 node_modules/
 src/frontend/dist/
@@ -7,6 +8,7 @@ src/frontend/dist/
 caafs_daemon
 context_aggregator
 fuse_caafs
+fuse_10second_blink/fuse10second
 gateway_detector
 process_detector
 

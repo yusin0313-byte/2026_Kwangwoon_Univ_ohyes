@@ -14,7 +14,6 @@
 
 #include "caafs_socket.h"
 #include "caafs_struct.h"
-#include "detector_utils.h"
 
 #define MAX_DEVICE 256
 
@@ -58,8 +57,8 @@ static int send_top20(void)
     DGRAM_Event dgram;
     memset(&dgram, 0, sizeof(dgram));
     dgram.type = BT;
-    dgram.timestamp = time(NULL); /*이 스캔 결과를 보내는 시각*/
-    memcpy(&dgram.data,table,sizeof(BTDevice)*MAX_BT_DEVICE); /*목록에서 MAX_BT_DEVICE 개 복사해감*/
+    dgram.timestamp = time(NULL);
+    memcpy(dgram.data.bt, table, sizeof(BTDevice) * MAX_BT_DEVICE);
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
         (struct sockaddr *)&addr, sizeof(addr));
@@ -98,8 +97,8 @@ static int send_connected(void)
     DGRAM_Event dgram;
     memset(&dgram, 0, sizeof(dgram));
     dgram.type = CONNECTED_BT;
-    dgram.timestamp = time(NULL); /*이 연결 목록을 보내는 시각*/
-    memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice)*MAX_CONNECTED_BT);
+    dgram.timestamp = time(NULL);
+    memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice) * MAX_CONNECTED_BT);
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
         (struct sockaddr *)&addr, sizeof(addr));
@@ -155,7 +154,9 @@ static void remove_device(const gchar *mac)
 
 static int compare_rssi(const void *a, const void *b)
 {
-    return detector_compare_bt_rssi(a, b);
+    const BTDevice *da = (const BTDevice *)a;
+    const BTDevice *db = (const BTDevice *)b;
+    return db->rssi - da->rssi;
 }
 
 static gboolean on_timer(gpointer user_data)
@@ -214,7 +215,17 @@ static gboolean on_timer(gpointer user_data)
 
 static void extract_mac(const gchar *object_path, gchar *mac, gsize mac_size)
 {
-    detector_extract_bluez_mac(object_path, mac, mac_size);
+    const gchar *dev = strrchr(object_path, '/');
+    if (!dev || strncmp(dev + 1, "dev_", 4) != 0) {
+        snprintf(mac, mac_size, "unknown");
+        return;
+    }
+
+    const gchar *p = dev + 5;
+    snprintf(mac, mac_size,
+        "%c%c:%c%c:%c%c:%c%c:%c%c:%c%c",
+        p[0], p[1], p[3], p[4], p[6], p[7],
+        p[9], p[10], p[12], p[13], p[15], p[16]);
 }
 
 static void copy_device_name(GVariant *device, char *name, size_t name_size)
