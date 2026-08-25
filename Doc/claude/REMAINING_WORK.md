@@ -378,7 +378,8 @@ E-1·E-2·E-3 모두 처리했다. 아래는 무엇을 왜 고쳤는지의 기�
 > | P1 | 복수 정책 충돌 | 첫 비허용 평가 결과 즉시 반환 (변경 없음) | ... |
 
 실제 코드는 이미 **위험도 순위 방식**으로 개선돼 있다. `evaluate_policy_node()`가
-`policy_severity()`로 순위를 매겨 가장 높은 것을 고른다(`src/fuse_passthrough.c:346`, `418-461`).
+`policy_severity()`로 순위를 매겨 가장 높은 것을 고른다(`src/fuse_passthrough.c:444`, `477-607`
+— 2026-08-25 확인, 팀원 코드 이식으로 줄번호가 밀렸다).
 
 **조치**: 239행 체크박스와 253행 표를 모두 "해결됨"으로 갱신하고 근거 라인을 달았다. 같은 문서
 243행의 `legacy_context_monitor_thread` 라인 참조도 실제와 어긋나 있어 함께 고쳤다
@@ -431,9 +432,9 @@ CLAUDE.md의 나머지(테스트 섹션, 정책 포맷 9/10필드, FUSE 평가 �
 
 | 설계 항목 | 구현 위치 |
 |---|---|
-| 같은 노드 내 위험도 순위 (`show` 4 > `deny` 3 > `read_only` 2 > `auto_run` 1) | `fuse_passthrough.c:346` `policy_severity()` |
-| 노드 하나의 여러 정책 줄 평가 | `fuse_passthrough.c:376` `evaluate_policy_node()` |
-| 부모 → 루트 상속 탐색 | `fuse_passthrough.c:482` `resolve_policy()` |
+| 같은 노드 내 위험도 순위 (2026-08-25 확인 — `show` 5 > `deny+hide` 4 > `deny` 3 > `read_only` 2 > `auto_run` 1. hide 분리는 결함 F-3 수정분이라 설계 문서보다 한 단계 많다) | `fuse_passthrough.c:444` `policy_severity()` |
+| 노드 하나의 여러 정책 줄 평가 | `fuse_passthrough.c:477` `evaluate_policy_node()` |
+| 부모 → 루트 상속 탐색 | `fuse_passthrough.c:609` `resolve_policy()` |
 | 상태 코드 확장 (`SHOW`=5, `AUTO_RUN`=6) | `include/policy_eval.h:8` `enum PolicyStatus` |
 | 폴더 자신의 hide는 폴더를 숨기지 않고 자식에 상속 | `fuse_passthrough.c:829` |
 | 조건 6종 AND 평가 (시간/WiFi/BT/process/network/device) | `src/policy_eval.c:170` `policy_eval_line()` |

@@ -6,6 +6,10 @@
 > 원칙: 코드로 확인된 사실과 추가 확인이 필요한 내용을 분리한다.
 > 체크리스트별 완료 현황과 발표용 요약은 `docs/FUSE_CHECKLIST_COMPLETION.md`를 함께 참고한다.
 >
+> **2026-08-25 — `src/fuse_passthrough.c` 의 라인 참조는 전부 낡았다.** 그 파일이 1573 → 1822 줄로
+> 커졌다(2026-08-24 팀원 코드 이식). 이 문서는 액션·WEB UI 흐름을 읽는 용도로만 쓰고,
+> **현재 집행 동작은 `CLAUDE.md` 와 `Doc/claude/FUSE_정책_로직_검증.md` 를 정본으로 본다.**
+>
 > **갱신 요약**: 2026-07-20 시점에 이 문서가 P0 결함으로 지적했던 두 가지 — ① 최신 9/10필드 `auto_run` 정책과 `external_app.py` 파서의 필드 위치 불일치, ② 자동실행 감시 루프가 시간 문맥만 평가하던 문제 — 는 `b4f05fc`(`Evaluate auto-run policies against all contexts`)와 `4530a4d`(`Track auto-run windows for targeted close`) 커밋에서 수정되었다. 관련 단위 테스트도 15개 → 20개로 늘었고 전부 통과한다(`python -m unittest discover -s tests -v`). `src/backend/api_server.py`, `src/context_aggregator.c`, `include/caafs_struct.h`, `tests/test_api_server.py`, `policy-manager/Policy_CLI/cli_configurator.py`는 이 기간 변경되지 않았으므로 해당 파일의 라인 참조는 원문 그대로 유효하다.
 
 ## 1. 요약 결론
@@ -90,7 +94,9 @@ WEB UI의 선택 목록은 `deny`, `read_only`, `auto_run`, `show`다 (`src/fron
 
 - 문맥이 일치하면 평가 결과 3을 반환한다 (`src/fuse_passthrough.c:408-410`).
 - 읽기 전용 플래그가 아닌 `open` 요청을 거부하고, `write`에서도 거부한다 (`src/fuse_passthrough.c:674-682`, `709-717`).
-- 읽기 경로 자체는 통과한다 (`src/fuse_passthrough.c:684-693`, `caf_read`는 `695-707`).
+- 읽기 경로 자체는 통과한다 — **`read_only` 한정이다.** (2026-08-25 확인 — `caf_read`(`:1299`)에는
+  이제 `deny` 게이트가 있어 **`deny` 면 이미 열어 둔 파일도 읽기가 `-EACCES` 로 막힌다.**
+  `read_only` 는 그대로 읽힌다)
 
 #### `auto_run`
 

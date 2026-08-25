@@ -143,7 +143,7 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
 
 | 파일 | 역할 |
 |---|---|
-| `QA/테스트_매트릭스.md` | 모듈·기능 106개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/테스트_매트릭스.md` | 모듈·기능 107개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
 | `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
 | `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다 |
@@ -157,8 +157,10 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
   writer라 서로 덮어쓴다. `run_qa.sh`가 사전 점검에서 막는다.
 - e2e는 `sudo` 없이 데몬을 띄운다(사용자 권한이면 `allow_other`가 불필요). 마운트 지점은
   `mktemp -d`, 백업은 `/tmp/fuse_root/.qa_<PID>/` 하위만 쓰고 `trap`으로 항상 정리한다.
-- 알려진 결함(F-1 등)은 `qa_known_fail` 래퍼로 감싸 **KNOWN-FAIL로 집계**한다. 종료 코드에
+- 알려진 결함은 `qa_known_fail` 래퍼로 감싸 **KNOWN-FAIL로 집계**한다. 종료 코드에
   영향을 주지 않으며, 누가 고치면 `★ FIXED`로 알려준다. **`FAIL 0`이면 통과다.**
+  (2026-08-25 확인 — e2e `07` 케이스 6의 `F-1`은 이미 고쳐졌다. **다음 `make qa`에서
+  `★ FIXED`로 뜰 것이므로 그때 래퍼를 벗기면 된다.**)
 
 ## 전체 스택 실행
 
@@ -221,10 +223,16 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   호출될 때마다 대상 파일의 `user.cafs.policy` xattr을 읽어 현재 공유 메모리 문맥과 대조 평가한다.
   평가는 두 단계다:
   - `evaluate_policy_node()` — 한 노드(파일/폴더)에 등록된 여러 정책 줄을 평가하고
-    `policy_severity()` 순위(`show` 4 > `deny`/`hide` 3 > `read_only` 2 > `auto_run` 1)로 하나를 고른다.
+    `policy_severity()` 순위(`show` 5 > `deny+hide`/legacy `hide` 4 > `deny` 3 > `read_only` 2 >
+    `auto_run` 1)로 하나를 고른다(`fuse_passthrough.c:444`). 정책 xattr 은 크기를 조회해
+    `malloc` 하므로 **길이 상한이 없고**, 읽기에 실패하면 `POLICY_DENY`(fail-close)다.
+    문맥은 `shm_snapshot()`으로 **노드당 한 번만** 세마포어 안에서 복사해 모든 줄이 같은
+    문맥으로 판정된다. **`api_server.py`의 미리보기(`_policy_severity()`)는 아직 hide를
+    구분하지 않아** `deny` vs `deny+hide`가 같이 걸리면 화면 표시가 데몬 판정과 갈릴 수 있다
+    (결함 F-13, 차단 여부는 동일).
   - `resolve_policy()` — 대상 경로 → 부모 → 루트 순으로 올라가며 가장 가까운 유효 정책을 찾는다
     (폴더 정책 상속). **`POLICY_ALLOW`가 아닌 상태를 처음 만난 노드에서 즉시 멈춘다**
-    (`fuse_passthrough.c:585`). `show`와 `auto_run`도 `ALLOW`가 아니므로 **자식의 그 한 줄이
+    (`fuse_passthrough.c:635`). `show`와 `auto_run`도 `ALLOW`가 아니므로 **자식의 그 한 줄이
     조상 탐색을 끊는다 — 부모의 `deny`/`read_only`를 아예 안 본다.**
     이는 **의도된 설계**다(`PolicyPriorityDesign.md` 규칙 4: "자기 자신에게 매치되는
     `auto_run` 줄이 있으면 … 조상 탐색을 멈춘다"). 그래야 막아둔 폴더 안의 파일을
@@ -234,7 +242,24 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
 
   결과 코드는 `include/policy_eval.h`의 `enum PolicyStatus`다: `POLICY_ALLOW`(0), `POLICY_HIDE`(1),
   `POLICY_DENY`(2), `POLICY_READ_ONLY`(3), `POLICY_DENY_HIDE`(4), `POLICY_SHOW`(5),
-  `POLICY_AUTO_RUN`(6). 거부되거나 읽기 전용 제한에 걸린 접근은 Unix 데이터그램 소켓(`EXT_SOCK_PATH`, `/tmp/caafs_ext_sock`)을 통해
+  `POLICY_AUTO_RUN`(6).
+
+  게이트가 걸린 콜백은 `open`/`read`/`write`/`truncate`/`create`/`unlink`/`rename`/`mkdir`/
+  `rmdir`/`chmod`/`readdir`(hide)/`getattr`·`opendir`(hide 계열만 `-ENOENT`)/`setxattr`·
+  `removexattr`/`copy_file_range`다. 이 중 셋은 성격이 다르다:
+  - **`read`**(`:1299`) — 이미 열어 둔 파일도 문맥이 바뀌면 여기서 막힌다. 매 read마다
+    조상까지 xattr을 훑지 않도록 `read_policy_status()`(`:1273`)가 `(문맥 세대, 경로) → 판정`을
+    `__thread` 1엔트리로 캐시하고, `ctx_watch()`가 변화를 감지하면 `ctx_generation`을 올려
+    무효화한다. 폴링이 0.2초이므로 **반영 지연은 최대 0.2초**.
+  - **`setxattr`/`removexattr`**(`:1549`, `:1637`) — `user.cafs.policy`는 문맥과 무관하게
+    무조건 `-EACCES`다. **마운트를 통해서는 정책을 못 바꾼다**(`api_server.py`는 백업 경로로
+    직접 쓰므로 영향 없음). 다른 이름의 xattr은 일반 수정 정책 판정을 거친다.
+  - **`copy_file_range`**(`:1677`) — 원본·사본 양쪽을 판정한 뒤 커널 복사를 돌리고,
+    첫 조각(`off_out == 0`)에서 **원본의 정책 xattr을 사본에 승계한다.** 핸들러가 없으면
+    커널이 read/write로 폴백하지만, 구현한 이상 여기서 직접 판정해야 우회가 안 생긴다.
+    이 때문에 `cp`가 커널에서 이 경로로 내려가면 **사본에도 정책이 따라붙는다.**
+
+  거부되거나 읽기 전용 제한에 걸린 접근은 Unix 데이터그램 소켓(`EXT_SOCK_PATH`, `/tmp/caafs_ext_sock`)을 통해
   `src/external_app.py`로도 전달되어 데스크톱 팝업을 띄우며, 공유 메모리 문맥이 바뀔 때마다
   `/tmp/caafs.sock`으로 `"r"` 데이터그램을 보내 `caafs_refresh.py`(Nautilus 확장)가 파일 관리자 창을
   자동 새로고침하게 만든다. 문맥 감시(`ctx_watch()`)는 0.2초마다 돌지만 **새로고침 신호는
