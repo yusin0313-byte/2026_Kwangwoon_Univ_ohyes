@@ -1,3 +1,4 @@
+import uno
 import socket
 import os
 import threading
@@ -239,11 +240,151 @@ def open_auto_run_session(file_path, track_window=False):
         "file_path": file_path,
     }
 
+def save_and_close_libreoffice_document(file_path):
+    lower_path = file_path.lower()
+
+    if not (lower_path.endswith(".pptx") or lower_path.endswith(".docx")):
+        return False
+
+    # LibreOffice 저장 중 xattr가 사라질 수 있으므로 정책 임시 백업
+    policy_xattr = None
+
+    try:
+        policy_xattr = os.getxattr(
+            file_path,
+            "user.cafs.policy"
+        )
+    except OSError:
+        pass
+
+    try:
+        local_ctx = uno.getComponentContext()
+
+        resolver = local_ctx.ServiceManager.createInstanceWithContext(
+            "com.sun.star.bridge.UnoUrlResolver",
+            local_ctx
+        )
+
+        ctx = resolver.resolve(
+            "uno:socket,host=127.0.0.1,port=2002;"
+            "urp;StarOffice.ComponentContext"
+        )
+
+        desktop = ctx.ServiceManager.createInstanceWithContext(
+            "com.sun.star.frame.Desktop",
+            ctx
+        )
+
+        components = desktop.getComponents()
+        enum = components.createEnumeration()
+
+        target_path = os.path.realpath(file_path)
+
+        while enum.hasMoreElements():
+            doc = enum.nextElement()
+
+            try:
+                doc_url = doc.getURL()
+
+                if not doc_url.startswith("file://"):
+                    continue
+
+                doc_path = uno.fileUrlToSystemPath(doc_url)
+                doc_path = os.path.realpath(doc_path)
+
+                if doc_path != target_path:
+                    continue
+
+                # 수정된 경우 자동 저장
+                if doc.isModified():
+                    print(f"[auto_save] saving: {file_path}")
+
+                    doc.store()
+
+                    print(f"[auto_save] saved: {file_path}")
+                    print(
+                        f"[auto_save] modified after store: "
+                        f"{doc.isModified()}"
+                    )
+                else:
+                    print(f"[auto_save] no changes: {file_path}")
+
+                # LibreOffice 저장 후 정책 xattr 복구
+                if policy_xattr is not None:
+                    try:
+                        os.setxattr(
+                            file_path,
+                            "user.cafs.policy",
+                            policy_xattr
+                        )
+
+                        print(
+                            f"[auto_save] policy restored: {file_path}"
+                        )
+
+                    except OSError as e:
+                        print(
+                            f"[auto_save] xattr restore failed: {e}"
+                        )
+
+                # 강제 종료하지 않고 UNO를 이용해 정상 종료
+                print(f"[auto_close] UNO closing: {file_path}")
+
+                doc.close(True)
+
+                print(f"[auto_close] UNO closed: {file_path}")
+
+                return True
+
+            except Exception as e:
+                print(
+                    f"[auto_save/close document failed] "
+                    f"{file_path}: {e}"
+                )
+                return False
+
+        print(
+            f"[auto_save] LibreOffice document not found: {file_path}"
+        )
+        return False
+
+    except Exception as e:
+        print(
+            f"[auto_save/close connection failed] "
+            f"{file_path}: {e}"
+        )
+        return False
 
 def close_auto_run_process(registry_obj, registry_key):
     policy = registry_obj.registry.get(registry_key, {})
     file_path = policy.get("file_path", registry_key)
+
+    # PPTX / DOCX는 LibreOffice UNO로 저장 후 정상 종료
+    lower_path = file_path.lower()
+
+    if lower_path.endswith(".pptx") or lower_path.endswith(".docx"):
+        success = save_and_close_libreoffice_document(file_path)
+
+        if success:
+            # 기존 세션 정보만 제거
+            registry_obj.processes.pop(registry_key, None)
+
+            print(
+                f"[auto_close] LibreOffice document handled by UNO: "
+                f"{file_path}"
+            )
+
+            # 아래 기존 강제 종료 코드로 내려가지 않음
+            return
+
+        print(
+            f"[auto_close] UNO failed, using fallback: {file_path}"
+        )
+
+    # PDF / TXT 또는 UNO 실패 시 기존 방식
     session = registry_obj.processes.pop(registry_key, None)
+
+    # ↓ 여기부터 원래 있던 종료 로직
     if isinstance(session, dict):
         process = session.get("launcher_process")
         window_id = session.get("window_id")
