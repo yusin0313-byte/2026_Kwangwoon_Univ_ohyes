@@ -16,6 +16,7 @@
 
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include "detector_utils.h"
 
 int aggregator_sock_fd = -1;
 struct sockaddr_un addr;
@@ -46,14 +47,7 @@ int set_socket()
 
 int is_number(const char* str)
 {
-    if (str == NULL || str[0] == '\0') return 0;
-
-    for (int i = 0; str[i] != '\0'; i++)
-    {
-        if (!isdigit((unsigned char)str[i])) return 0;
-    }
-
-    return 1;
+    return detector_is_number(str);
 }
 
 int read_exe_path(int pid, char* out_path, size_t out_size)

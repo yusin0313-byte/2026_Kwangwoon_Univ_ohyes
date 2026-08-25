@@ -26,6 +26,8 @@ XATTR_KEY = "user.cafs.policy"
 POLICY_SEPARATOR = "\n"
 FILE_BROWSER_ROOT_ENV = "CAAFS_FILE_ROOT"
 DEFAULT_FILE_BROWSER_ROOT = "/tmp/fuse_mount"
+POLICY_BACKING_ROOT_ENV = "CAAFS_POLICY_BACKING_ROOT"
+DEFAULT_POLICY_BACKING_ROOT = "/tmp/fuse_root"
 VALID_ACTIONS = {"deny", "read_only", "auto_run", "show"}
 # Actions that participate in the allow/deny priority preview below. auto_run is a
 # separate concern (it launches something, it doesn't gate access) so it never wins
@@ -155,6 +157,8 @@ class Context(ctypes.Structure):
         ("GW", Gateway),
         ("Devices", DeviceTable),
         ("process", ProcessSharedContext),
+
+        # 감지기별 마지막 갱신 시각
         ("bt_updated_at", ctypes.c_long),
         ("connected_bt_updated_at", ctypes.c_long),
         ("wifi_updated_at", ctypes.c_long),
@@ -267,6 +271,7 @@ def get_current_context():
             result["visible_processes"] = visible_processes
             result["hidden_processes"] = hidden_processes
             result["process"] = visible_processes
+
             result["updated_at"] = {
                 "bt": ctx.bt_updated_at,
                 "connected_bt": ctx.connected_bt_updated_at,
@@ -322,7 +327,9 @@ def create_app():
 
         try:
             root = get_file_browser_root()
-            absolute_path = resolve_safe_browser_path(requested_path, root)
+            backing_root = get_policy_backing_root()
+            logical_path = resolve_safe_browser_path(requested_path, root)
+            absolute_path = browser_to_backing_path(logical_path, root, backing_root)
         except ValueError as e:
             return jsonify({"success": False, "error": str(e)}), 403
 
@@ -334,7 +341,11 @@ def create_app():
 
         try:
             entries = [
-                serialize_file_entry(os.path.join(absolute_path, entry_name), root)
+                serialize_file_entry(
+                    os.path.join(absolute_path, entry_name),
+                    backing_root,
+                    browser_root=root,
+                )
                 for entry_name in os.listdir(absolute_path)
                 if not entry_name.startswith(".")
             ]
@@ -346,18 +357,19 @@ def create_app():
         items = [entry for entry in entries if entry is not None]
         items.sort(key=lambda item: (item["type"] != "directory", item["name"].lower()))
 
-        current_path = path_relative_to_root(absolute_path, root)
+        current_path = path_relative_to_root(absolute_path, backing_root)
+        current_logical_path = backing_to_browser_path(absolute_path, backing_root, root)
         parent_path = None
         if current_path:
             parent_absolute_path = os.path.dirname(absolute_path)
-            if is_path_within_root(root, parent_absolute_path):
-                parent_path = path_relative_to_root(parent_absolute_path, root)
+            if is_path_within_root(backing_root, parent_absolute_path):
+                parent_path = path_relative_to_root(parent_absolute_path, backing_root)
 
         return jsonify({
             "success": True,
             "root": root,
             "current_path": current_path,
-            "current_absolute_path": absolute_path,
+            "current_absolute_path": current_logical_path,
             "parent_path": parent_path,
             "items": items
         }), 200
@@ -368,56 +380,76 @@ def create_app():
         if not directory_path:
             return jsonify({"error": "missing_path", "message": "Query parameter 'path' is required."}), 400
 
-        if not os.path.isdir(directory_path):
+        try:
+            logical_directory_path, storage_directory_path = resolve_policy_storage_path(directory_path)
+        except ValueError as e:
+            return jsonify({"error": "path_outside_policy_roots", "message": str(e)}), 403
+
+        if not os.path.isdir(storage_directory_path):
             return jsonify({"error": "invalid_path", "message": "The supplied path is not a valid directory."}), 400
 
         policies = []
 
-        def collect_policies(path, file_name, target_type, is_scan_root=False):
+        def collect_policies(storage_path, logical_path, file_name, target_type, is_scan_root=False):
             try:
-                raw_policy = os.getxattr(path, XATTR_KEY).decode("utf-8")
+                raw_policy = os.getxattr(storage_path, XATTR_KEY).decode("utf-8")
             except (OSError, AttributeError):
                 # AttributeError: os.getxattr doesn't exist on non-Linux platforms
                 # (e.g. running the test suite on Windows) -- treat as "no policy".
-                return
+                return False
 
             parsed_policies = parse_policy_blob(raw_policy)
             if not parsed_policies:
                 policies.append({
                     "file_name": file_name,
-                    "target_file": path,
+                    "target_file": logical_path,
                     "target_type": target_type,
                     "is_scan_root": is_scan_root,
+                    "policy_state": "direct",
                     "raw_policy": raw_policy,
                     "parse_error": "Expected 4, 6, 7, 8, 9, or 10 policy fields."
                 })
-                return
+                return True
 
             for parsed_policy in parsed_policies:
                 policies.append({
                     "file_name": file_name,
-                    "target_file": path,
+                    "target_file": logical_path,
                     "target_type": target_type,
                     "is_scan_root": is_scan_root,
+                    "policy_state": "direct",
                     **parsed_policy
                 })
+            return True
 
         # The scanned folder's own policy (if any) applies to every child below it that
         # doesn't have a more specific rule of its own -- surface it as a row too, not
         # just implicitly, so it can be seen/edited/deleted like any other policy.
-        collect_policies(directory_path, "(스캔 폴더 자체)", "directory", is_scan_root=True)
+        collect_policies(
+            storage_directory_path,
+            logical_directory_path,
+            "(스캔 폴더 자체)",
+            "directory",
+            is_scan_root=True,
+        )
 
         try:
-            directory_entries = os.listdir(directory_path)
+            directory_entries = os.listdir(storage_directory_path)
         except OSError as e:
             return jsonify({"error": "list_directory_failed", "message": str(e)}), 500
 
+        policyless_entries = []
         for entry_name in directory_entries:
-            entry_path = os.path.join(directory_path, entry_name)
+            entry_path = os.path.join(storage_directory_path, entry_name)
+            logical_entry_path = os.path.join(logical_directory_path, entry_name)
             if os.path.isdir(entry_path):
-                collect_policies(entry_path, entry_name, "directory")
+                has_policy = collect_policies(entry_path, logical_entry_path, entry_name, "directory")
+                if not has_policy:
+                    policyless_entries.append((logical_entry_path, entry_name, "directory"))
             elif os.path.isfile(entry_path):
-                collect_policies(entry_path, entry_name, "file")
+                has_policy = collect_policies(entry_path, logical_entry_path, entry_name, "file")
+                if not has_policy:
+                    policyless_entries.append((logical_entry_path, entry_name, "file"))
 
         context = get_current_context()
         if "error" not in context:
@@ -436,6 +468,34 @@ def create_app():
                     )
                 }
                 break
+
+        scan_root_inherited_policies = [
+            {
+                "rule_id": policy.get("rule_id"),
+                "action": policy.get("action"),
+                "hide": policy.get("hide", False),
+            }
+            for policy in policies
+            if policy.get("is_scan_root")
+            and policy.get("action") in ALLOW_DENY_ACTIONS
+            and not policy.get("parse_error")
+        ]
+
+        for target_file, file_name, target_type in policyless_entries:
+            inherited = bool(scan_root_inherited_policies)
+            policies.append({
+                "file_name": file_name,
+                "target_file": target_file,
+                "target_type": target_type,
+                "is_scan_root": False,
+                "policy_state": "inherited" if inherited else "none",
+                "direct_policies": [],
+                "inherited_from": logical_directory_path if inherited else None,
+                "inherited_policies": scan_root_inherited_policies,
+                "effective_action": scan_root_effective_policy["action"] if scan_root_effective_policy else None,
+                "effective_hide": scan_root_effective_policy.get("hide", False) if scan_root_effective_policy else False,
+                "inherited_rule_id": scan_root_effective_policy["rule_id"] if scan_root_effective_policy else None,
+            })
 
         return jsonify({
             "policies": policies,
@@ -458,17 +518,24 @@ def create_app():
             }), 400
 
         target_file = str(payload["target_file"]).strip()
-        if not os.path.exists(target_file):
+        try:
+            logical_target_file, storage_target_file = resolve_policy_storage_path(target_file)
+        except ValueError as e:
+            return jsonify({"error": "target_outside_policy_roots", "message": str(e)}), 403
+        if not os.path.exists(storage_target_file):
             return jsonify({"error": "invalid_target_file", "message": "Target file or directory does not exist."}), 400
 
         policy_root_raw = str(payload["policy_root"]).strip()
         if not policy_root_raw:
             return jsonify({"error": "invalid_policy_root", "message": "Policy root is required."}), 400
-        policy_root = os.path.realpath(policy_root_raw)
-        target_realpath = os.path.realpath(target_file)
-        if not os.path.isdir(policy_root):
+        try:
+            _logical_policy_root, storage_policy_root = resolve_policy_storage_path(policy_root_raw)
+        except ValueError as e:
+            return jsonify({"error": "policy_root_outside_policy_roots", "message": str(e)}), 403
+        target_realpath = os.path.realpath(storage_target_file)
+        if not os.path.isdir(storage_policy_root):
             return jsonify({"error": "invalid_policy_root", "message": "Policy root is not a valid directory."}), 400
-        if not is_path_within_root(policy_root, target_realpath):
+        if not is_path_within_root(storage_policy_root, target_realpath):
             return jsonify({
                 "error": "target_outside_policy_root",
                 "message": "Target file must be inside policy_root."
@@ -487,15 +554,22 @@ def create_app():
 
         policy_string = format_policy_string(payload)
         with POLICY_WRITE_LOCK:
-            conflicting_target = find_rule_id_conflict(policy_root, target_realpath, rule_id)
+            conflicting_target = find_rule_id_conflict(storage_policy_root, target_realpath, rule_id)
             if conflicting_target:
+                browser_root = get_file_browser_root()
+                backing_root = get_policy_backing_root()
+                logical_conflict = (
+                    backing_to_browser_path(conflicting_target, backing_root, browser_root)
+                    if is_path_within_root(backing_root, conflicting_target)
+                    else conflicting_target
+                )
                 return jsonify({
                     "error": "duplicate_rule_id",
                     "message": f"Rule ID '{rule_id}' is already used by another policy under policy_root.",
-                    "conflicting_target_file": conflicting_target
+                    "conflicting_target_file": logical_conflict
                 }), 409
             try:
-                existing_policy_blob = read_policy_blob(target_file)
+                existing_policy_blob = read_policy_blob(storage_target_file)
                 existing_policies = [
                     policy
                     for policy in parse_policy_blob(existing_policy_blob)
@@ -503,13 +577,13 @@ def create_app():
                 ]
                 existing_policies.append(parse_policy_string(policy_string))
                 next_policy_blob = format_policy_blob(existing_policies)
-                os.setxattr(target_file, XATTR_KEY, next_policy_blob.encode("utf-8"))
+                os.setxattr(storage_target_file, XATTR_KEY, next_policy_blob.encode("utf-8"))
             except OSError as e:
                 return jsonify({"error": "setxattr_failed", "message": str(e)}), 500
 
         return jsonify({
             "message": "Policy applied successfully.",
-            "target_file": target_file,
+            "target_file": logical_target_file,
             "policy": parse_policy_string(policy_string),
             "policies": existing_policies,
             "raw_policy": next_policy_blob
@@ -522,14 +596,18 @@ def create_app():
         if not target_file:
             return jsonify({"error": "missing_target_file", "message": "target_file is required."}), 400
 
-        if not os.path.exists(target_file):
+        try:
+            logical_target_file, storage_target_file = resolve_policy_storage_path(target_file)
+        except ValueError as e:
+            return jsonify({"error": "target_outside_policy_roots", "message": str(e)}), 403
+        if not os.path.exists(storage_target_file):
             return jsonify({"error": "invalid_target_file", "message": "Target file or directory does not exist."}), 400
 
         rule_id = str(payload.get("rule_id") or request.args.get("rule_id") or "").strip()
 
         try:
             if rule_id:
-                existing_policies = parse_policy_blob(read_policy_blob(target_file))
+                existing_policies = parse_policy_blob(read_policy_blob(storage_target_file))
                 next_policies = [policy for policy in existing_policies if policy["rule_id"] != rule_id]
 
                 if len(next_policies) == len(existing_policies):
@@ -540,11 +618,11 @@ def create_app():
                     }), 200
 
                 if next_policies:
-                    os.setxattr(target_file, XATTR_KEY, format_policy_blob(next_policies).encode("utf-8"))
+                    os.setxattr(storage_target_file, XATTR_KEY, format_policy_blob(next_policies).encode("utf-8"))
                 else:
-                    os.removexattr(target_file, XATTR_KEY)
+                    os.removexattr(storage_target_file, XATTR_KEY)
             else:
-                os.removexattr(target_file, XATTR_KEY)
+                os.removexattr(storage_target_file, XATTR_KEY)
         except OSError as e:
             return jsonify({
                 "message": "No policy xattr existed on the target file.",
@@ -552,7 +630,7 @@ def create_app():
                 "detail": str(e)
             }), 200
 
-        return jsonify({"message": "Policy removed successfully.", "target_file": target_file, "rule_id": rule_id or None}), 200
+        return jsonify({"message": "Policy removed successfully.", "target_file": logical_target_file, "rule_id": rule_id or None}), 200
 
     return app
 
@@ -563,6 +641,19 @@ def decode_c_string(value):
 
 def get_file_browser_root():
     configured_root = os.environ.get(FILE_BROWSER_ROOT_ENV, DEFAULT_FILE_BROWSER_ROOT)
+    return os.path.realpath(os.path.abspath(os.path.expanduser(configured_root)))
+
+
+def get_policy_backing_root():
+    configured_root = os.environ.get(POLICY_BACKING_ROOT_ENV)
+    if not configured_root:
+        # A custom browser root historically meant "read this directory directly".
+        # Preserve that development/test behavior unless a distinct backing root is
+        # explicitly configured. The production defaults remain mount -> backing.
+        configured_root = (
+            os.environ.get(FILE_BROWSER_ROOT_ENV)
+            or DEFAULT_POLICY_BACKING_ROOT
+        )
     return os.path.realpath(os.path.abspath(os.path.expanduser(configured_root)))
 
 
@@ -582,6 +673,58 @@ def resolve_safe_browser_path(requested_path, root=None):
     return candidate
 
 
+def browser_to_backing_path(logical_path, browser_root=None, backing_root=None):
+    browser_root = browser_root or get_file_browser_root()
+    backing_root = backing_root or get_policy_backing_root()
+    logical_path = resolve_safe_browser_path(logical_path, browser_root)
+    relative_path = os.path.relpath(logical_path, browser_root)
+    candidate = os.path.realpath(os.path.join(backing_root, relative_path))
+    if not is_path_within_root(backing_root, candidate):
+        raise ValueError("Path is outside the policy backing root.")
+    return candidate
+
+
+def backing_to_browser_path(storage_path, backing_root=None, browser_root=None):
+    backing_root = backing_root or get_policy_backing_root()
+    browser_root = browser_root or get_file_browser_root()
+    storage_path = os.path.realpath(storage_path)
+    if not is_path_within_root(backing_root, storage_path):
+        raise ValueError("Path is outside the policy backing root.")
+    relative_path = os.path.relpath(storage_path, backing_root)
+    return os.path.normpath(os.path.join(browser_root, relative_path))
+
+
+def resolve_policy_storage_path(requested_path):
+    """Return (UI/logical path, backing path) for policy administration.
+
+    Paths under CAAFS_FILE_ROOT are always translated to the management backing
+    root so deny+hide cannot blind the policy manager. Direct paths outside that
+    root retain the legacy test/development behavior only when no explicit
+    CAAFS_POLICY_BACKING_ROOT is configured.
+    """
+    browser_root = get_file_browser_root()
+    backing_root = get_policy_backing_root()
+    requested_path = os.path.expanduser(str(requested_path or "").strip())
+    if not os.path.isabs(requested_path):
+        requested_path = os.path.join(browser_root, requested_path)
+    requested_path = os.path.realpath(os.path.abspath(requested_path))
+
+    if is_path_within_root(browser_root, requested_path):
+        return requested_path, browser_to_backing_path(
+            requested_path, browser_root, backing_root
+        )
+
+    if is_path_within_root(backing_root, requested_path):
+        return backing_to_browser_path(
+            requested_path, backing_root, browser_root
+        ), requested_path
+
+    if os.environ.get(POLICY_BACKING_ROOT_ENV):
+        raise ValueError("Path is outside the configured policy roots.")
+
+    return requested_path, requested_path
+
+
 def is_path_within_root(root, candidate):
     try:
         return os.path.commonpath([root, candidate]) == root
@@ -594,7 +737,7 @@ def path_relative_to_root(path, root):
     return "" if relative_path == "." else relative_path
 
 
-def serialize_file_entry(path, root):
+def serialize_file_entry(path, root, browser_root=None):
     try:
         real_path = os.path.realpath(path)
         if not is_path_within_root(root, real_path):
@@ -617,10 +760,16 @@ def serialize_file_entry(path, root):
     else:
         return None
 
+    logical_path = (
+        backing_to_browser_path(real_path, root, browser_root)
+        if browser_root is not None
+        else real_path
+    )
+
     return {
         "name": os.path.basename(path),
         "path": path_relative_to_root(real_path, root),
-        "absolute_path": real_path,
+        "absolute_path": logical_path,
         "type": entry_type,
         "size": size,
         "modified_at": int(stat_result.st_mtime),
@@ -907,12 +1056,12 @@ def policy_matches_now(policy, context, current_hour):
 
 def _policy_severity(policy):
     action = policy.get("action")
+    if action == "show":
+        return 4
     if action == "deny":
         return 3
     if action == "read_only":
         return 2
-    if action == "show":
-        return 1
     return 0
 
 
@@ -921,7 +1070,7 @@ def annotate_priority_preview(rows, context, current_hour):
 
     Cross-target precedence (a file's own rule beating its parent folder's rule)
     is handled by the caller only including rows within one scan; here we just
-    resolve same-target ties by severity: deny > read_only > show. auto_run rows
+    resolve same-target ties by severity: show > deny > read_only. auto_run rows
     are annotated with context_match_now for display but never compete for
     effective_now/overridden_by since they aren't an access decision.
     """

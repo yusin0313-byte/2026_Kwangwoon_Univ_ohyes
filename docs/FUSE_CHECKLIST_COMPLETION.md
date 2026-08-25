@@ -13,7 +13,7 @@
 |---|---|---|---|
 | 공식 액션 4가지 명시 | 완료 | `deny`, `read_only`, `auto_run`, `show`로 확정 | `src/frontend/src/App.jsx:27`, `src/backend/api_server.py:22-29` |
 | 액션별 책임과 실행 경로 | 완료 | FUSE 집행과 외부 앱 집행을 분리해 정리 | `src/fuse_passthrough.c:333-414`, `663-717`; `src/external_app.py:216-262` |
-| 액션 간 중복 분석 | 완료 | `show`와 기본 허용, 옵션형 `hide`/`auto_close`, `deny`/`read_only` 공통점을 정리 | `src/fuse_passthrough.c:401-413`; `src/backend/api_server.py:700-725` |
+| 액션 간 중복 분석 | 완료 | `show`의 명시적 허용 override와 옵션형 `hide`/`auto_close`를 정리 | `src/policy_eval.c`; `src/fuse_passthrough.c` |
 | 4가지 액션의 충분성 판단 | 완료 | 파일시스템 권한 상태 공간에는 충분하나 `show` 의미는 추가 확정 필요로 결론 | 아래 2.2~2.5 및 상세 문서 3.0~3.5 |
 | 자동실행 전체 흐름 | 완료 | xattr 스캔 → 레지스트리 → 전 문맥 AND 평가 → `xdg-open` → 창 추적 → 재진입 제어를 정리 | `src/external_app.py:47-90`, `216-262`, `375-408` |
 | 자동실행 파서 위험 | **해결됨** | 최신 9/10필드와 감시기 필드 위치가 일치하도록 수정되고 단위 테스트로 검증됨 | `src/external_app.py:92-130`; `tests/test_external_app.py:72-92` |
@@ -48,17 +48,17 @@ deny, read_only, auto_run, show
 |---|---|---|---|
 | 접근 거부 | 보호 대상에 대한 읽기·쓰기 접근을 모두 막아야 함 | `deny` | open/write에 `-EACCES` |
 | 읽기 허용·쓰기 차단 | 열람은 가능하되 변조를 막아야 함 | `read_only` | read 허용, 쓰기 open/write 거부 |
-| 허용·표시 | 제한하지 않는 정상 상태를 표현해야 함 | `show` | 제한 상태를 만들지 않아 기본 허용 |
+| 허용·표시 | 제한하지 않는 정상 상태를 표현해야 함 | `show` | 명시적 허용 상태로 부모 제한 탐색 중단 |
 | 조건부 외부 실행 | 권한과 별개로 문맥 진입 시 파일을 능동적으로 열어야 함 | `auto_run` | Python 외부 앱이 전 문맥 AND 평가 후 `xdg-open` 실행 |
 
 이 네 행 중 앞의 세 행은 파일 접근 권한의 상태이고, 마지막 행은 파일시스템 정책에 결합된 부가 실행 차원이다.
 
 | 액션 | 책임 | 정책 저장 | 실행 경로 | 최종 효과 | 핵심 근거 |
 |---|---|---|---|---|---|
-| `deny` | 조건 일치 시 파일 접근 차단 | `action=deny`, 선택 시 `option=hide` | xattr → FUSE `evaluate_policy_line` → `caf_open`/`caf_write` | open과 write에 `-EACCES`; hide 옵션이면 `readdir`에서도 제외 | `src/backend/api_server.py:716-725`; `src/fuse_passthrough.c:401-407`, `549-554`, `663-672`, `709-717` |
+| `deny` | 조건 일치 시 파일 접근 차단 | `action=deny`, 선택 시 `option=hide` | xattr → FUSE `policy_eval_line` → `caf_open`/`caf_write` | open과 write에 `-EACCES`; hide 옵션이면 `readdir`에서도 제외 | `src/policy_eval.c`; `src/fuse_passthrough.c` |
 | `read_only` | 읽기는 허용하고 쓰기 제한 | `action=read_only` | xattr → FUSE 평가 → open flag와 write 검사 | 쓰기 open/write 거부, read 허용 | `src/fuse_passthrough.c:408-410`, `674-693`, `709-717` |
 | `auto_run` | 문맥 진입 시 파일을 능동적으로 열기 | `action=auto_run`, 선택 시 `option=auto_close` | 외부 앱이 xattr 스캔 → 전 문맥 AND 조건 판정 → `xdg-open` | 활성 구간 최초 진입에 한 번 파일 열기 | `src/external_app.py:47-90`, `279-329`, `375-408` |
-| `show` | 명시적 허용/표시 의도 | `action=show` | FUSE 평가에 전용 분기 없음 | 평가 결과 0으로 기본 허용과 동일 | `src/backend/api_server.py:28`; `src/fuse_passthrough.c:401-413` |
+| `show` | 명시적 허용/표시 의도 | `action=show` | `policy_eval_line`이 `POLICY_SHOW` 반환 | 현재 노드에서 부모 제한 탐색 중단 | `src/policy_eval.c`; `src/fuse_passthrough.c` |
 
 실행 경로는 두 계열이다.
 
@@ -82,18 +82,18 @@ deny, read_only, auto_run, show
 | `deny`와 `read_only` | 둘 다 쓰기를 차단 | `deny`는 읽기 포함 접근 전체를 막고 `read_only`는 읽기를 허용 | 중복이 아니라 강도가 다른 접근 제어 |
 | `deny`와 `deny + hide` | 접근 차단 효과 동일 | hide 옵션은 디렉터리 목록 노출까지 제거 | 새 액션보다 옵션이 적절 |
 | `auto_run`과 `auto_close` | 같은 자동실행 생명주기 | auto_close는 문맥 이탈 후 종료 동작만 추가 | auto_close는 독립 액션이 아닌 옵션이 적절 |
-| `show`와 정책 없음 | 현재 결과가 모두 기본 허용 | `show`의 명시적 override/우선순위는 미구현 | 실질적 중복 |
+| `show`와 정책 없음 | 정책 없음은 부모 탐색을 계속하고 `show`는 탐색을 중단 | 명시적 override 구현 | 중복 아님 |
 | `auto_run`과 접근 제어 액션 | 동일 문맥 정책 형식을 사용 | 자동실행은 권한 통제가 아니라 능동 동작 | 별도 액션 축으로 필요 |
 
 ### 2.4 최종 판단 문장
 
-> **파일시스템 접근 제어의 핵심 상태 공간은 `deny`의 접근 거부, `read_only`의 읽기 허용·쓰기 차단, `show`의 허용·표시와 부가 기능인 `auto_run`의 조건부 외부 실행으로 커버 가능하다. `hide`와 `auto_close`는 각각 표시·탐색 차단과 실행 생명주기를 조정하는 옵션이므로 액션 수를 늘릴 근거가 되지 않는다. `auto_run`의 정책 파서 호환성과 시간 외 문맥 평가는 2026-07-22 커밋으로 보완되었다. 남은 우선순위 높은 일은 `show` 의미 확정이다.**
+> **파일시스템 접근 제어의 핵심 상태 공간은 `deny`의 접근 거부, `read_only`의 읽기 허용·쓰기 차단, `show`의 명시적 허용 예외와 부가 기능인 `auto_run`의 조건부 외부 실행으로 커버 가능하다. 같은 노드에서는 `show > deny > read_only` 순위를 적용하고, 다른 노드에서는 대상에 더 가까운 정책이 우선한다. `hide`와 `auto_close`는 각각 표시·탐색 차단과 실행 생명주기를 조정하는 옵션이다.**
 
 발표에서는 "액션 개수 부족"보다 "액션 의미와 집행 경로의 분리"를 강조하는 편이 정확하다. 현재 요구 범위에서 새로운 액션을 추가할 근거는 부족하다.
 
 ### 2.5 발표용 1분 설명
 
-> 액션 수의 충분성은 UI에 몇 개가 정의됐는지가 아니라 파일시스템이 제공해야 할 권한 상태로 판단했습니다. 파일 접근 결과는 전체 거부, 읽기 전용, 정상 허용의 세 상태가 핵심이고, 각각 `deny`, `read_only`, `show`가 담당합니다. CAAFS는 여기에 문맥 진입 시 파일을 기본 앱으로 여는 부가 기능이 필요하므로 `auto_run`을 별도 액션으로 둡니다. `hide`는 deny된 파일을 목록에서도 감추는 탐색 옵션이지 새로운 권한 상태가 아니고, `auto_close`도 auto_run 프로세스의 종료 시점을 정하는 생명주기 옵션이므로 액션을 더 늘릴 필요가 없습니다. `auto_run`은 이제 FUSE 접근 제어와 동일하게 전체 문맥을 AND로 평가하도록 보완되었습니다. 다만 현재 `show`는 정책 없음과 같은 기본 허용으로 구현되어 있어 이 부분은 추가 검증이 필요합니다.
+> 액션 수의 충분성은 파일시스템이 제공해야 할 권한 상태로 판단했습니다. 전체 거부, 읽기 전용, 정상 허용을 `deny`, `read_only`, `show`가 담당하며, `show`는 부모 제한을 해제하는 명시적 허용입니다. `auto_run`은 FUSE에서는 허용 상태이고 실제 실행 생명주기는 외부 앱이 담당합니다.
 
 ## 3. 체크리스트 2 — 자동실행과 자동 닫기
 
@@ -171,7 +171,7 @@ deny, read_only, auto_run, show
 [정책 집행]
   FUSE 데몬      -> deny / read_only / deny+hide
   external_app  -> auto_run / auto_close (전 문맥 AND 평가, GET /api/context 소비)
-  show          -> 별도 집행 없이 기본 허용
+  show          -> 명시적 허용으로 부모 제한 탐색 중단
 ```
 
 단계별 근거:
@@ -219,7 +219,7 @@ deny, read_only, auto_run, show
 
 - [x] 공식 액션을 `deny`, `read_only`, `auto_run`, `show`로 명시했다.
 - [x] 액션별 책임과 실제 실행 주체를 구분했다.
-- [x] `deny`/`read_only`, `show`/정책 없음의 중복 관계를 설명했다.
+- [x] `deny`/`read_only` 우선순위와 `show`/정책 없음의 차이를 설명했다.
 - [x] `hide`와 `auto_close`가 옵션임을 명시했다.
 - [x] 네 액션이 MVP에는 충분하다는 조건부 최종 판단 문장을 작성했다.
 - [x] 자동실행의 검색, 조건 판단(전 문맥 AND), 실행, 중복 방지, 재진입 흐름을 정리했다.
@@ -235,12 +235,12 @@ deny, read_only, auto_run, show
 - [ ] 같은 활성 구간에서 중복 실행되지 않고, 이탈 후 재진입하면 다시 열리는지 확인한다. (Ubuntu 실행 환경 필요)
 - [ ] auto_close가 LibreOffice/Evince/Gedit 등 실제 시연 앱에서 대상 문서를 창 단위로 닫는지 확인한다. 시연 환경에 `wmctrl`이 설치되어 있는지 먼저 확인한다.
 - [x] ~~Wi-Fi/BT/process/network/device 조건이 붙은 auto_run의 기대 동작을 요구사항으로 확정한다.~~ 전 문맥 AND 평가로 구현·검증 완료.
-- [ ] `show`가 단순 허용인지 다른 deny를 무효화하는 예외인지 확정한다. (미해결)
-- [ ] 여러 정책이 동시에 일치할 때 현재의 첫 비허용 규칙 우선이 의도와 맞는지 확인한다. (미해결)
+- [x] `show`를 같은 노드와 조상 노드의 제한 정책을 무효화하는 최우선 명시적 허용 예외로 확정했다.
+- [x] ~~여러 정책이 동시에 일치할 때 현재의 첫 비허용 규칙 우선이 의도와 맞는지 확인한다.~~ **해결됨** — 작성 순서가 아니라 위험도 순위(`show` 4 > `deny`/`hide` 3 > `read_only` 2 > `auto_run` 1)로 고른다. `policy_severity()`(`src/fuse_passthrough.c:346`)와 `evaluate_policy_node()`(`:376`, 선택 로직 `:418-461`). 노드 간에는 `resolve_policy()`(`:482`)가 가장 가까운 노드를 우선한다.
 - [ ] CLI 설정기를 유지한다면 11필드 형식과 독립 `auto_close` 액션을 WEB/API와 통일한다. (미해결)
 - [ ] `/api/policies`가 직속 파일만 조회하는 현재 범위가 요구사항과 맞는지 확인한다. (미해결)
 - [ ] Ubuntu에서 한글 UI/로그 인코딩과 xattr 지원 파일시스템을 확인한다. (미해결)
-- [ ] 죽은 코드 `legacy_context_monitor_thread`(`src/external_app.py:333-370`) 삭제 여부를 결정한다. (신규)
+- [ ] 죽은 코드 `legacy_context_monitor_thread`(`src/external_app.py:347`) 삭제 여부를 결정한다. (미해결)
 
 ## 6. 남은 위험과 우선순위
 
@@ -249,8 +249,8 @@ deny, read_only, auto_run, show
 | ~~P0~~ **해결** | 최신 정책의 `auto_run` 파싱 | `src/external_app.py:92-130`, 단위 테스트 통과 | 실제 Ubuntu 환경에서 xattr 기반 e2e 1건으로 재확인 권장 |
 | ~~P0~~ **해결** | 자동실행이 시간 외 문맥을 무시 | `src/external_app.py:279-329`, 단위 테스트 통과 | 실제 문맥 변화(Wi-Fi 전환 등)로 시연 확인 권장 |
 | P1 | auto_close 안정성 | 창 추적 우선 종료로 개선(`4530a4d`), 단 `wmctrl` 미설치·창 특정 실패 시 여전히 `pkill -f` best-effort | 실제 발표 앱 1~2개로 종료 범위 확인, `wmctrl` 설치 여부 사전 점검 |
-| P1 | `show` 의미 | 별도 집행·override 분기 없음 (변경 없음) | "현재는 기본 허용"으로 설명하고 확장 의미를 주장하지 않음 |
-| P1 | 복수 정책 충돌 | 첫 비허용 평가 결과 즉시 반환 (변경 없음) | 데모 정책 순서를 고정하고 충돌 규칙을 문서에 명시 |
+| P1 | `show` 의미 | `POLICY_SHOW` override 구현 | 부모 제한을 무효화하는 명시적 허용으로 설명 |
+| ~~P1~~ **해결** | 복수 정책 충돌 | 위험도 순위로 선택 — `policy_severity()`(`src/fuse_passthrough.c:346`), `evaluate_policy_node()`(`:418-461`). 노드 간에는 `resolve_policy()`(`:482`)가 가장 가까운 노드 우선 | 데모 시 우선순위 규칙(`show` > `deny` > `read_only` > `auto_run`)을 설명에 포함 |
 | P2 | CLI/WEB 스키마 불일치 | CLI 11필드, WEB/API 9/10필드 (변경 없음) | 발표 경로를 WEB 설정기로 한정하거나 CLI를 legacy로 표시 |
 | P2 | 정책 조회 비재귀 | `/api/policies`는 `os.listdir` 사용 (변경 없음) | 데모 대상 파일을 선택한 단일 폴더에 배치 |
 | P2 | 죽은 코드 잔존 | `legacy_context_monitor_thread`가 미사용 상태로 남음 | 실수 재연결 방지를 위해 삭제 권장 (기능 영향 없음) |

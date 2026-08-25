@@ -2,7 +2,6 @@ import socket
 import os
 import threading
 import queue
-import tkinter as tk
 import re
 import subprocess
 import time
@@ -32,6 +31,18 @@ def get_socket_path_from_header(header_path, define_macro):
 
 EXT_SOCK_PATH = get_socket_path_from_header(HEADER_FILE_PATH, "EXT_SOCK_PATH")
 msg_queue = queue.Queue()
+
+
+def load_tkinter():
+    """Load the optional GUI dependency only when the popup service starts."""
+    try:
+        import tkinter as tk
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "Tkinter is required to run external_app.py. "
+            "On Ubuntu, install it with: sudo apt install python3-tk"
+        ) from exc
+    return tk
 
 # ====================================================================
 # 🧠 [모듈 1] 능동형 인메모리 레지스트리 (디스크 I/O 제로)
@@ -447,6 +458,7 @@ def show_popup(opcode, target_path):
     valid_actions = ["DENY", "hide", "read_only"]
     if not any(action in opcode for action in valid_actions): return
 
+    tk = load_tkinter()
     popup = tk.Toplevel()
     popup.title("CAAFS Security")
     popup.geometry("450x150")
@@ -465,6 +477,7 @@ def show_popup(opcode, target_path):
 # 🚀 메인 런처
 # ====================================================================
 def main():
+    tk = load_tkinter()
     registry = ContextRegistry(MOUNT_POINT)
     registry.build_initial_registry()
 

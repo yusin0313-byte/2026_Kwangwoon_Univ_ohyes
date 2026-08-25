@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bluetooth,
@@ -16,6 +16,7 @@ import {
   Loader2,
   Network,
   Pencil,
+  Plus,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -26,6 +27,19 @@ import {
 const API_BASE_URL = "http://localhost:5000/api";
 const ACTIONS = ["deny", "read_only", "auto_run", "show"];
 const EMPTY_CONTEXT_VALUE = "X";
+
+const parentDirectory = (path) => {
+  const normalized = String(path || "").replace(/\/+$/, "");
+  const separatorIndex = normalized.lastIndexOf("/");
+  if (separatorIndex <= 0) return "/";
+  return normalized.slice(0, separatorIndex);
+};
+
+const createRuleId = (path) => {
+  const name = String(path || "").replace(/\/+$/, "").split("/").pop() || "policy";
+  const safeName = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "policy";
+  return `${safeName}_${Date.now().toString(36)}`;
+};
 
 const splitContextValue = (value) => {
   if (!value || value === EMPTY_CONTEXT_VALUE) return [];
@@ -73,6 +87,7 @@ function App() {
   const [showHiddenProcesses, setShowHiddenProcesses] = useState(false);
   const [loading, setLoading] = useState({ context: false, policies: false, submit: false, delete: "" });
   const [notice, setNotice] = useState(null);
+  const policyFetchSequence = useRef(0);
   const [policyForm, setPolicyForm] = useState({
     target_file: "",
     rule_id: "",
@@ -96,6 +111,7 @@ function App() {
 
   const requestJson = useCallback(async (path, options = {}) => {
     const response = await fetch(`${API_BASE_URL}${path}`, {
+      cache: "no-store",
       headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options
     });
@@ -129,45 +145,83 @@ function App() {
     }
   }, [requestJson, showNotice]);
 
-  const fetchPolicies = useCallback(async () => {
-    if (!scanPath.trim()) {
+  const fetchPolicies = useCallback(async (pathOverride) => {
+    const requestedPath = typeof pathOverride === "string" ? pathOverride.trim() : scanPath.trim();
+    if (!requestedPath) {
       showNotice("error", "조회할 폴더 경로를 입력하세요.");
       return;
     }
 
+    const requestSequence = ++policyFetchSequence.current;
     setLoading((prev) => ({ ...prev, policies: true }));
     try {
-      const data = await requestJson(`/policies?path=${encodeURIComponent(scanPath.trim())}`);
+      const data = await requestJson(
+        `/policies?path=${encodeURIComponent(requestedPath)}&_=${Date.now()}`
+      );
+      if (requestSequence !== policyFetchSequence.current) return;
       const result = Array.isArray(data) ? data : data.policies || [];
       setPolicies(result);
       setScanRootPolicy(Array.isArray(data) ? null : data.scan_root_effective_policy || null);
       showNotice("success", `${result.length}개의 정책을 불러왔습니다.`);
     } catch (error) {
+      if (requestSequence !== policyFetchSequence.current) return;
       setPolicies([]);
       setScanRootPolicy(null);
       showNotice("error", `정책 목록을 불러오지 못했습니다. (${error.message})`);
     } finally {
-      setLoading((prev) => ({ ...prev, policies: false }));
+      if (requestSequence === policyFetchSequence.current) {
+        setLoading((prev) => ({ ...prev, policies: false }));
+      }
     }
   }, [requestJson, scanPath, showNotice]);
 
+  const selectPolicyTarget = useCallback((file) => {
+    const targetFile = String(file?.absolute_path || "").trim();
+    if (!targetFile) return;
+
+    const suggestedRoot = file?.type === "directory" ? targetFile : parentDirectory(targetFile);
+    // 대상을 고르면 아래 정책 목록이 보는 폴더도 같이 옮긴다.
+    // 예전에는 scanPath 가 비어 있을 때만 채워서, 한 번 다른 폴더를 스캔해두면
+    // 그 값이 계속 남았다 -> 저장이 400 으로 막혔다.
+    setScanPath(suggestedRoot);
+    setPolicyForm((current) => ({
+      ...current,
+      target_file: targetFile,
+      rule_id: current.rule_id.trim() || createRuleId(targetFile)
+    }));
+  }, []);
+
   const submitPolicy = async (event) => {
     event.preventDefault();
-    if (!policyForm.target_file.trim() || !policyForm.rule_id.trim() || !scanPath.trim()) {
-      showNotice("error", "대상 파일 경로, 정책 ID, 정책 루트(조회 경로)는 필수입니다.");
+    const targetFile = policyForm.target_file.trim();
+    if (!targetFile) {
+      showNotice("error", "정책을 적용할 파일 또는 폴더를 먼저 선택하세요.");
       return;
     }
+
+    const ruleId = policyForm.rule_id.trim() || createRuleId(targetFile);
+    // 정책 저장 범위(policy_root)는 '지금 보고 있는 폴더'가 아니라 '대상이 있는 폴더'다.
+    // scanPath 를 쓰면 다른 폴더를 보는 중일 때 서버가 400 target_outside_policy_root 로 거부한다
+    // (api_server.py:538). 대상이 폴더여도 부모를 주면 검사를 통과한다.
+    const policyRoot = parentDirectory(targetFile);
+    const payload = {
+      ...policyForm,
+      target_file: targetFile,
+      rule_id: ruleId,
+      policy_root: policyRoot
+    };
+
+    setPolicyForm((current) => ({ ...current, rule_id: ruleId }));
+    setScanPath(policyRoot);
 
     setLoading((prev) => ({ ...prev, submit: true }));
     try {
       await requestJson("/policy", {
         method: "POST",
-        body: JSON.stringify({ ...policyForm, policy_root: scanPath.trim() })
+        body: JSON.stringify(payload)
       });
       showNotice("success", "정책이 성공적으로 주입/수정되었습니다.");
-      if (scanPath.trim()) {
-        await fetchPolicies();
-      }
+      await fetchPolicies(policyRoot);
     } catch (error) {
       showNotice("error", `정책 저장 실패: ${error.message}`);
     } finally {
@@ -191,6 +245,26 @@ function App() {
       auto_close: Boolean(policy.auto_close)
     });
     showNotice("success", "선택한 정책을 수정 폼에 불러왔습니다.");
+  };
+
+  const createPolicyForTarget = (target) => {
+    const targetFile = String(target?.target_file || "").trim();
+    if (!targetFile) return;
+    setPolicyForm({
+      target_file: targetFile,
+      rule_id: createRuleId(targetFile),
+      start: EMPTY_CONTEXT_VALUE,
+      end: EMPTY_CONTEXT_VALUE,
+      wifi: EMPTY_CONTEXT_VALUE,
+      bt: EMPTY_CONTEXT_VALUE,
+      process: EMPTY_CONTEXT_VALUE,
+      network: EMPTY_CONTEXT_VALUE,
+      device: EMPTY_CONTEXT_VALUE,
+      action: "deny",
+      hide: false,
+      auto_close: false
+    });
+    showNotice("success", "정책이 없는 항목을 새 정책 대상으로 선택했습니다.");
   };
 
   const deletePolicy = async (targetFile, ruleId) => {
@@ -245,6 +319,7 @@ function App() {
             showHiddenProcesses={showHiddenProcesses}
             onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
             onChange={setPolicyForm}
+            onTargetSelect={selectPolicyTarget}
             onSubmit={submitPolicy}
           />
         </section>
@@ -256,6 +331,7 @@ function App() {
           loading={loading}
           onScanPathChange={setScanPath}
           onScan={fetchPolicies}
+          onCreate={createPolicyForTarget}
           onEdit={editPolicy}
           onDelete={deletePolicy}
         />
@@ -460,7 +536,7 @@ function ContextList({ icon: Icon, title, items, emptyText, renderItem, action, 
   );
 }
 
-function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onSubmit }) {
+function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onTargetSelect, onSubmit }) {
   const [isFileBrowserOpen, setIsFileBrowserOpen] = useState(false);
   const [targetKind, setTargetKind] = useState("file");
   const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
@@ -566,10 +642,9 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
               <File className="h-4 w-4 shrink-0 text-sky-300" />
             )}
             <span className={form.target_file ? "min-w-0 flex-1 truncate" : "min-w-0 flex-1 truncate text-slate-500"}>
+              {/* 저장은 더 이상 스캔 폴더에 묶여 있지 않다. 스캔 폴더를 먼저 고르라는 안내를 뺀다 */}
               {form.target_file ||
-                (policyRoot
-                  ? `서버에서 정책 대상 ${targetKind === "directory" ? "폴더" : "파일"} 선택`
-                  : "먼저 스캔 폴더를 선택하세요.")}
+                `서버에서 정책 대상 ${targetKind === "directory" ? "폴더" : "파일"} 선택`}
             </span>
           </button>
         </label>
@@ -685,10 +760,9 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
         isOpen={isFileBrowserOpen}
         mode={targetKind}
         initialPath={policyRoot}
-        lockToInitialPath={Boolean(policyRoot)}
         onClose={() => setIsFileBrowserOpen(false)}
         onSelect={(file) => {
-          update("target_file", file.absolute_path);
+          onTargetSelect(file);
           setIsFileBrowserOpen(false);
         }}
       />
@@ -700,7 +774,6 @@ function ServerFileBrowserModal({
   isOpen,
   mode = "file",
   initialPath = "",
-  lockToInitialPath = false,
   onClose,
   onSelect
 }) {
@@ -763,11 +836,6 @@ function ServerFileBrowserModal({
   const parentPath = browserData?.parent_path;
   const items = browserData?.items || [];
   const isDirectoryMode = mode === "directory";
-  const isAtSelectionRoot = Boolean(
-    lockToInitialPath &&
-    initialPath &&
-    currentAbsolutePath === initialPath
-  );
 
   const chooseFile = (file) => {
     if (isDirectoryMode || !file?.selectable) return;
@@ -814,7 +882,7 @@ function ServerFileBrowserModal({
             <button
               type="button"
               onClick={() => parentPath !== null && loadPath(parentPath || "")}
-              disabled={loading || parentPath === null || parentPath === undefined || isAtSelectionRoot}
+              disabled={loading || parentPath === null || parentPath === undefined}
               className="inline-flex items-center gap-2 rounded-md border border-slate-700 px-3 py-2 text-sm font-semibold text-slate-100 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <ChevronUp className="h-4 w-4" />
@@ -918,7 +986,7 @@ function ServerFileBrowserModal({
   );
 }
 
-function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathChange, onScan, onEdit, onDelete }) {
+function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathChange, onScan, onCreate, onEdit, onDelete }) {
   const [isFolderBrowserOpen, setIsFolderBrowserOpen] = useState(false);
 
   return (
@@ -989,6 +1057,7 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                 policies.map((policy, index) => {
                   const targetFile = policy.target_file || policy.path || policy.file_path;
                   const isDirectory = policy.target_type === "directory";
+                  const hasDirectPolicy = policy.policy_state === "direct" || Boolean(policy.rule_id);
                   return (
                     <tr key={`${targetFile}-${index}`} className="align-top text-slate-200">
                       <td className="max-w-xs px-4 py-3 text-sky-100">
@@ -1001,7 +1070,13 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                           <span className="truncate">{policy.file_name || targetFile}</span>
                         </span>
                       </td>
-                      <td className="px-4 py-3">{policy.rule_id || "-"}</td>
+                      <td className="px-4 py-3">
+                        {hasDirectPolicy ? policy.rule_id || "-" : (
+                          <span className="text-slate-400">
+                            {policy.policy_state === "inherited" ? `상속 · ${policy.inherited_rule_id || "조건부"}` : "정책 없음"}
+                          </span>
+                        )}
+                      </td>
                       <td className="px-4 py-3">{policy.start_t || policy.start || "-"}</td>
                       <td className="px-4 py-3">{policy.end_t || policy.end || "-"}</td>
                       <td className="px-4 py-3">{policy.wifi || "-"}</td>
@@ -1011,7 +1086,11 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                       <td className="max-w-xs break-all px-4 py-3">{policy.device || "-"}</td>
                       <td className="px-4 py-3">
                         <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
-                          {policy.action === "deny" && policy.hide ? "deny + hide" : policy.action || "-"}
+                          {hasDirectPolicy
+                            ? (policy.action === "deny" && policy.hide ? "deny + hide" : policy.action || "-")
+                            : (policy.effective_action
+                                ? `${policy.effective_action}${policy.effective_hide ? " + hide" : ""} (상속)`
+                                : policy.policy_state === "inherited" ? "조건부 상속" : "-")}
                         </span>
                       </td>
                       <td className="px-4 py-3">
@@ -1019,6 +1098,8 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex justify-end gap-2">
+                          {hasDirectPolicy ? (
+                            <>
                           <button
                             onClick={() => onEdit(policy)}
                             className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-100 transition hover:bg-sky-500/20"
@@ -1034,6 +1115,16 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                             {loading.delete === `${targetFile}:${policy.rule_id || ""}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
                             삭제
                           </button>
+                            </>
+                          ) : (
+                            <button
+                              onClick={() => onCreate(policy)}
+                              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-400/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition hover:bg-emerald-500/20"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              정책 추가
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -1059,6 +1150,32 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
 }
 
 function PriorityStatusBadge({ policy }) {
+  if (policy.policy_state === "none") {
+    return (
+      <span className="rounded-full bg-slate-700/40 px-2 py-1 text-xs font-semibold text-slate-300">
+        직접 정책 없음
+      </span>
+    );
+  }
+
+  if (policy.policy_state === "inherited") {
+    return policy.effective_action ? (
+      <span
+        className="rounded-full bg-amber-500/10 px-2 py-1 text-xs font-semibold text-amber-200"
+        title={`상속 출처: ${policy.inherited_from || "-"}`}
+      >
+        상속 적용 중
+      </span>
+    ) : (
+      <span
+        className="rounded-full bg-slate-700/40 px-2 py-1 text-xs font-semibold text-slate-300"
+        title={`상속 출처: ${policy.inherited_from || "-"}`}
+      >
+        조건부 상속
+      </span>
+    );
+  }
+
   if (policy.parse_error) {
     return (
       <span className="rounded-full bg-red-500/10 px-2 py-1 text-xs font-semibold text-red-200">

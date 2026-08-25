@@ -22,11 +22,19 @@ external_module/ext_helper
 
 /Claude/
 
+# Claude Code 개인 설정 (커밋하지 않음)
+.claude/settings.local.json
+
 /log/
 # Runtime logs
 *.log
 out.log
 fuse_log.txt
+fuse_log.txt.1
 
 # test.sh webui mode state (logs, pids)
 .webui_test/
+
+# QA/autorun 산출물 (시험 문서·케이스별 리포트·종합표)
+QA/.autorun/
+QA/.last_autorun.md

@@ -48,9 +48,9 @@ build_all() {
 
     run_step make context_aggregator
     run_step make caafs_daemon
-    run_step make -C external_module
     run_step make -C detector wifi_detector bt_detector_dbus process_detector gateway_detector dev_detector
     run_step python3 -m py_compile src/backend/api_server.py src/external_app.py
+    run_step make test
 
     if [ -f src/frontend/package.json ]; then
         need_cmd npm
@@ -130,7 +130,6 @@ wait_for_port() {
 run_webui() {
     need_cmd mountpoint
     need_cmd script
-    need_cmd sudo
 
     if [ -d "$WEBUI_PID_DIR" ] && find "$WEBUI_PID_DIR" -name '*.pid' -print -quit 2>/dev/null | grep -q .; then
         printf 'A webui session looks like it is already running. Run `%s stop` first.\n' "$0" >&2
@@ -143,9 +142,6 @@ run_webui() {
     mkdir -p -m 0755 "$DATA_DIR"
     mkdir -p "$WEBUI_LOG_DIR" "$WEBUI_PID_DIR"
 
-    log "sudo is needed to mount FUSE -- asking once up front."
-    sudo -v
-
     log "[1/4] Starting context_aggregator"
     # Runs inside a pty via `script`: it uses ncurses, which needs a real
     # terminal device to initialize even when nothing is watching it live.
@@ -155,17 +151,30 @@ run_webui() {
     sleep 1
 
     log "[2/4] Mounting caafs_daemon (FUSE) at ${MOUNT_DIR}"
-    # Deliberately NOT run via setsid: some sudo configs cache credentials
-    # per-tty (tty_tickets), and detaching into a new session here can make
-    # sudo prompt again despite the `sudo -v` above. Keeping it attached to
-    # this shell's session avoids that, and it still survives this script
-    # exiting (background jobs aren't SIGHUP'd when a non-interactive
-    # script's shell exits).
-    sudo "${ROOT_DIR}/caafs_daemon" "$MOUNT_DIR" -f -s -d -o allow_other \
+    # Run as the invoking user, NOT root.
+    #
+    # The daemon creates the backing files under $DATA_DIR on our behalf, so
+    # whoever runs it ends up owning them. As root, everything under
+    # /tmp/fuse_root becomes root-owned, and api_server.py -- which runs as the
+    # normal user -- can no longer set the user.cafs.policy xattr on those files
+    # (a user.* xattr may only be set by the file's owner, regardless of the
+    # file mode). That surfaced as every POST /api/policy returning 500.
+    # See 트러블슈팅/2026-08-16_웹UI_정책저장_500.md.
+    #
+    # Root is not required to mount: fusermount3 is setuid. -o allow_other is
+    # not root-only either -- /etc/fuse.conf carries user_allow_other, which
+    # SETUP.sh:41 installs.
+    #
+    # 로그 위치를 CAAFS_LOG_FILE 로 못 박는다. 안 주면 데몬이 '시작한 디렉터리' 를
+    # 쓰는데, libfuse 가 chdir("/") 를 하므로 그 전에 굳혀야 한다
+    # (init_log_path(), fuse_passthrough.c). 경위는
+    # 트러블슈팅/2026-08-18_fuse_log가_루트에_쌓인다.md
+    ( cd "$ROOT_DIR" && CAAFS_LOG_FILE="${ROOT_DIR}/fuse_log.txt" \
+        exec ./caafs_daemon "$MOUNT_DIR" -f -s -d -o allow_other ) \
         >"${WEBUI_LOG_DIR}/fuse.log" 2>&1 &
     echo "$!" >"${WEBUI_PID_DIR}/fuse.pid"
     if ! wait_for_mount "$MOUNT_DIR" 20; then
-        log "FUSE did not mount within 20s. Check ${WEBUI_LOG_DIR}/fuse.log (sudo rights, already mounted, libfuse install)."
+        log "FUSE did not mount within 20s. Check ${WEBUI_LOG_DIR}/fuse.log (already mounted, /etc/fuse.conf user_allow_other, libfuse install)."
         exit 1
     fi
 
@@ -173,6 +182,7 @@ run_webui() {
     (
         export PORT="$API_PORT"
         export CAAFS_FILE_ROOT="$MOUNT_DIR"
+        export CAAFS_POLICY_BACKING_ROOT="$DATA_DIR"
         start_background_service "api" python3 "${ROOT_DIR}/src/backend/api_server.py"
     )
     if ! wait_for_port "$API_PORT" "API server" 20; then
@@ -204,6 +214,27 @@ run_webui() {
     log "empty Wi-Fi/BT/process context is expected while checking the web UI."
 }
 
+# run 모드는 gnome-terminal 로 띄워서 PID 를 못 잡는다(터미널이 바로 반환하고
+# 실제 프로세스는 gnome-terminal-server 밑에 붙는다). 그래서 이름으로 찾아 끈다.
+# 패턴은 이 프로젝트 것만 잡히게 구체적으로 쓴다.
+stop_by_pattern() {
+    local label="$1" pattern="$2" pids
+
+    pids="$(pgrep -f "$pattern" 2>/dev/null || true)"
+    [ -z "$pids" ] && return 0
+
+    log "Stopping $label ($(echo $pids))"
+    # shellcheck disable=SC2086
+    kill -TERM $pids 2>/dev/null || sudo kill -TERM $pids 2>/dev/null || true
+    sleep 1
+
+    pids="$(pgrep -f "$pattern" 2>/dev/null || true)"
+    if [ -n "$pids" ]; then
+        # shellcheck disable=SC2086
+        kill -KILL $pids 2>/dev/null || sudo kill -KILL $pids 2>/dev/null || true
+    fi
+}
+
 stop_webui() {
     local fuse_pid=""
 
@@ -214,7 +245,7 @@ stop_webui() {
             name="$(basename "$pid_file" .pid)"
             pid="$(cat "$pid_file")"
             if [ "$name" = "fuse" ]; then
-                fuse_pid="$pid" # torn down below via unmount (needs sudo either way)
+                fuse_pid="$pid" # torn down below via unmount
                 continue
             fi
             if kill -0 "$pid" 2>/dev/null; then
@@ -227,17 +258,31 @@ stop_webui() {
 
     if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
         log "Unmounting FUSE at ${MOUNT_DIR}"
-        sudo fusermount3 -u "$MOUNT_DIR" 2>/dev/null \
-            || sudo fusermount -u "$MOUNT_DIR" 2>/dev/null \
+        # We now mount as the normal user, so plain fusermount3 succeeds and no
+        # password prompt appears. The sudo fallbacks stay for leftovers from an
+        # older run that still mounted as root.
+        fusermount3 -u "$MOUNT_DIR" 2>/dev/null \
+            || fusermount -u "$MOUNT_DIR" 2>/dev/null \
+            || sudo fusermount3 -u "$MOUNT_DIR" 2>/dev/null \
             || sudo umount "$MOUNT_DIR" 2>/dev/null \
             || log "Could not unmount ${MOUNT_DIR} -- check manually."
     fi
 
     if [ -n "$fuse_pid" ] && kill -0 "$fuse_pid" 2>/dev/null; then
         log "caafs_daemon (pid $fuse_pid) still alive after unmount attempt -- killing it directly."
-        sudo kill -TERM "$fuse_pid" 2>/dev/null || true
+        kill -TERM "$fuse_pid" 2>/dev/null || sudo kill -TERM "$fuse_pid" 2>/dev/null || true
     fi
     rm -f "${WEBUI_PID_DIR}/fuse.pid"
+
+    # PID 파일에 안 잡히는 것들을 이름으로 쓸어담는다.
+    # webui 모드는 위에서 대부분 끝나지만, run 모드(gnome-terminal)로 띄운
+    # 스택은 여기서만 정리된다. 감지기와 external_app 도 여기서 잡는다.
+    stop_by_pattern "context_aggregator" "context_aggregator"
+    stop_by_pattern "api_server" "src/backend/api_server.py"
+    stop_by_pattern "external_app" "src/external_app.py"
+    stop_by_pattern "frontend" "vite.*--port ${FRONTEND_PORT}|npm run dev -- --port ${FRONTEND_PORT}"
+    stop_by_pattern "detectors" "detector/(wifi|bt|process|gateway|dev)_detector|detector/bt_detector_dbus"
+    stop_by_pattern "caafs_daemon" "caafs_daemon ${MOUNT_DIR}"
 
     log "Cleaned up."
 }
@@ -253,10 +298,12 @@ run_all() {
     terminal_cmd "aggregator" "cd '$ROOT_DIR' && ./context_aggregator" &
     sleep 1
 
-    terminal_cmd "fuse" "cd '$ROOT_DIR' && sudo ./caafs_daemon '$MOUNT_DIR' -f -s -d -o allow_other" &
+    # sudo 없이 띄운다 — 백업 파일을 사용자 소유로 만들어야 api_server 가 정책(xattr)을
+    # 쓸 수 있다. 자세한 내용은 트러블슈팅/2026-08-16_웹UI_정책저장_500.md
+    terminal_cmd "fuse" "cd '$ROOT_DIR' && CAAFS_LOG_FILE='${ROOT_DIR}/fuse_log.txt' ./caafs_daemon '$MOUNT_DIR' -f -s -d -o allow_other" &
     sleep 1
 
-    terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' python3 src/backend/api_server.py" &
+    terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' CAAFS_POLICY_BACKING_ROOT='$DATA_DIR' python3 src/backend/api_server.py" &
     sleep 1
 
     terminal_cmd "external-app" "cd '$ROOT_DIR' && CAAFS_DATA_ROOT='$DATA_DIR' CAAFS_CONTEXT_API='http://127.0.0.1:$API_PORT/api/context' python3 src/external_app.py" &

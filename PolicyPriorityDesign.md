@@ -17,7 +17,7 @@
 - 웹 UI에서 이제 폴더에도 정책을 걸 수 있게 됐지만, FUSE가 폴더 xattr을 전혀 안 보기
   때문에 실제로는 아무 효과가 없습니다. 이 문서가 그 간극을 메우는 설계입니다.
 - **정책 문자열의 필드 분해(part_count 분기) 자체는 이 문서의 범위가 아닙니다** — 그건
-  별도로 관리 중이며 건드리지 않습니다. 아래에서 `evaluate_policy_line`에 필요한 변경은
+  별도로 관리 중이며 건드리지 않습니다. 아래에서 `policy_eval_line`에 필요한 변경은
   액션 키워드 분기 끝에 두 줄 추가하는 것뿐입니다 (`show`, `auto_run`).
 
 ## 우선순위 규칙 (정리)
@@ -27,7 +27,7 @@
    **조건에 맞는 정책 라인을 처음 찾은 노드에서 멈춘다.** 몇 단계든 끝까지 올라간다 —
    중간에 정책 없는 폴더가 여러 겹 껴 있어도 그냥 건너뛰듯 통과한다.
 2. **같은 노드 안에서 여러 줄이 동시에 매치**: 작성 순서가 아니라 **위험도 순**으로 고른다.
-   `deny` > `read_only` > (`show`, `auto_run` — 동급).
+   명시적 허용 예외인 `show` > `deny` > `read_only` > `auto_run` 순서로 선택한다.
 3. **hide는 별도의 위험도 단계가 아니라, deny에 붙는 가시성 옵션이다.**
    `deny`와 `deny+hide`는 접근을 막는다는 점에서 동급 — hide는 "부모 목록에 보이느냐"만
    결정한다.
@@ -41,9 +41,10 @@
 
 | 위험도 | action / hide 조합 |
 |---|---|
-| 3 (최고) | `deny` (hide 여부 무관) |
+| 4 (최고) | `show` (명시적 허용 예외) |
+| 3 | `deny` (hide 여부 무관) |
 | 2 | `read_only` |
-| 1 | `show`, `auto_run` (동급 — 둘 다 "허용" 쪽) |
+| 1 | `auto_run` |
 | 0 (경쟁 제외) | 매치 안 됨 |
 
 ## 상태 코드 확장
@@ -67,10 +68,10 @@
 4 = DENY_ACCESS_HIDE
 5 = SHOW_ALLOW    (탐색 중단 + 허용 확정)
 6 = AUTO_RUN_ALLOW (탐색 중단 + 허용 확정)
-(1 = 레거시 hide, evaluate_policy_line이 실제로 리턴하는 경로는 없어서 사실상 미사용)
+(1 = 명시적 hide)
 ```
 
-### `evaluate_policy_line`에 필요한 추가 (두 줄)
+### `policy_eval_line`에 필요한 추가 (두 줄)
 
 지금 `action_str`이 "show"나 "auto_run"이면 어떤 strstr 분기에도 안 걸려서 그냥 0을
 리턴합니다 — "조건 자체가 안 맞음"과 구분이 안 됩니다. if/else 체인 맨 끝에 두 줄만
@@ -121,7 +122,7 @@ static int evaluate_policy_node(const char *path, char *out_action) {
         line = trim_spaces(line);
         if (line[0] != '\0') {
             char local_action[64] = {0};
-            int status = evaluate_policy_line(line, current_hour, local_action);
+            int status = policy_eval_line(line, current_hour, shm_read(), local_action, sizeof(local_action));
             if (status != 0 && severity_rank(status) > best_rank) {
                 best_rank = severity_rank(status);
                 best_status = status;
@@ -176,7 +177,7 @@ static int resolve_policy(const char *path, char *out_action, bool *matched_at_s
 
 | 콜백 | 대상 경로 | 처리 |
 |---|---|---|
-| `caf_opendir` | `path` | **정책 게이트 없음 — 항상 성공** (아래 "폴더의 hide 처리" 참고) |
+| `caf_opendir` | `path` | **hide 게이트 있음**(2026-08-24 확인) — `HIDE`/`DENY_HIDE` 이고 `matched_at_self` 가 아니면 `-ENOENT`. `deny`(hide 아님)는 통과한다 (아래 "폴더의 hide 처리" 참고) |
 | `caf_readdir` (자식별) | `childpath` | 아래 "폴더의 hide 처리" 규칙대로 숨김 여부 결정 |
 | `caf_open` | `path` | 2/3/4 → 기존 분기 로직 그대로, 함수 호출만 교체 |
 | `caf_write` | `path` | 2/3/4 → 기존 분기 로직 그대로, 함수 호출만 교체 |
@@ -281,7 +282,7 @@ D의 show는 여전히 유효하지만 탐색기로는 그 앞(C)에서 막혀�
 2. **실제 열기 (FUSE)**: `xdg-open`이 띄운 앱이 실제로 파일을 열 때는 여전히
    `caf_open` → `resolve_policy`를 거칩니다.
 
-`evaluate_policy_line`이 `auto_run`을 인식하지 않으면(상태 코드 섹션 참고), 2번
+`policy_eval_line`이 `auto_run`을 인식하지 않으면(상태 코드 섹션 참고), 2번
 단계에서 D 자신의 auto_run 줄이 무시되고 조상(B)의 deny를 그대로 상속받아 **실행은
 시도되지만 실제로는 -EACCES로 열기가 실패**하는 상황이 생깁니다. `auto_run`을
 `AUTO_RUN_ALLOW`(status 6)로 인식하게 하면, D 자신에서 탐색이 멈추고 조상의 deny를
@@ -302,13 +303,13 @@ D의 show는 여전히 유효하지만 탐색기로는 그 앞(C)에서 막혀�
   비용이 크지 않음. `matched_at_self` 추적은 정수 하나 더 기록하는 수준이라 추가 비용
   없음. **지금 단계에서 캐싱은 넣지 말 것** — xattr 변경/컨텍스트 변경 시 무효화 로직이
   또 필요해져서, 애초에 캐시를 끈 이유(문맥이 자주 바뀜)와 충돌함.
-- **레거시 status 1**: `evaluate_policy_line`이 실제로 리턴하는 경로가 없는 죽은 분기지만,
+- **status 1**: 명시적 `hide` 액션이 일치할 때 사용하는 분기이며,
   `severity_rank`에서 `4`와 동급으로 방어적으로 처리해두면 됨.
 
 ## 웹 UI 미리보기와의 관계
 
 `api_server.py`의 `annotate_priority_preview`([api_server.py](src/backend/api_server.py))가
-이미 **같은 노드 안에서 deny>read_only>show 위험도 판정**을 구현해서 정책 설정기 화면에
+이미 **같은 노드 안에서 show>deny>read_only 우선순위 판정**을 구현해서 정책 설정기 화면에
 "지금 상태" 배지로 보여주고 있습니다 (hide는 위 표와 동일하게 deny와 동급으로 처리,
 `auto_run`은 그 경쟁에 안 낌 — FUSE 쪽에서 `auto_run`을 이 문서처럼 접근 판정에
 편입시키더라도, 이는 어디까지나 FUSE 내부의 조상 상속 처리를 위한 것이지 "auto_run이

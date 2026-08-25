@@ -7,8 +7,10 @@ cleanup() {
     echo ""
     echo "[cleanup] 종료 처리 중..."
 
-    # 1. FUSE 언마운트 (root로 마운트했으므로 sudo)
-    sudo umount "$MOUNT" 2>/dev/null
+    # 1. FUSE 언마운트
+    # 사용자 권한으로 마운트하므로 fusermount3 만으로 내려간다.
+    # sudo 는 예전(root 마운트) 잔존물 대비용 폴백이다.
+    fusermount3 -u "$MOUNT" 2>/dev/null || sudo umount "$MOUNT" 2>/dev/null
 
     # 2. 감지기·aggregator 프로세스 종료
     sudo pkill -f context_aggregator 2>/dev/null
@@ -98,10 +100,18 @@ ip route show default         # 동글만 남았는지 확인용 출력
 gnome-terminal --window --zoom=0.5 --title="aggregator" -- bash -c "make context_aggregator && ./context_aggregator; echo '[종료됨] Enter로 창 닫기'; read" &
 
 
-gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make caafs_daemon && sudo ./caafs_daemon $MOUNT -f -s -d -o allow_other; echo '[종료됨] Enter로 창 닫기'; read" &
+# sudo 없이 띄운다 — root 로 띄우면 /tmp/fuse_root 의 파일이 root 소유가 되어
+# 일반 사용자로 도는 api_server 가 정책(xattr)을 못 쓴다(POST /api/policy 가 500).
+# 마운트에 root 는 필요 없다(fusermount3 이 setuid). -o allow_other 도 /etc/fuse.conf 의
+# user_allow_other 로 일반 사용자가 쓸 수 있다.
+# 자세한 내용은 트러블슈팅/2026-08-16_웹UI_정책저장_500.md
+# CAAFS_LOG_FILE 로 로그 위치를 못 박는다 — 트러블슈팅/2026-08-18_fuse_log가_루트에_쌓인다.md
+gnome-terminal --window --zoom=0.7 --title="fuse"       -- bash -c "make caafs_daemon && CAAFS_LOG_FILE='$PWD/fuse_log.txt' ./caafs_daemon $MOUNT -f -s -d -o allow_other; echo '[종료됨] Enter로 창 닫기'; read" &
 
 
-read -p "fuse 비밀번호 입력 완료 후 Enter..."
+# 비밀번호 입력이 없어졌지만, 마운트가 올라올 때까지는 기다려야 한다.
+# 아래 external_app 이 /tmp/fuse_root 를 필요로 한다.
+read -p "fuse 창이 뜨고 마운트가 올라온 뒤 Enter..."
 
 # === External App 실행 ==================================================
 # 접근 거부(deny)/읽기전용 위반 팝업 표시, auto_run 정책 자동 실행 담당.
@@ -188,7 +198,8 @@ echo '[종료됨] Enter로 창 닫기';
 read" &
 
 # 수집기의 창이 작은 경우 9개 여도 2만 짤려서 출력 되는 경우가 있으나, 새 장치를 꽂거나 하면 정상 출력됨
-# remove의 경우, 모니터링용 출력을 안지우는 경우가 있었음 코드 수정 필요.
+# (해결됨) 장치 remove 시 이전 행이 화면에 남던 문제는 context_aggregator.c 에서 처리됨.
+#          항목 수가 줄면 남은 행을 지운다: BT 189행, DEVICE 429-433행, WiFi/PROCESS 동일 처리.
 
 
 # === Device Detector 실행 ==============================================

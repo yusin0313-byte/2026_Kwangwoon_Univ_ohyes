@@ -1,10 +1,10 @@
 CC := gcc
 
-# [패키지 환경 설정]
+# [패키지 환경 설정] 
 # 만약 libfuse3-dev를 설치하셨다면 아래 'fuse'를 'fuse3'로 변경하십시오.
 PKG_MODULES := gio-2.0 fuse3
 
-# [컴파일러 플래그]
+# [컴파일러 플래그] 
 # pkg-config로 필요한 모든 헤더 경로(-I)와 매크로(-D)를 한 번에 가져옵니다.
 CFLAGS := -Wall -g -Iinclude $(shell pkg-config --cflags $(PKG_MODULES))
 
@@ -25,7 +25,7 @@ TARGET_FUSE := caafs_daemon
 
 # =====================================================================
 
-.PHONY: all clean test test-c test-python qa qa-e2e qa-list qa-manual
+.PHONY: all clean test test-c test-python qa qa-e2e qa-list qa-manual qa-autorun
 
 all: $(TARGET_CTX) $(TARGET_FUSE)
 
@@ -76,3 +76,8 @@ qa-list:
 # 대화형이라 반드시 사람이 직접 실행해야 한다.  결과는 QA/.last_manual_report.md
 qa-manual:
 	bash QA/manual_qa.sh
+
+
+# auto_run/auto_close 실측 (X11 필요). 다른 QA 와 달리 GUI 앱을 띄운다.
+qa-autorun:
+	bash QA/autorun/run.sh
