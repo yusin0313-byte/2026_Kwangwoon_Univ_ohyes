@@ -226,6 +226,8 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
     `policy_severity()` 순위(`show` 5 > `deny+hide`/legacy `hide` 4 > `deny` 3 > `read_only` 2 >
     `auto_run` 1)로 하나를 고른다(`fuse_passthrough.c:444`). 정책 xattr 은 크기를 조회해
     `malloc` 하므로 **길이 상한이 없고**, 읽기에 실패하면 `POLICY_DENY`(fail-close)다.
+    단 `ENOENT`(아직 없는 경로)는 `ENODATA` 와 같이 통과다 — `create`/`rename_to` 는
+    없는 경로를 판정하므로, 막으면 **마운트에서 새 파일을 못 만든다**(2026-08-26 수정).
     문맥은 `shm_snapshot()`으로 **노드당 한 번만** 세마포어 안에서 복사해 모든 줄이 같은
     문맥으로 판정된다. **`api_server.py`의 미리보기(`_policy_severity()`)는 아직 hide를
     구분하지 않아** `deny` vs `deny+hide`가 같이 걸리면 화면 표시가 데몬 판정과 갈릴 수 있다

@@ -85,7 +85,7 @@ fi
 
 # ---------------------------------------------------------------------------
 if qa_should_run 6; then
-qa_case "6. 도달 가능성 — 중간 폴더가 숨으면 그 아래 show 는 탐색으로 못 간다"
+qa_case "6. 도달 가능성 — 중간 폴더가 숨으면 전체 경로를 알아도 못 연다"
 
     # PolicyPriorityDesign.md "도달 가능성 주의사항" 을 고정한다.
     #   outer(deny+hide) ⊃ hidden_child(정책 없음 → 숨음) ⊃ deep.txt(show)
@@ -95,8 +95,10 @@ qa_case "6. 도달 가능성 — 중간 폴더가 숨으면 그 아래 show 는 
     # 중간 폴더가 목록에서 사라져 탐색으로는 도달할 수 없다
     qa_assert_hidden "outer/hidden_child"
 
-    # 다만 전체 경로를 직접 알고 열면 자기 show 에서 멈추므로 열린다
-    qa_assert_readable "outer/hidden_child/deep.txt" "data"
+    # 전체 경로를 직접 열어도 막힌다 — 숨은 중간 폴더의 getattr 이 -ENOENT 라
+    # 커널 경로 해석이 거기서 끝나고 deep.txt 의 show 까지 가지 못한다.
+    # (2026-08-26 확정. 그 전에는 "직접 열면 열린다" 로 기대하고 있었다)
+    qa_assert_denied "outer/hidden_child/deep.txt"
 fi
 
 qa_report

@@ -4,14 +4,16 @@
 USB·WiFi 동글 없이 돈다.
 
 > **실측 결과와 다음 단계는 [`결과_및_다음단계.md`](결과_및_다음단계.md) 에 있다.**
-> 2026-08-23 기준: auto_run 정상, auto_close 는 네 가지 방식으로 깨진다.
+> (2026-08-26 실측 — **전 15회차 FAIL 0.** auto_run·auto_close 둘 다 정상이고, 수정한
+> `.docx`/`.pptx` 도 UNO 로 저장한 뒤 닫힌다. gedit 처럼 UNO 가 없는 앱만 저장 대화상자에
+> 막힌다.)
 
 계획 문서: `plans/PLAN_autorun_테스트_2026-08-22.md`
 
 ## 쓰는 법
 
 ```bash
-bash QA/autorun/fixtures.sh          # 시험 문서 만들기 (한 번만)
+bash QA/autorun/fixtures.sh          # 시험 문서 만들기 (한 번만. --media 로 png,zip,mp4,noext 도)
 bash QA/autorun/run.sh --only 1      # 1번 회차만 — 처음엔 이것부터
 bash QA/autorun/run.sh               # 전 회차 (15회, 35~45분)
 ```
@@ -104,7 +106,7 @@ bash QA/autorun/run.sh               # 전 회차 (15회, 35~45분)
 |---|---|
 | `[auto_run]` 줄이 없다 | `정책 미인식 — [auto_run] 로그가 없다` |
 | 로그는 있는데 창이 없다 | `앱이 안 떴다 — 연결 프로그램 또는 4초 타임아웃` |
-| `closed via process fallback` | `창 추적 실패로 pkill 폴백을 탔다` |
+| `closed via process fallback` | `창 추적 실패로 pkill 폴백을 탔다` — **지금은 뜰 수 없다.** `external_app.py:499` 가 폴백을 없앴다(2026-08-25) |
 | 제목이 안 맞는 창이 그 사이 떴다 | 판정에서 빼고 목록만 남긴다 |
 
 ## 주의
@@ -131,4 +133,6 @@ bash QA/autorun/run.sh               # 전 회차 (15회, 35~45분)
   --api-port <N>  api_server 포트 (기본 5000)
   --yes           soffice 종료 확인 질문 생략
   --keep          픽스처·문맥을 남긴다
+  --reset-lo      LibreOffice 프로필을 옆으로 치운다 (복구 대화상자 제거)
+  -h, --help      도움말
 ```

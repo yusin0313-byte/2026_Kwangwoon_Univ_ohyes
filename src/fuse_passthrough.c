@@ -484,8 +484,11 @@ static int evaluate_policy_node(const char *path, char *out_action)
     ssize_t policy_size = lgetxattr(fullpath, POLICY_XATTR_NAME, NULL, 0);
 
     if (policy_size < 0) {
-        /* 정책이 없거나 xattr 미지원 파일시스템이면 통과 */
-        if (errno == ENODATA || errno == ENOTSUP) {
+        /* 정책이 없거나 xattr 미지원 파일시스템이면 통과.
+           ENOENT 도 여기다 — create / rename_to 는 "아직 없는 경로"를 판정하므로
+           없는 것이 정상이다. 이 노드만 통과시키는 것이라 resolve_policy 는 그대로
+           부모로 올라가고, deny 폴더 안에 새 파일을 만드는 것은 여전히 막힌다. */
+        if (errno == ENODATA || errno == ENOTSUP || errno == ENOENT) {
             return POLICY_ALLOW;
         }
 
@@ -710,6 +713,135 @@ static int check_modification_policy(const char *operation,
     }
 
     return -EACCES;
+}
+
+
+/*===========================================================================
+ * 복사 시 정책 승계
+ *
+ *   cp 나 파일 관리자 붙여넣기는 데몬 눈에 "원본 열기 → 새 파일 만들기 → 쓰기" 로만
+ *   보인다. 원본과 사본을 잇는 정보가 커널에서 내려오지 않기 때문에(copy_file_range
+ *   로 내려올 때만 예외), 같은 프로세스가 연달아 한 일이라는 점으로 이어 붙인다.
+ *
+ *     caf_open   정책이 있는 파일을 읽기로 열면 → 그 정책을 pid 와 함께 적어 둔다
+ *     caf_create 같은 pid 가 TTL 안에 만든 새 파일에 → 적어 둔 정책을 붙인다
+ *===========================================================================*/
+
+#define COPY_HINT_SLOTS   8       /* 동시에 기억할 프로세스 수 — pid 당 1칸 */
+#define COPY_HINT_TTL_SEC 5       /* 이보다 오래된 기록은 남의 작업으로 본다 */
+#define COPY_HINT_MAX     4096    /* 기억할 정책 원문의 최대 길이 */
+
+struct copy_hint {
+    pid_t  pid;                       /* 원본을 연 프로세스 */
+    time_t ts;                        /* 연 시각 — TTL 판정에 쓴다 */
+    size_t len;                       /* 정책 원문 길이 (문자열이 아닐 수 있다) */
+    char   policy[COPY_HINT_MAX];     /* 원본의 user.cafs.policy 원문 */
+};
+
+static struct copy_hint copy_hints[COPY_HINT_SLOTS];
+
+/* 이 호출을 한 프로세스의 pid. FUSE 요청 밖에서 부르면(단위 테스트) 0 을 준다. */
+static pid_t copy_hint_caller_pid(void)
+{
+    struct fuse_context *ctx = fuse_get_context();
+
+    return ctx ? ctx->pid : 0;                     /* 0 이면 이어붙일 근거가 없다는 뜻 */
+}
+static pthread_mutex_t copy_hints_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* 정책이 걸린 파일을 열었을 때 그 정책을 pid 와 함께 적어 둔다.
+   fullpath: 백업 디렉터리 기준 실제 경로 */
+static void copy_hint_remember(const char *fullpath)
+{
+    char buf[COPY_HINT_MAX];
+    ssize_t len = lgetxattr(fullpath, POLICY_XATTR_NAME, buf, sizeof(buf));
+
+    if (len <= 0) {
+        return;                                    /* 정책이 없거나 너무 길다 — 기억할 것 없음 */
+    }
+
+    pid_t  pid = copy_hint_caller_pid();
+
+    if (pid == 0) {
+        return;                                    /* 호출자를 모르면 이어붙이지 않는다 */
+    }
+
+    time_t now = time(NULL);
+
+    pthread_mutex_lock(&copy_hints_lock);
+
+    int slot = 0;                                  /* 못 고르면 0번을 덮어쓴다 */
+    time_t oldest = copy_hints[0].ts;
+
+    for (int i = 0; i < COPY_HINT_SLOTS; i++) {
+        if (copy_hints[i].pid == pid) {            /* ① 같은 pid 칸이 있으면 그 자리를 갱신 */
+            slot = i;
+            break;
+        }
+
+        if (copy_hints[i].pid == 0 ||
+            now - copy_hints[i].ts > COPY_HINT_TTL_SEC) {
+            slot = i;                              /* ② 빈 칸이나 만료된 칸 */
+            break;
+        }
+
+        if (copy_hints[i].ts < oldest) {           /* ③ 다 찼으면 가장 오래된 칸 */
+            oldest = copy_hints[i].ts;
+            slot = i;
+        }
+    }
+
+    copy_hints[slot].pid = pid;
+    copy_hints[slot].ts  = now;
+    copy_hints[slot].len = (size_t)len;
+    memcpy(copy_hints[slot].policy, buf, (size_t)len);
+
+    pthread_mutex_unlock(&copy_hints_lock);
+}
+
+/* 새로 만든 파일에 직전에 읽은 원본의 정책을 붙인다.
+   path: 마운트 기준 경로(로그용) / fullpath: 백업 기준 실제 경로 */
+static void copy_hint_apply(const char *path, const char *fullpath)
+{
+    char   policy[COPY_HINT_MAX] = {0};
+    size_t len = 0;
+
+    pid_t  pid = copy_hint_caller_pid();
+
+    if (pid == 0) {
+        return;                                    /* 호출자를 모르면 이어붙이지 않는다 */
+    }
+
+    time_t now = time(NULL);
+
+    pthread_mutex_lock(&copy_hints_lock);
+
+    for (int i = 0; i < COPY_HINT_SLOTS; i++) {
+        if (copy_hints[i].pid != pid) {
+            continue;
+        }
+
+        if (now - copy_hints[i].ts <= COPY_HINT_TTL_SEC) {
+            len = copy_hints[i].len;
+            memcpy(policy, copy_hints[i].policy, len);
+        }
+
+        copy_hints[i].pid = 0;                     /* 한 번 쓰면 비운다 — 다음 파일에 또 붙지 않게 */
+        break;
+    }
+
+    pthread_mutex_unlock(&copy_hints_lock);
+
+    if (len == 0) {
+        return;                                    /* 이어붙일 원본이 없다 — 그냥 새 파일이다 */
+    }
+
+    if (lsetxattr(fullpath, POLICY_XATTR_NAME, policy, len, 0) == 0) {
+        write_log("[POLICY_COPY] path=%s size=%zu", path, len);
+    } else {
+        write_log("[POLICY_COPY] failed path=%s errno=%d msg=%s",
+                  path, errno, strerror(errno));
+    }
 }
 
 /*===========================================================================
@@ -1106,6 +1238,8 @@ static int caf_create(const char *path,
 
     fi->fh = fd;
 
+    copy_hint_apply(path, fullpath);           /* 직전에 읽은 원본이 있으면 그 정책을 사본에 붙인다 */
+
     write_log("op=create path=%s flags=%d mode=%o result=0",
               path,
               fi->flags,
@@ -1258,6 +1392,10 @@ static int caf_open(const char *path,
     }
 
     fi->fh = fd;
+
+    if ((fi->flags & O_ACCMODE) == O_RDONLY) {
+        copy_hint_remember(fullpath);          /* 읽기로 연 것만 복사 원본이 될 수 있다 */
+    }
 
     write_log("op=open path=%s flags=%d result=0",
               path,

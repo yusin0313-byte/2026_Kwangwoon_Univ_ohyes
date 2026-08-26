@@ -429,7 +429,7 @@ bool hide_from_listing = (status == POLICY_HIDE || status == POLICY_DENY_HIDE)
 - 폴더 B 자체를 숨기고 싶으면 → **B의 부모**에 hide를 건다
 
 부수 효과: 중간에 정책 없는 폴더가 끼면 그 폴더가 조상의 hide를 물려받아 사라지고,
-그 밑의 `show`는 **탐색기로 도달 불가능**해진다 (`PolicyPriorityDesign.md` "도달 가능성 주의사항").
+그 밑의 `show`는 **도달 불가능**해진다 — 목록에서만이 아니라 **전체 경로를 직접 열어도 막힌다**(2026-08-26 확인. 숨은 폴더의 `getattr` 이 `-ENOENT`). 자세한 것은 `PolicyPriorityDesign.md` "도달 가능성 주의사항".
 
 ### 함정 4 — `auto_run`은 상속되지 않는다 (FUSE와 external_app의 모델이 다르다)
 
@@ -693,7 +693,7 @@ else:
 |---|---|---|
 | 마운트 안 → 안, `mv` | ✅ **따라간다** | `caf_rename` → `rename(2)`. 같은 inode를 그대로 옮기므로 xattr이 붙어 있다 |
 | 마운트 안 → 안, `cp` (옵션 없음) | ❌ **사라진다** | `caf_create`로 새 inode. `cp`가 xattr을 읽지 않는다 |
-| 마운트 안 → 안, `cp --preserve=xattr` | ✅ **따라간다** | `.getxattr`/`.listxattr`/`.setxattr` 콜백이 전부 구현돼 있어 통과한다 |
+| 마운트 안 → 안, `cp --preserve=xattr` | ❌ **안 따라간다** | 2026-08-26 실측. `caf_setxattr` 이 `user.cafs.policy` 를 이름만 보고 `-EACCES` 로 막는다(F-1 게이트) — `cp` 는 경고만 내고 파일은 만든다. **정책을 옮기려면 백업 경로에서 하거나 웹 UI 로 다시 건다** |
 | 마운트 안 → 안, `cp -a` / `cp -p` | ⚠️ **실패한다** | `-a`/`-p`는 preserve를 강제 → `.chown`/`.utimens` 미구현으로 **하드 에러** (9번 답변) |
 | 마운트 → 마운트 밖 (같은 디스크라도) | ❌ **사라진다** | `mv`도 파일시스템 경계를 넘으면 copy + unlink가 된다 → `cp`와 동일 |
 | 마운트 → USB / 다른 디스크 | ❌ **사라진다** | 위 + 대상 FS가 xattr을 지원해야 함 (아래 별도 절) |
@@ -748,7 +748,7 @@ setfattr -x user.cafs.policy /tmp/fuse_mount/기밀문서.pdf   # deny 가 걸�
 |---|---|---|
 | 1 | ~~`caf_setxattr`/`caf_removexattr`에 정책 검사 추가 (F-1)~~ **2026-08-25 해결됨** | — |
 | 2 | `.chown`/`.utimens` 구현 (9번 답변 방법 A) → `cp -a`/`rsync -aX`가 정상 동작하게 됨 | 30분 |
-| 3 | 웹 UI·문서에 명시: "복사는 정책을 옮기지 않습니다. 정책까지 옮기려면 `cp --preserve=xattr` / `rsync -X` / `tar --xattrs`" — **2026-08-25 주의: `copy_file_range` 가 생겨 마운트 안 복사는 정책이 따라붙을 수 있다. 문구를 정하기 전에 e2e `07` 을 한 번 돌린다** | 문서 |
+| 3 | 웹 UI·문서에 명시: "복사는 정책을 옮기지 않습니다" — **2026-08-26 실측으로 확정.** 마운트 안에서는 `cp` 도 `cp --preserve=xattr` 도 정책을 못 옮긴다(후자는 `setxattr` 게이트에 막힘). 옮기려면 백업 경로(`/tmp/fuse_root`)에서 복사하거나 정책을 다시 건다 | 문서 |
 | 4 | 중요한 파일은 폴더 상속에 의존하지 말고 파일 자신에게 직접 걸도록 시나리오 재구성 | 시나리오 |
 
 ---
@@ -758,9 +758,9 @@ setfattr -x user.cafs.policy /tmp/fuse_mount/기밀문서.pdf   # deny 가 걸�
 ## 왜 사라지는가 — 원인이 3중이다
 
 ### 원인 1 — 도구가 안 옮긴다 (해결 가능)
-
-`cp`, Nautilus 드래그, `rsync -a` 모두 기본적으로 `user.*` xattr을 무시한다.
-`--preserve=xattr` / `-X` / `--xattrs`를 붙이면 해결된다.
+`cp`, Nautilus 드래그, `rsync -a` 모두 기본적으로 `user.*` xattr 을 무시한다. `--preserve=xattr` /
+`-X` / `--xattrs` 를 붙이면 일반 파일시스템에서는 해결되지만, **CAAFS 마운트 안에서는 안 된다** —
+`caf_setxattr` 이 정책 xattr 쓰기를 막기 때문이다(2026-08-26 확인).
 
 ### 원인 2 — 대상 파일시스템이 지원하지 않는다 (해결 불가) 🔴
 

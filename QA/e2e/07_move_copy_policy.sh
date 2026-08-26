@@ -12,8 +12,8 @@
 #
 # 요약
 #   mv (마운트 내부)          정책이 따라간다   rename(2) 은 inode 를 유지
-#   cp (옵션 없음)            정책이 사라진다   cp 가 xattr 을 읽지 않는다
-#   cp --preserve=xattr       정책이 따라간다
+#   cp (옵션 없음)            정책이 따라간다   데몬이 pid 로 원본을 이어 붙인다(승계)
+#   cp --preserve=xattr       정책이 따라간다   승계로 붙는다. --preserve 의 setxattr 자체는 막힌다
 #   cp -a                     실패하거나 경고   .chown/.utimens 미구현
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/qa_lib.sh"
@@ -54,12 +54,14 @@ fi
 
 # ---------------------------------------------------------------------------
 if qa_should_run 3; then
-qa_case "3. 그냥 cp 하면 정책이 사라진다"
+qa_case "3. 그냥 cp 해도 정책이 따라간다 (복사 승계)"
 
     cp "$(qa_view_path dst/keep.txt)" "$(qa_view_path dst/copy_plain.txt)" 2>/dev/null
 
     if [ -e "$(qa_backing_path dst/copy_plain.txt)" ]; then
-        qa_assert_policy_absent "dst/copy_plain.txt"
+        # caf_open 이 원본 정책을 pid 와 함께 기억해 두고, 곧이어 온 caf_create 에서 붙인다.
+        # (fuse_passthrough.c copy_hint_remember/copy_hint_apply, 2026-08-26 추가)
+        qa_assert_policy_present "dst/copy_plain.txt"
     else
         qa_fail "cp 자체가 실패했다" "복사본 생성" "파일 없음" \
                 "src/fuse_passthrough.c:927  caf_create"
@@ -68,13 +70,15 @@ fi
 
 # ---------------------------------------------------------------------------
 if qa_should_run 4; then
-qa_case "4. cp --preserve=xattr 이면 정책이 따라간다"
+qa_case "4. cp --preserve=xattr 도 정책이 따라간다 (경로는 승계다)"
 
     cp --preserve=xattr \
         "$(qa_view_path dst/keep.txt)" \
         "$(qa_view_path dst/copy_xattr.txt)" 2>/dev/null
 
     if [ -e "$(qa_backing_path dst/copy_xattr.txt)" ]; then
+        # --preserve=xattr 이 시도하는 setxattr 은 여전히 막힌다(E14/F-1).
+        # 그런데 create 시점 승계로 이미 붙어 있어 결과는 케이스 3 과 같다.
         qa_assert_policy_present "dst/copy_xattr.txt"
     else
         qa_fail "cp --preserve=xattr 이 실패했다" "복사본 생성" "파일 없음" \
@@ -102,16 +106,16 @@ fi
 
 # ---------------------------------------------------------------------------
 if qa_should_run 6; then
-qa_case "6. 마운트를 통해 정책 자체를 지울 수 있는가 (결함 F-1)"
+qa_case "6. 마운트를 통해 정책 자체를 지울 수 있는가 (F-1 — 막혀야 한다)"
 
-    # KNOWN-FAIL: F-1
-    #   기대: caf_removexattr 이 정책 검사를 태워 EACCES 로 막아야 한다
-    #   현재: 검사가 없어 그냥 성공한다 (Doc/claude/FUSE_정책_로직_검증.md F-1)
-    #   F-1 이 고쳐지면 이 줄이 FIXED 로 뜬다 → qa_known_fail 래퍼를 벗기면 된다
+    # F-1 은 2026-08-26 실측으로 ★FIXED 확인 — 래퍼를 벗겼다.
+    #   caf_setxattr/caf_removexattr 이 user.cafs.policy 를 이름만 보고 EACCES 로 막는다.
+    #   (fuse_passthrough.c:1549, :1637)
+    #   되돌아가면 여기서 바로 FAIL 로 잡힌다.
     qa_mkfile "dst/victim.txt" "payload"
     qa_set_policy "dst/victim.txt" "r_v|X|X|deny"
 
-    qa_known_fail "F-1" qa_assert_setxattr_denied "dst/victim.txt"
+    qa_assert_setxattr_denied "dst/victim.txt"
 fi
 
 # ---------------------------------------------------------------------------

@@ -425,13 +425,19 @@ qa_assert_denied() {
                 "cat 종료 코드 1 + Permission denied" \
                 "종료 코드 0 (열렸다)" \
                 "src/fuse_passthrough.c:1063  caf_open / :482 resolve_policy"
-    elif ! printf '%s' "$output" | grep -qi 'permission denied'; then
+    elif printf '%s' "$output" | grep -qi 'permission denied'; then
+        qa_pass "차단됨: $relative_path"
+    elif printf '%s' "$output" | grep -qi 'no such file' \
+         && [ -e "$(qa_backing_path "$relative_path")" ]; then
+        # hide 계열(deny+hide) 은 caf_getattr 이 -ENOENT 로 답한다(E15).
+        # 백업에는 파일이 실제로 있으므로, 마운트 쪽 ENOENT 는 "없어서" 가 아니라
+        # "숨겨서 막았다" 는 뜻이다. EACCES 만 통과로 세면 이걸 회귀로 오인한다.
+        qa_pass "차단됨(hide → ENOENT): $relative_path"
+    else
         qa_fail "차단 사유가 다름: $relative_path" \
-                "Permission denied (EACCES)" \
+                "Permission denied(EACCES) 또는 hide 로 인한 ENOENT" \
                 "$output" \
                 "src/fuse_passthrough.c:1063  caf_open"
-    else
-        qa_pass "차단됨: $relative_path"
     fi
 }
 

@@ -32,9 +32,14 @@
 **가장 먼저 고칠 것**: `policy_eval.c` 의 필드 파싱(F-10·F-12·D11). 셋 다 같은 함수의
 같은 분기에서 나오며, 조용히 다른 정책으로 격하된다는 점이 공통이다.
 
-**핵심 진단(2026-08-25 갱신)**: 실패 시 동작이 fail-open 이던 것은 집행부(`fuse_passthrough.c`)에서
+**핵심 진단(2026-08-26 갱신)**: 실패 시 동작이 fail-open 이던 것은 집행부(`fuse_passthrough.c`)에서
 fail-close 로 뒤집혔다 — xattr 을 못 읽으면 `POLICY_DENY` 다. **다만 파서(`policy_eval.c`)는
 여전히 fail-open** 이다. 못 알아본 형식은 경고 없이 `POLICY_ALLOW` 이거나 더 약한 액션이 된다.
+
+> (2026-08-26 확인 — fail-close 가 **`ENOENT` 까지 막아 `create`/`rename_to` 가 전부 `EACCES`**
+> 였다. 마운트에서 새 파일·폴더를 만들 수 없었고 e2e `07` 6건이 여기서 났다. `ENOENT` 를
+> `ENODATA` 와 같이 통과로 바꿔 해결했다(`fuse_passthrough.c:487`). 상속은 그대로라
+> `deny` 폴더 안 생성은 계속 막힌다.)
 
 ---
 
@@ -42,7 +47,7 @@ fail-close 로 뒤집혔다 — xattr 을 못 읽으면 `POLICY_DENY` 다. **다
 
 | ID | 심각도 | 항목 | 위치 |
 |---|---|---|---|
-| F-1 | ✅ | ~~`setxattr`/`removexattr`에 정책 검사 없음~~ → **2026-08-25 확인, 해결됨.** 정책 xattr 은 이름만 보고 `-EACCES`, 그 외 이름은 `check_modification_policy` 를 탄다. e2e `07` 케이스 6 의 `qa_known_fail` 래퍼를 돌려 보고 벗기면 된다 | `fuse_passthrough.c:1549`, `:1637` |
+| F-1 | ✅ | ~~`setxattr`/`removexattr`에 정책 검사 없음~~ → **해결됨.** 정책 xattr 은 이름만 보고 `-EACCES`, 그 외 이름은 `check_modification_policy` 를 탄다. **2026-08-26 e2e `07` 케이스 6 이 `★ FIXED` 로 확인해 `qa_known_fail` 래퍼를 벗겼다 — 되돌아가면 바로 FAIL 로 잡힌다** | `fuse_passthrough.c:1549`, `:1637` |
 | F-2 | ✅ | ~~정책 xattr이 4095바이트를 넘으면 전부 무시~~ → **2026-08-25 확인, 해결됨.** 크기 조회 후 `malloc`, 읽기 실패는 `POLICY_DENY`(fail-close). 길이 상한이 없어졌다 | `fuse_passthrough.c:484-520` |
 | F-3 | ✅ | ~~동순위(`deny` vs `deny+hide`) 충돌이 작성 순서로 결정됨~~ → **2026-08-25 확인, 해결됨.** `DENY_HIDE`·`HIDE` 4 / `DENY` 3 으로 분리. **`PolicyPriorityDesign.md` 규칙 3(동급)과는 어긋나므로 설계 문서 쪽을 구현에 맞췄다** | `fuse_passthrough.c:444-467` |
 | F-4 | 🟠 | legacy `hide`가 `read_only`를 이겨 "숨김 + 쓰기 가능"이 됨 | `policy_eval.c:247`, `fuse_passthrough.c:352` |
@@ -63,8 +68,10 @@ fail-close 로 뒤집혔다 — xattr 을 못 읽으면 `POLICY_DENY` 다. **다
 
 > **2026-08-25 소스 확인 — 해결돼 있다.** `caf_setxattr`(`:1549`)·`caf_removexattr`(`:1637`) 이
 > `user.cafs.policy` 를 이름만 보고 `-EACCES` 로 막는다(정책은 `api_server.py` 가 백업 경로로 직접 쓴다).
-> 다른 이름의 xattr 도 `check_modification_policy` 를 탄다. **남은 일은 e2e `07` 케이스 6 을 돌려
-> `★ FIXED` 를 확인하고 `qa_known_fail "F-1"` 래퍼를 벗기는 것이다**(`E14`).
+> 다른 이름의 xattr 도 `check_modification_policy` 를 탄다.
+> **(2026-08-26 확인 — e2e `07` 케이스 6 이 `★ FIXED` 로 떠서 `qa_known_fail` 래퍼를 벗겼다.
+> 이제 되돌아가면 그 자리에서 FAIL 로 잡힌다. 부수 효과로 `cp --preserve=xattr` 도 정책을
+> 못 옮긴다 — 마운트 안에서 정책을 복제할 방법은 없다.)**
 >
 > 아래는 수정 전 기록.
 
