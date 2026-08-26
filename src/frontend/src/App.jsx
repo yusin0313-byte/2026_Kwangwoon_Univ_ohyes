@@ -1293,6 +1293,27 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
     commitRows(nextRows);
   };
 
+  // "9:30" → { hour: "9", minute: "30" }. 분이 없으면 빈 문자열이다.
+  const splitHourMinute = (value) => {
+    const [hour = "", minute = ""] = String(value || "").split(":");
+    return { hour: hour.trim(), minute: minute.trim() };
+  };
+
+  // 시·분을 저장 형식으로 합친다. 분을 안 적으면 00분이다 (정책 포맷 규칙).
+  const joinHourMinute = (hour, minute) => {
+    const hourText = String(hour).trim();
+    if (!hourText) return "";
+    const minuteText = String(minute).trim();
+    return `${hourText}:${minuteText === "" ? "00" : minuteText.padStart(2, "0")}`;
+  };
+
+  // field 는 "start" | "end", part 는 "hour" | "minute"
+  const updateTimePart = (index, field, part, nextValue) => {
+    const current = splitHourMinute(rows[index][field]);
+    const next = { ...current, [part]: nextValue };
+    updateRow(index, field, joinHourMinute(next.hour, next.minute));
+  };
+
   const addRow = () => {
     setDraftRows([...(noConditionSelected ? [] : rows), { start: "", end: "" }]);
   };
@@ -1324,18 +1345,48 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
         </label>
         {!noConditionSelected && rows.map((row, index) => (
           <div key={`time-range-${index}`} className="grid gap-2 rounded-md border border-slate-800 bg-slate-950/40 p-2 sm:grid-cols-[1fr_1fr_auto]">
-            <input
-              value={row.start}
-              onChange={(event) => updateRow(index, "start", event.target.value)}
-              placeholder="시작 시간"
-              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-            />
-            <input
-              value={row.end}
-              onChange={(event) => updateRow(index, "end", event.target.value)}
-              placeholder="종료 시간"
-              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-            />
+            <div className="flex min-w-0 items-center gap-1">
+              <input
+                type="number"
+                min="0"
+                max="23"
+                value={splitHourMinute(row.start).hour}
+                onChange={(event) => updateTimePart(index, "start", "hour", event.target.value)}
+                placeholder="시작 시"
+                className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+              />
+              <span className="text-sm text-slate-500">:</span>
+              <input
+                type="number"
+                min="0"
+                max="59"
+                value={splitHourMinute(row.start).minute}
+                onChange={(event) => updateTimePart(index, "start", "minute", event.target.value)}
+                placeholder="00"
+                className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+              />
+            </div>
+            <div className="flex min-w-0 items-center gap-1">
+              <input
+                type="number"
+                min="0"
+                max="23"
+                value={splitHourMinute(row.end).hour}
+                onChange={(event) => updateTimePart(index, "end", "hour", event.target.value)}
+                placeholder="종료 시"
+                className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+              />
+              <span className="text-sm text-slate-500">:</span>
+              <input
+                type="number"
+                min="0"
+                max="59"
+                value={splitHourMinute(row.end).minute}
+                onChange={(event) => updateTimePart(index, "end", "minute", event.target.value)}
+                placeholder="00"
+                className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+              />
+            </div>
             <button
               type="button"
               onClick={() => removeRow(index)}

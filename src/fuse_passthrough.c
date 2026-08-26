@@ -396,7 +396,8 @@ static void *ctx_watch(void *arg)
 
 /*=========================== 시간 처리 =================================*/
 
-static int get_current_hour(void)
+/* 지금이 하루 중 몇 분째인가(0~1439). 정책의 시간 조건이 분 단위라 시가 아니라 분을 준다. */
+static int get_current_minute(void)
 {
     time_t now = time(NULL);
 
@@ -412,7 +413,7 @@ static int get_current_hour(void)
         return -1;
     }
 
-    return tm_info->tm_hour;
+    return tm_info->tm_hour * 60 + tm_info->tm_min;
 }
 
 static char *trim_spaces(char *value)
@@ -524,15 +525,15 @@ static int evaluate_policy_node(const char *path, char *out_action)
     policy_buf[result] = '\0';
 
     /* 시간을 못 읽어도 계속 간다. 시간 조건이 없는 줄은 그대로 평가된다. */
-    int current_hour = get_current_hour();
+    int current_minute = get_current_minute();
 
-    if (current_hour < 0) {
+    if (current_minute < 0) {
         write_log("[POLICY_NODE] time lookup failed path=%s", path);
     }
 
-    write_log("[POLICY_NODE] path=%s hour=%d raw_xattr=%s",
+    write_log("[POLICY_NODE] path=%s minute=%d raw_xattr=%s",
               path,
-              current_hour,
+              current_minute,
               policy_buf);
 
     /* 문맥은 노드당 한 번만 뜬다. 줄마다 다시 읽으면 줄별로 문맥이 달라진다. */
@@ -564,7 +565,7 @@ static int evaluate_policy_node(const char *path, char *out_action)
             memset(local_action, 0, sizeof(local_action));
 
             int status = policy_eval_line(line,
-                                          current_hour,
+                                          current_minute,
                                           context,
                                           local_action,
                                           sizeof(local_action));

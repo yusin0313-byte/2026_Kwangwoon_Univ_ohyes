@@ -453,7 +453,8 @@ def create_app():
 
         context = get_current_context()
         if "error" not in context:
-            annotate_priority_preview(policies, context, datetime.now().hour)
+            now = datetime.now()
+            annotate_priority_preview(policies, context, now.hour * 60 + now.minute)
 
         scan_root_effective_policy = None
         for policy in policies:
@@ -983,7 +984,26 @@ def _values_match(condition_values, available_values):
     return bool(set(condition_values) & set(available_values))
 
 
-def _time_matches(start_raw, end_raw, current_hour):
+def _parse_time_token(text):
+    """'H' 또는 'H:M' 을 하루 기준 분(0~1439)으로. 형식이 아니면 None.
+
+    분을 안 적으면 00분이다 — '18' 은 18:00. 데몬의 parse_time_token() 과 같은 규칙이어야 한다.
+    """
+    hour_text, _, minute_text = text.partition(":")
+    if not hour_text.isdigit():
+        return None
+    if minute_text and not minute_text.isdigit():
+        return None
+
+    hour = int(hour_text)
+    minute = int(minute_text) if minute_text else 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+
+    return hour * 60 + minute
+
+
+def _time_matches(start_raw, end_raw, current_minute):
     starts = _condition_values(start_raw)
     ends = _condition_values(end_raw)
     if starts is None:
@@ -992,20 +1012,21 @@ def _time_matches(start_raw, end_raw, current_hour):
         return False
 
     for start_text, end_text in zip(starts, ends):
-        if not (start_text.isdigit() and end_text.isdigit()):
+        start = _parse_time_token(start_text)
+        end = _parse_time_token(end_text)
+        if start is None or end is None:
             continue
-        start, end = int(start_text), int(end_text)
         if start <= end:
-            if start <= current_hour <= end:
+            if start <= current_minute <= end:
                 return True
         else:
-            if current_hour >= start or current_hour <= end:
+            if current_minute >= start or current_minute <= end:   # 밤을 넘기는 구간
                 return True
     return False
 
 
-def policy_matches_now(policy, context, current_hour):
-    if not _time_matches(policy.get("start"), policy.get("end"), current_hour):
+def policy_matches_now(policy, context, current_minute):
+    if not _time_matches(policy.get("start"), policy.get("end"), current_minute):
         return False
 
     wifi_values = [item.get("bssid", "") for item in context.get("wifi", [])]
@@ -1065,7 +1086,7 @@ def _policy_severity(policy):
     return 0
 
 
-def annotate_priority_preview(rows, context, current_hour):
+def annotate_priority_preview(rows, context, current_minute):
     """Mark each row as matching-now / winning-now among same-target rows.
 
     Cross-target precedence (a file's own rule beating its parent folder's rule)
@@ -1077,7 +1098,7 @@ def annotate_priority_preview(rows, context, current_hour):
     by_target = {}
     for row in rows:
         row["context_match_now"] = (
-            False if "parse_error" in row else policy_matches_now(row, context, current_hour)
+            False if "parse_error" in row else policy_matches_now(row, context, current_minute)
         )
         row["effective_now"] = False
         row["overridden_by"] = None

@@ -61,12 +61,21 @@ test: all test-c test-python
 # =====================================================================
 
 # 빌드 + 단위 테스트 + e2e 시나리오. 결과는 QA/.last_report.md 에도 남는다.
+#
+# 실패하면 make 가 "Error 1" 을 찍는데, 이는 make 가 고장난 게 아니라
+# QA 에 FAIL 이 있다는 뜻이다. 오해하지 않도록 그 직전에 한 줄 남긴다.
 qa:
-	bash QA/run_qa.sh
+	@bash QA/run_qa.sh || { \
+	  printf '\n  ※ QA 에 FAIL 이 있습니다. 상세는 QA/.last_report.md\n'; \
+	  printf '     아래 "Error 1" 은 make 가 그 결과를 전달한 것뿐입니다.\n\n'; \
+	  exit 1; }
 
 # e2e 시나리오만 (빌드·단위 테스트 생략)
 qa-e2e:
-	bash QA/run_qa.sh e2e
+	@bash QA/run_qa.sh e2e || { \
+	  printf '\n  ※ e2e 에 FAIL 이 있습니다. 상세는 QA/.last_report.md\n'; \
+	  printf '     아래 "Error 1" 은 make 가 그 결과를 전달한 것뿐입니다.\n\n'; \
+	  exit 1; }
 
 # 테스트 대상 커버리지 요약
 qa-list:

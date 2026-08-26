@@ -150,6 +150,7 @@ class ContextRegistry:
         return [value.strip() for value in raw_value.split(',') if value.strip()]
 
     def _parse_time_ranges(self, start_raw, end_raw):
+        """시간 조건을 (시작 분, 끝 분) 목록으로. 무제약이면 [(-1, -1)]."""
         if start_raw.strip() == "X":
             return [(-1, -1)]
 
@@ -157,9 +158,31 @@ class ContextRegistry:
         ends = [item.strip() for item in end_raw.split(',') if item.strip()]
         ranges = []
         for start, end in zip(starts, ends):
-            if start.isdigit() and end.isdigit():
-                ranges.append((int(start), int(end)))
+            start_minute = self._parse_time_token(start)
+            end_minute = self._parse_time_token(end)
+            if start_minute is not None and end_minute is not None:
+                ranges.append((start_minute, end_minute))
         return ranges or [(-1, -1)]
+
+    @staticmethod
+    def _parse_time_token(text):
+        """'H' 또는 'H:M' → 하루 기준 분(0~1439). 분을 안 적으면 00분.
+
+        policy_eval.c 의 parse_time_token() / api_server 의 _parse_time_token() 과
+        같은 규칙이어야 한다. 셋 중 하나만 달라도 판정이 갈린다.
+        """
+        hour_text, _, minute_text = text.partition(":")
+        if not hour_text.isdigit():
+            return None
+        if minute_text and not minute_text.isdigit():
+            return None
+
+        hour = int(hour_text)
+        minute = int(minute_text) if minute_text else 0
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+
+        return hour * 60 + minute
 
 
 def list_open_windows():
@@ -521,12 +544,12 @@ def _matches_any(required, available):
     return not required or bool(set(required) & set(available))
 
 
-def policy_matches_context(policy, context, current_hour):
+def policy_matches_context(policy, context, current_minute):
     """Evaluate every policy dimension using the same AND semantics as FUSE."""
     time_matches = any(
         start_t == -1
-        or (start_t <= end_t and start_t <= current_hour <= end_t)
-        or (start_t > end_t and (current_hour >= start_t or current_hour <= end_t))
+        or (start_t <= end_t and start_t <= current_minute <= end_t)
+        or (start_t > end_t and (current_minute >= start_t or current_minute <= end_t))
         for start_t, end_t in policy["time_ranges"]
     )
     if not time_matches:
@@ -578,7 +601,8 @@ def policy_matches_context(policy, context, current_hour):
 def legacy_context_monitor_thread(registry_obj):
     """지정된 주기마다 조건이 맞으면 파일을 자동 실행"""
     while True:
-        current_hour = datetime.now().hour
+        now = datetime.now()
+        current_minute = now.hour * 60 + now.minute
 
         for registry_key, policy in registry_obj.registry.items():
             file_path = policy["file_path"]
@@ -587,9 +611,9 @@ def legacy_context_monitor_thread(registry_obj):
                 if start_t == -1:
                     is_active_context = True
                 elif start_t <= end_t:
-                    if start_t <= current_hour <= end_t: is_active_context = True
+                    if start_t <= current_minute <= end_t: is_active_context = True
                 else:
-                    if current_hour >= start_t or current_hour <= end_t: is_active_context = True
+                    if current_minute >= start_t or current_minute <= end_t: is_active_context = True
 
                 if is_active_context:
                     break
@@ -621,7 +645,8 @@ def context_monitor_thread(registry_obj):
     """Run auto_run policies when all configured context dimensions match."""
     while True:
         registry_obj.refresh_registry()
-        current_hour = datetime.now().hour
+        now = datetime.now()
+        current_minute = now.hour * 60 + now.minute
         context = fetch_current_context()
 
         if context is None or "error" in context:
@@ -630,7 +655,7 @@ def context_monitor_thread(registry_obj):
 
         for registry_key, policy in list(registry_obj.registry.items()):
             file_path = policy["file_path"]
-            is_active_context = policy_matches_context(policy, context, current_hour)
+            is_active_context = policy_matches_context(policy, context, current_minute)
 
             if is_active_context and registry_key not in registry_obj.triggered:
                 print(f"[auto_run] context matched, opening: {file_path}")

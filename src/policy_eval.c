@@ -45,9 +45,31 @@ static int value_in_csv(const char *csv, const char *value)
     }
     return 0;
 }
+/* "H" 또는 "H:M" 을 하루 기준 분(0~1439)으로 바꾼다. 숫자가 아니면 -1.
+   분을 안 적으면 00분이다 — "18" 은 18:00 이다. */
+static int parse_time_token(const char *token)
+{
+    if (token[0] < '0' || token[0] > '9') {
+        return -1;                                 /* 조건이 아닌 값(X 등)은 여기서 걸러진다 */
+    }
 
-static int hour_matches_ranges(const char *start_list, const char *end_list,
-                               int current_hour)
+    int hour = atoi(token);
+    int minute = 0;
+    const char *colon = strchr(token, ':');
+
+    if (colon != NULL) {
+        minute = atoi(colon + 1);                  /* 콜론 뒤가 비어 있으면 0 */
+    }
+
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+        return -1;
+    }
+
+    return hour * 60 + minute;
+}
+
+static int time_matches_ranges(const char *start_list, const char *end_list,
+                               int current_minute)
 {
     if (is_no_condition(start_list)) {
         return 1;
@@ -70,16 +92,15 @@ static int hour_matches_ranges(const char *start_list, const char *end_list,
         start_token = trim_spaces(start_token);
         end_token = trim_spaces(end_token);
 
-        if (start_token[0] >= '0' && start_token[0] <= '9' &&
-            end_token[0] >= '0' && end_token[0] <= '9') {
-            int start = atoi(start_token);
-            int end = atoi(end_token);
-            if ((start <= end && current_hour >= start && current_hour <= end) ||
-                (start > end && (current_hour >= start || current_hour <= end))) {
-                return 1;
+        int start = parse_time_token(start_token);
+        int end   = parse_time_token(end_token);
+
+        if (start >= 0 && end >= 0) {
+            if ((start <= end && current_minute >= start && current_minute <= end) ||
+                (start > end && (current_minute >= start || current_minute <= end))) {
+                return 1;                          /* start > end 는 밤을 넘기는 구간 */
             }
         }
-
         start_token = strtok_r(NULL, ",", &start_saveptr);
         end_token = strtok_r(NULL, ",", &end_saveptr);
     }
@@ -167,7 +188,7 @@ static void set_action(char *out_action, size_t size, const char *value)
     }
 }
 
-int policy_eval_line(const char *policy_line, int current_hour,
+int policy_eval_line(const char *policy_line, int current_minute,
                      const Context *context, char *out_action,
                      size_t out_action_size)
 {
@@ -215,7 +236,7 @@ int policy_eval_line(const char *policy_line, int current_hour,
     }
 
     if (!action ||
-        !hour_matches_ranges(start, end, current_hour) ||
+        !time_matches_ranges(start, end, current_minute) ||
         !wifi_matches(wifi, context) || !bt_matches(bt, context) ||
         !process_matches(process, context) || !network_matches(network, context) ||
         !device_matches(device, context)) {
