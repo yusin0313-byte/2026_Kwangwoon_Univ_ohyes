@@ -16,7 +16,3 @@ export function hasConfiguredPolicyCondition(form) {
     return parsed.valid && parsed.values.length > 0;
   });
 }
-
-export function hasNegatedContextCondition(form) {
-  return CONTEXT_FIELDS.some((field) => parseContextCondition(form[field]).negated);
-}

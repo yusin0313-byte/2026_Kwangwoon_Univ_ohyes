@@ -86,24 +86,15 @@ static int parse_time_token(const char *token, int is_end, int *out_minutes)
     return 0;
 }
 
-/* Context fields support either a positive CSV (A,B) or a field-wide
- * negative CSV (!A,B). A malformed field must never activate a policy. */
-static int parse_context_condition(const char *raw, int *is_negative,
-                                   const char **values)
+/* Context fields support only a positive CSV (A,B). */
+static int parse_context_condition(const char *raw, const char **values)
 {
-    *is_negative = 0;
     *values = NULL;
     /* Default fields point at the string literal "X"; trim_spaces() writes. */
     if (is_no_condition(raw)) return 1;
 
     char *value = trim_spaces((char *)raw);
     if (is_no_condition(value)) return 1;
-    if (value[0] == '!') {
-        *is_negative = 1;
-        value = trim_spaces(value + 1);
-        if (value[0] == '\0') return 0;
-    }
-
     char validation_buf[4096];
     snprintf(validation_buf, sizeof(validation_buf), "%s", value);
     char *item = validation_buf;
@@ -111,7 +102,7 @@ static int parse_context_condition(const char *raw, int *is_negative,
         char *comma = strchr(item, ',');
         if (comma != NULL) *comma = '\0';
         item = trim_spaces(item);
-        /* X may only represent the whole field, never a CSV item or !X. */
+        /* X may only represent the whole field, never a CSV item. */
         if (item[0] == '\0' || strchr(item, '!') != NULL || is_no_condition(item)) {
             return 0;
         }
@@ -122,10 +113,9 @@ static int parse_context_condition(const char *raw, int *is_negative,
     return 1;
 }
 
-static int parse_weekday_condition(const char *weekdays, int *is_negative,
+static int parse_weekday_condition(const char *weekdays,
                                    int *has_weekday_condition, char wanted[8])
 {
-    *is_negative = 0;
     *has_weekday_condition = 0;
     memset(wanted, 0, 8);
     if (is_no_condition(weekdays)) return 1;
@@ -133,12 +123,7 @@ static int parse_weekday_condition(const char *weekdays, int *is_negative,
     char weekdays_buf[128];
     snprintf(weekdays_buf, sizeof(weekdays_buf), "%s", weekdays);
     char *values = trim_spaces(weekdays_buf);
-    if (values[0] == '!') {
-        *is_negative = 1;
-        values = trim_spaces(values + 1);
-        if (values[0] == '\0') return 0;
-        if (is_no_condition(values)) return 1; /* !X: invert a time-only schedule. */
-    } else if (is_no_condition(values)) {
+    if (is_no_condition(values)) {
         return 1;
     }
 
@@ -170,18 +155,16 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
     if (current_hour < 0 || current_hour > 23 || current_minute < 0 || current_minute > 59) {
         return 0;
     }
-    int schedule_negated = 0;
     int has_weekday_condition = 0;
     char wanted_weekdays[8];
-    if (!parse_weekday_condition(weekdays, &schedule_negated,
-                                 &has_weekday_condition, wanted_weekdays)) {
+    if (!parse_weekday_condition(weekdays, &has_weekday_condition, wanted_weekdays)) {
         return 0;
     }
     if (is_no_condition(start_list)) {
         if (!is_no_condition(end_list)) return 0;
         if (!has_weekday_condition) return 1;
         int schedule_matches = iso_weekday >= 1 && iso_weekday <= 7 && wanted_weekdays[iso_weekday];
-        return schedule_negated ? !schedule_matches : schedule_matches;
+        return schedule_matches;
     }
     if (is_no_condition(end_list)) return 0;
 
@@ -228,7 +211,7 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
         end_token = strtok_r(NULL, ",", &end_saveptr);
     }
     if (start_token != NULL || end_token != NULL) return 0;
-    return schedule_negated ? !matched_any : matched_any;
+    return matched_any;
 }
 
 /* Whole-policy mismatch must not turn a malformed stored schedule into an
@@ -237,11 +220,9 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
 static int schedule_condition_is_valid(const char *start_list, const char *end_list,
                                        const char *weekdays)
 {
-    int is_negative = 0;
     int has_weekday_condition = 0;
     char wanted_weekdays[8];
-    if (!parse_weekday_condition(weekdays, &is_negative, &has_weekday_condition,
-                                 wanted_weekdays)) return 0;
+    if (!parse_weekday_condition(weekdays, &has_weekday_condition, wanted_weekdays)) return 0;
     if (is_no_condition(start_list)) return is_no_condition(end_list);
     if (is_no_condition(end_list)) return 0;
 
@@ -265,9 +246,8 @@ static int schedule_condition_is_valid(const char *start_list, const char *end_l
 
 static int wifi_matches(const char *list, const Context *context)
 {
-    int is_negative = 0;
     const char *values = NULL;
-    if (!parse_context_condition(list, &is_negative, &values)) return 0;
+    if (!parse_context_condition(list, &values)) return 0;
     if (values == NULL) return 1;
     if (!context) return 0;
     int matched = 0;
@@ -278,14 +258,13 @@ static int wifi_matches(const char *list, const Context *context)
             break;
         }
     }
-    return is_negative ? !matched : matched;
+    return matched;
 }
 
 static int bt_matches(const char *list, const Context *context)
 {
-    int is_negative = 0;
     const char *values = NULL;
-    if (!parse_context_condition(list, &is_negative, &values)) return 0;
+    if (!parse_context_condition(list, &values)) return 0;
     if (values == NULL) return 1;
     if (!context) return 0;
     int matched = 0;
@@ -296,14 +275,13 @@ static int bt_matches(const char *list, const Context *context)
             break;
         }
     }
-    return is_negative ? !matched : matched;
+    return matched;
 }
 
 static int process_matches(const char *list, const Context *context)
 {
-    int is_negative = 0;
     const char *values = NULL;
-    if (!parse_context_condition(list, &is_negative, &values)) return 0;
+    if (!parse_context_condition(list, &values)) return 0;
     if (values == NULL) return 1;
     if (!context) return 0;
     int count = context->process.count;
@@ -315,14 +293,13 @@ static int process_matches(const char *list, const Context *context)
             break;
         }
     }
-    return is_negative ? !matched : matched;
+    return matched;
 }
 
 static int network_matches(const char *list, const Context *context)
 {
-    int is_negative = 0;
     const char *values = NULL;
-    if (!parse_context_condition(list, &is_negative, &values)) return 0;
+    if (!parse_context_condition(list, &values)) return 0;
     if (values == NULL) return 1;
     if (!context) return 0;
 
@@ -343,14 +320,13 @@ static int network_matches(const char *list, const Context *context)
                  context->connected_Wifi.bssid);
         if (value_in_csv(values, value)) matched = 1;
     }
-    return is_negative ? !matched : matched;
+    return matched;
 }
 
 static int device_matches(const char *list, const Context *context)
 {
-    int is_negative = 0;
     const char *values = NULL;
-    if (!parse_context_condition(list, &is_negative, &values)) return 0;
+    if (!parse_context_condition(list, &values)) return 0;
     if (values == NULL) return 1;
     if (!context) return 0;
     int count = context->Devices.count;
@@ -366,14 +342,13 @@ static int device_matches(const char *list, const Context *context)
             break;
         }
     }
-    return is_negative ? !matched : matched;
+    return matched;
 }
 
 static int context_condition_is_valid(char *list)
 {
-    int is_negative = 0;
     const char *values = NULL;
-    return parse_context_condition(list, &is_negative, &values);
+    return parse_context_condition(list, &values);
 }
 
 static int policy_has_configured_condition(const char *start, const char *end,
@@ -381,10 +356,8 @@ static int policy_has_configured_condition(const char *start, const char *end,
                                            const char *bt, const char *process,
                                            const char *network, const char *device)
 {
-    const char *weekday_values = weekdays;
-    if (weekday_values && weekday_values[0] == '!') weekday_values++;
     return !is_no_condition(start) || !is_no_condition(end) ||
-           !is_no_condition(weekday_values) || !is_no_condition(wifi) ||
+           !is_no_condition(weekdays) || !is_no_condition(wifi) ||
            !is_no_condition(bt) || !is_no_condition(process) ||
            !is_no_condition(network) || !is_no_condition(device);
 }

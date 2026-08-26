@@ -97,7 +97,7 @@ class ContextRegistry:
                 if not time_ranges or weekday_condition is None:
                     continue
                 if (policy["mode"] == "mismatch" and
-                        not self._has_configured_condition(time_ranges, weekday_condition[1], conditions)):
+                        not self._has_configured_condition(time_ranges, weekday_condition, conditions)):
                     continue
 
                 registry_key = f"{file_path}#{policy['rule_id']}"
@@ -105,18 +105,12 @@ class ContextRegistry:
                     "file_path": file_path,
                     "rule_id": policy["rule_id"],
                     "time_ranges": time_ranges,
-                    "weekdays": weekday_condition[1],
-                    "schedule_negated": weekday_condition[0],
-                    "wifi": conditions["wifi"][1],
-                    "wifi_negated": conditions["wifi"][0],
-                    "bt": conditions["bt"][1],
-                    "bt_negated": conditions["bt"][0],
-                    "process": conditions["process"][1],
-                    "process_negated": conditions["process"][0],
-                    "network": conditions["network"][1],
-                    "network_negated": conditions["network"][0],
-                    "device": conditions["device"][1],
-                    "device_negated": conditions["device"][0],
+                    "weekdays": weekday_condition,
+                    "wifi": conditions["wifi"],
+                    "bt": conditions["bt"],
+                    "process": conditions["process"],
+                    "network": conditions["network"],
+                    "device": conditions["device"],
                     "mode": policy["mode"],
                     "auto_close": policy["auto_close"],
                 }
@@ -189,7 +183,7 @@ class ContextRegistry:
     @staticmethod
     def _has_configured_condition(time_ranges, weekdays, conditions):
         return (bool(weekdays) or any(start != -1 for start, _end in time_ranges) or
-                any(values for _negated, values in conditions.values()))
+                any(conditions.values()))
 
     @staticmethod
     def _parse_values(raw_value):
@@ -199,21 +193,17 @@ class ContextRegistry:
 
     @staticmethod
     def _parse_context_condition(raw_value):
-        """Return (is_negative, values), or None for an invalid xattr field."""
+        """Return positive CSV values, or None for an invalid xattr field."""
         value = (raw_value or "").strip()
         if value.upper() == "X":
-            return False, []
+            return []
         if not value:
             return None
-        is_negative = value.startswith("!")
-        values_text = value[1:].strip() if is_negative else value
-        if not values_text:
-            return None
-        values = [item.strip() for item in values_text.split(',')]
+        values = [item.strip() for item in value.split(',')]
         if (any(not item for item in values) or any("!" in item for item in values) or
                 any(item.upper() == "X" for item in values)):
             return None
-        return is_negative, values
+        return values
 
     def _parse_time_ranges(self, start_raw, end_raw):
         if start_raw.strip().upper() == "X" and end_raw.strip().upper() == "X":
@@ -249,22 +239,18 @@ class ContextRegistry:
     def _parse_weekdays(raw_value):
         value = (raw_value or "").strip()
         if not value or value.upper() == "X":
-            return False, []
-        is_negative = value.startswith("!")
-        values_text = value[1:].strip() if is_negative else value
-        if not values_text:
+            return []
+        if "!" in value:
             return None
-        if values_text.upper() == "X":
-            return is_negative, []
         days = []
-        for day_value in values_text.split(","):
+        for day_value in value.split(","):
             day_value = day_value.strip()
             if not day_value.isdigit() or not 1 <= int(day_value) <= 7:
                 return None
             day = int(day_value)
             if day not in days:
                 days.append(day)
-        return is_negative, days
+        return days
 
 
 def list_open_windows():
@@ -395,19 +381,17 @@ def _matches_any(required, available):
     return not required or bool(set(required) & set(available))
 
 
-def _matches_context_condition(required, available, is_negative=False):
-    """Match A,B positively or !A,B negatively, preserving X as a wildcard."""
-    matched = bool(set(required) & set(available))
+def _matches_context_condition(required, available):
+    """Match a positive A,B condition while preserving X as a wildcard."""
     if not required:
         return True
-    return not matched if is_negative else matched
+    return bool(set(required) & set(available))
 
 
 def policy_matches_context(policy, context, current_hour, current_minute=0, iso_weekday=None):
     """Evaluate the AND condition set, then apply the optional whole-policy mode."""
     iso_weekday = datetime.now().isoweekday() if iso_weekday is None else iso_weekday
     weekdays = policy.get("weekdays", [])
-    schedule_negated = policy.get("schedule_negated", False)
     now = current_hour * 60 + current_minute
     time_matches = False
     for start_t, end_t in policy["time_ranges"]:
@@ -425,8 +409,6 @@ def policy_matches_context(policy, context, current_hour, current_minute=0, iso_
             time_matches = True
             break
     has_schedule_constraint = bool(weekdays) or any(start_t != -1 for start_t, _end_t in policy["time_ranges"])
-    if schedule_negated and has_schedule_constraint:
-        time_matches = not time_matches
     wifi_values = [item.get("bssid", "") for item in context.get("wifi", [])]
     connected_wifi = context.get("connected_wifi") or {}
     if connected_wifi.get("bssid"):
@@ -462,11 +444,11 @@ def policy_matches_context(policy, context, current_hour, current_minute=0, iso_
 
     all_conditions_match = all((
         time_matches,
-        _matches_context_condition(policy["wifi"], wifi_values, policy.get("wifi_negated", False)),
-        _matches_context_condition(policy["bt"], bt_values, policy.get("bt_negated", False)),
-        _matches_context_condition(policy["process"], process_values, policy.get("process_negated", False)),
-        _matches_context_condition(policy["network"], network_values, policy.get("network_negated", False)),
-        _matches_context_condition(policy["device"], device_values, policy.get("device_negated", False)),
+        _matches_context_condition(policy["wifi"], wifi_values),
+        _matches_context_condition(policy["bt"], bt_values),
+        _matches_context_condition(policy["process"], process_values),
+        _matches_context_condition(policy["network"], network_values),
+        _matches_context_condition(policy["device"], device_values),
     ))
     mode = policy.get("mode", "match")
     if mode == "mismatch":

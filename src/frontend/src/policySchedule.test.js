@@ -12,18 +12,19 @@ import {
   timeInputValue
 } from "./policySchedule.js";
 
-test("schedule mismatch mode serializes and restores weekday prefixes", () => {
-  assert.equal(serializeScheduleWeekdays(["1", "2", "3", "4", "5"], true, true), "!1,2,3,4,5");
-  assert.deepEqual(parseScheduleWeekdays("!1,2,3,4,5"), {
-    days: ["1", "2", "3", "4", "5"], negated: true
+test("weekdays serialize and restore only positive values", () => {
+  assert.equal(serializeScheduleWeekdays(["1", "2", "3", "4", "5"]), "1,2,3,4,5");
+  assert.deepEqual(parseScheduleWeekdays("1,2,3,4,5"), {
+    days: ["1", "2", "3", "4", "5"], valid: true
   });
-  assert.equal(serializeScheduleWeekdays([], true, true), "!X");
-  assert.deepEqual(parseScheduleWeekdays("!X"), { days: [], negated: true });
+  assert.equal(serializeScheduleWeekdays([]), "X");
 });
 
-test("an unrestricted schedule clears mismatch mode back to X", () => {
-  assert.equal(normalizeScheduleWeekdays("!X", "X", "X"), "X");
-  assert.equal(normalizeScheduleWeekdays("!X", "09:00", "18:00"), "!X");
+test("negated or malformed weekdays are not restored as valid schedules", () => {
+  for (const value of ["!1", "!1,2", "!X", "1,"]) {
+    assert.deepEqual(parseScheduleWeekdays(value), { days: [], valid: false }, value);
+    assert.equal(normalizeScheduleWeekdays(value, "09:00", "18:00"), "X", value);
+  }
 });
 
 test("unchanged legacy schedule preserves its serialized hour strings", () => {

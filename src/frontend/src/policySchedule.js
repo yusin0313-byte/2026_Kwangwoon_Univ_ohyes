@@ -7,14 +7,12 @@ export const splitTimeValue = (value) => {
 
 export const parseScheduleWeekdays = (value) => {
   const text = String(value || EMPTY_CONTEXT_VALUE).trim();
-  const negated = text.startsWith("!");
-  const valuesText = negated ? text.slice(1).trim() : text;
-  if (valuesText.toUpperCase() === EMPTY_CONTEXT_VALUE) {
-    return { days: [], negated };
+  if (text.toUpperCase() === EMPTY_CONTEXT_VALUE) {
+    return { days: [], valid: true };
   }
-  const days = valuesText.split(",").map((item) => item.trim())
-    .filter((item) => /^[1-7]$/.test(item));
-  return { days, negated };
+  const days = text.split(",").map((item) => item.trim());
+  const valid = days.length > 0 && days.every((item) => /^[1-7]$/.test(item));
+  return valid ? { days, valid: true } : { days: [], valid: false };
 };
 
 export const hasScheduleRestriction = (startValue, endValue, weekdays) => (
@@ -22,16 +20,14 @@ export const hasScheduleRestriction = (startValue, endValue, weekdays) => (
   parseScheduleWeekdays(weekdays).days.length > 0
 );
 
-export const serializeScheduleWeekdays = (days, negated, hasRestriction) => {
+export const serializeScheduleWeekdays = (days) => {
   const normalizedDays = [...new Set(days.map(String).filter((day) => /^[1-7]$/.test(day)))].sort();
-  if (!hasRestriction) return EMPTY_CONTEXT_VALUE;
-  const value = normalizedDays.length ? normalizedDays.join(",") : EMPTY_CONTEXT_VALUE;
-  return negated ? `!${value}` : value;
+  return normalizedDays.length ? normalizedDays.join(",") : EMPTY_CONTEXT_VALUE;
 };
 
 export const normalizeScheduleWeekdays = (weekdays, startValue, endValue) => {
-  const { days, negated } = parseScheduleWeekdays(weekdays);
-  return serializeScheduleWeekdays(days, negated, hasScheduleRestriction(startValue, endValue, weekdays));
+  const { days, valid } = parseScheduleWeekdays(weekdays);
+  return valid ? serializeScheduleWeekdays(days) : EMPTY_CONTEXT_VALUE;
 };
 
 export const isLegacyHour = (value) => /^\d{1,2}$/.test(String(value || "").trim());

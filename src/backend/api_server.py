@@ -538,9 +538,6 @@ def create_app():
         try:
             payload["weekdays"] = normalize_weekdays(payload.get("weekdays"))
             validate_time_ranges(payload["start"], payload["end"])
-            payload["weekdays"] = normalize_schedule_weekdays(
-                payload["weekdays"], payload["start"], payload["end"]
-            )
         except ValueError as e:
             return jsonify({"error": "invalid_schedule", "message": str(e)}), 400
 
@@ -929,7 +926,6 @@ def parse_policy_string(policy_string):
     )
     try:
         weekdays = normalize_weekdays(weekdays)
-        weekdays = normalize_schedule_weekdays(weekdays, start, end)
         validate_time_ranges(start, end, allow_legacy=True)
         wifi, bt, process, network, device = (
             normalize_context_condition(value)
@@ -968,9 +964,7 @@ def format_policy_string(payload):
         fields.append("true" if payload.get("hide") is True else "false")
     elif fields[-1] == "auto_run":
         fields.append("true" if payload.get("auto_close") is True else "false")
-    weekdays = normalize_schedule_weekdays(
-        normalize_weekdays(payload.get("weekdays")), payload.get("start"), payload.get("end")
-    )
+    weekdays = normalize_weekdays(payload.get("weekdays"))
     if weekdays != "X":
         fields.append(weekdays)
     fields.append(f"mode:{normalize_policy_mode(payload.get('mode'))}")
@@ -1018,18 +1012,18 @@ def policy_has_configured_condition(policy):
         schedule_restricted = (
             normalize_policy_value(policy.get("start")) != "X" or
             normalize_policy_value(policy.get("end")) != "X" or
-            weekdays.lstrip("!") != "X"
+            weekdays != "X"
         )
         if schedule_restricted:
             return True
-        return any(parse_context_condition(policy.get(field)) not in ((False, []), None)
+        return any(parse_context_condition(policy.get(field)) not in ([], None)
                    for field in CONTEXT_CONDITION_FIELDS)
     except ValueError:
         return False
 
 
 def normalize_context_condition(value):
-    """Validate and normalize a positive CSV, a field-wide negative CSV, or X."""
+    """Validate and normalize a positive CSV (A,B) or X."""
     if isinstance(value, list):
         if not value:
             return "X"
@@ -1039,31 +1033,24 @@ def normalize_context_condition(value):
     if text_value.upper() == "X":
         return "X"
     if not text_value:
-        raise ValueError("Context conditions must be X, A,B, or !A,B with no empty values.")
+        raise ValueError("Context conditions must be X or A,B with no empty values.")
 
-    is_negative = text_value.startswith("!")
-    values_text = text_value[1:].strip() if is_negative else text_value
-    if not values_text:
-        raise ValueError("Context conditions must be X, A,B, or !A,B with no empty values.")
-
-    values = [item.strip() for item in values_text.split(",")]
+    values = [item.strip() for item in text_value.split(",")]
     if (any(not item for item in values) or any("!" in item for item in values) or
             any(item.upper() == "X" for item in values)):
-        raise ValueError("Context conditions must be X, A,B, or !A,B with no empty or mixed values.")
-    return f"!{','.join(values)}" if is_negative else ",".join(values)
+        raise ValueError("Context conditions must be X or A,B with no empty or mixed values.")
+    return ",".join(values)
 
 
 def parse_context_condition(raw_value):
-    """Return (is_negative, values), or None for a malformed stored xattr field."""
+    """Return CSV values, or None for a malformed stored xattr field."""
     try:
         normalized = normalize_context_condition(raw_value)
     except ValueError:
         return None
     if normalized == "X":
-        return False, []
-    is_negative = normalized.startswith("!")
-    values = normalized[1:] if is_negative else normalized
-    return is_negative, [item.strip() for item in values.split(",") if item.strip()]
+        return []
+    return normalized.split(",")
 
 
 def normalize_weekdays(value):
@@ -1072,11 +1059,9 @@ def normalize_weekdays(value):
         return "X"
     raw_value = ",".join(str(item) for item in value) if isinstance(value, list) else str(value)
     raw_value = raw_value.strip()
-    is_negative = raw_value.startswith("!")
-    values_text = raw_value[1:].strip() if is_negative else raw_value
-    if values_text.upper() == "X":
-        return "!X" if is_negative else "X"
-    raw_values = values_text.split(",")
+    if raw_value.upper() == "X":
+        return "X"
+    raw_values = raw_value.split(",")
     days = []
     for raw_value in raw_values:
         text = str(raw_value).strip()
@@ -1086,16 +1071,7 @@ def normalize_weekdays(value):
         if day not in days:
             days.append(day)
     normalized = ",".join(str(day) for day in sorted(days)) if days else "X"
-    return f"!{normalized}" if is_negative else normalized
-
-
-def normalize_schedule_weekdays(weekdays, start, end):
-    """Drop an otherwise meaningless !X when the whole schedule is unrestricted."""
-    if weekdays != "!X":
-        return weekdays
-    if str(start or "").strip().upper() == "X" and str(end or "").strip().upper() == "X":
-        return "X"
-    return weekdays
+    return normalized
 
 
 # ============================================================================
@@ -1124,14 +1100,12 @@ def _values_match(condition_values, available_values):
 
 
 def _context_condition_matches(raw_value, available_values):
-    parsed = parse_context_condition(raw_value)
-    if parsed is None:
+    values = parse_context_condition(raw_value)
+    if values is None:
         return False
-    is_negative, values = parsed
     if not values:
         return True
-    matched = bool(set(values) & set(available_values))
-    return not matched if is_negative else matched
+    return bool(set(values) & set(available_values))
 
 
 def _parse_time_token(raw_value, is_end, allow_legacy=True):
@@ -1190,9 +1164,7 @@ def _schedule_matches(policy, current_hour, current_minute=0, iso_weekday=None):
         normalized_weekdays = normalize_weekdays(policy.get("weekdays"))
     except ValueError:
         return False
-    schedule_negated = normalized_weekdays.startswith("!")
-    weekdays_value = normalized_weekdays[1:] if schedule_negated else normalized_weekdays
-    weekday_set = None if weekdays_value == "X" else {int(value) for value in weekdays_value.split(",")}
+    weekday_set = None if normalized_weekdays == "X" else {int(value) for value in normalized_weekdays.split(",")}
 
     starts = _condition_values(policy.get("start"))
     ends = _condition_values(policy.get("end"))
@@ -1201,8 +1173,7 @@ def _schedule_matches(policy, current_hour, current_minute=0, iso_weekday=None):
             return False
         if weekday_set is None:
             return True
-        schedule_matches = iso_weekday in weekday_set
-        return not schedule_matches if schedule_negated else schedule_matches
+        return iso_weekday in weekday_set
     if ends is None:
         return False
     if len(starts) != len(ends):
@@ -1228,7 +1199,7 @@ def _schedule_matches(policy, current_hour, current_minute=0, iso_weekday=None):
         if matches and (weekday_set is None or anchor_weekday in weekday_set):
             schedule_matches = True
             break
-    return not schedule_matches if schedule_negated else schedule_matches
+    return schedule_matches
 
 
 def policy_matches_now(policy, context, current_hour, current_minute=0, iso_weekday=None):

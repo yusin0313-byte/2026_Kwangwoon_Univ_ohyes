@@ -130,20 +130,16 @@ class AutoClosePolicyTests(unittest.TestCase):
         })
         self.assertEqual("rule-1|09:00|09:30|X|X|X|X|X|show|1,5|mode:match", policy)
 
-    def test_schedule_mismatch_weekdays_round_trip_without_extra_fields(self):
-        policy = api_server.format_policy_string({
-            "rule_id": "outside", "start": "09:00", "end": "18:00",
-            "wifi": "X", "bt": "X", "process": "X", "network": "X", "device": "X",
-            "action": "deny", "weekdays": "!1,2,3,4,5",
-        })
-        self.assertEqual("outside|09:00|18:00|X|X|X|X|X|deny|false|!1,2,3,4,5|mode:match", policy)
-        self.assertEqual("!1,2,3,4,5", api_server.parse_policy_string(policy)["weekdays"])
+    def test_negated_weekdays_are_rejected(self):
+        with self.assertRaises(ValueError):
+            api_server.normalize_weekdays("!1,2,3,4,5")
+        self.assertIsNone(api_server.parse_policy_string(
+            "outside|09:00|18:00|X|X|X|X|X|deny|false|!1,2,3,4,5|mode:match"
+        ))
 
     def test_weekday_csv_parser_accepts_only_complete_csv_items(self):
         self.assertEqual("1,2,3", api_server.normalize_weekdays("1,2,3"))
-        self.assertEqual("!1,2,3", api_server.normalize_weekdays("!1,2,3"))
-        self.assertEqual("!X", api_server.normalize_weekdays("!X"))
-        for value in ("!", ",", ",,", "1,", ",1", "1,,2", "1, ,2",
+        for value in ("!", "!1", "!1,2,3", "!X", ",", ",,", "1,", ",1", "1,,2", "1, ,2",
                       "!1,", "!,1", "!1,,2", "!X,1", "0", "8", "mon"):
             with self.assertRaises(ValueError, msg=value):
                 api_server.normalize_weekdays(value)
@@ -151,8 +147,6 @@ class AutoClosePolicyTests(unittest.TestCase):
                 f"r|09:00|18:00|X|X|X|X|X|deny|{value}"
             ), value)
 
-        time_only = api_server.parse_policy_string("r|09:00|18:00|X|X|X|X|X|deny|!X")
-        self.assertEqual("!X", time_only["weekdays"])
 
     def test_whole_policy_mode_is_final_field_and_legacy_defaults_to_match(self):
         legacy = api_server.parse_policy_string("rule-1|X|X|X|X|X|X|X|deny|false")
@@ -180,21 +174,11 @@ class AutoClosePolicyTests(unittest.TestCase):
         self.assertEqual("deny", parsed["action"])
         self.assertTrue(parsed["hide"])
 
-    def test_negative_context_fields_round_trip_without_changing_field_order(self):
-        policy = api_server.format_policy_string({
-            "rule_id": "rule-1", "start": "X", "end": "X",
-            "wifi": "!office-wifi", "bt": "!approved-bt",
-            "process": "!/usr/bin/remote", "network": "!vpn:on",
-            "device": "!device:usb:disk:approved:drive", "action": "deny",
-        })
-        self.assertEqual(
-            "rule-1|X|X|!office-wifi|!approved-bt|!/usr/bin/remote|!vpn:on|"
-            "!device:usb:disk:approved:drive|deny|false|mode:match",
-            policy,
-        )
-        parsed = api_server.parse_policy_string(policy)
-        self.assertEqual("!office-wifi", parsed["wifi"])
-        self.assertEqual("!vpn:on", parsed["network"])
+    def test_negated_context_fields_are_rejected(self):
+        for value in ("!office", "!office,guest"):
+            with self.assertRaises(ValueError, msg=value):
+                api_server.normalize_context_condition(value)
+            self.assertIsNone(api_server.parse_policy_string(f"r|X|X|{value}|X|X|X|X|deny"))
 
     def test_malformed_context_field_is_rejected_when_parsing_stored_policy(self):
         for value in ("!", ",", ",,", "office,", ",office", "office,,guest",
@@ -207,12 +191,11 @@ class AutoClosePolicyTests(unittest.TestCase):
     def test_context_condition_normalizes_only_valid_csv_forms(self):
         expected = {
             "X": "X", "office": "office", "office,guest": "office,guest",
-            "!office": "!office", "! office , guest ": "!office,guest",
         }
         for raw_value, normalized in expected.items():
             self.assertEqual(normalized, api_server.normalize_context_condition(raw_value))
 
-        for raw_value in ("!", ",", ",,", "office,", ",office", "office,,guest",
+        for raw_value in ("!", "!office", "!office,guest", ",", ",,", "office,", ",office", "office,,guest",
                           "office, !guest", "!office,!guest", "!X", "office, ,guest"):
             with self.assertRaises(ValueError, msg=raw_value):
                 api_server.normalize_context_condition(raw_value)
@@ -336,29 +319,6 @@ class PriorityPreviewTests(unittest.TestCase):
         self.assertTrue(api_server.policy_matches_now(policy, {}, 6, 0, 6))
         self.assertFalse(api_server.policy_matches_now(policy, {}, 6, 1, 6))
 
-    def test_schedule_mismatch_inverts_the_complete_weekday_and_time_result(self):
-        policy = self._policy("/f", "outside_business_hours", "deny",
-                              start="09:00", end="18:00", weekdays="!1,2,3,4,5")
-        self.assertFalse(api_server.policy_matches_now(policy, {}, 10, 0, 1))
-        self.assertTrue(api_server.policy_matches_now(policy, {}, 19, 0, 1))
-        self.assertTrue(api_server.policy_matches_now(policy, {}, 10, 0, 6))
-
-        multi_range = self._policy("/f", "outside_ranges", "deny",
-                                   start="09:00,13:00", end="10:00,14:00", weekdays="!1,2,3,4,5")
-        self.assertFalse(api_server.policy_matches_now(multi_range, {}, 9, 30, 1))
-        self.assertTrue(api_server.policy_matches_now(multi_range, {}, 11, 0, 1))
-        self.assertFalse(api_server.policy_matches_now(multi_range, {}, 13, 30, 1))
-
-        overnight = self._policy("/f", "outside_friday_night", "deny",
-                                 start="22:30", end="06:00", weekdays="!5")
-        self.assertFalse(api_server.policy_matches_now(overnight, {}, 22, 30, 5))
-        self.assertFalse(api_server.policy_matches_now(overnight, {}, 1, 0, 6))
-        self.assertTrue(api_server.policy_matches_now(overnight, {}, 12, 0, 6))
-
-    def test_unrestricted_schedule_drops_a_meaningless_mismatch_marker(self):
-        self.assertEqual("X", api_server.normalize_schedule_weekdays("!X", "X", "X"))
-        self.assertEqual("!X", api_server.normalize_schedule_weekdays("!X", "09:00", "18:00"))
-
     def test_new_time_format_accepts_only_half_hour_slots(self):
         for value in ("09:00", "09:30", "23:30", "00:00"):
             self.assertIsNotNone(api_server._parse_time_token(value, False, allow_legacy=False))
@@ -393,26 +353,6 @@ class PriorityPreviewTests(unittest.TestCase):
             api_server.policy_matches_now(policy, {"wifi": [{"bssid": "cc:dd"}]}, 10)
         )
 
-    def test_negative_conditions_match_absence_and_keep_and_semantics(self):
-        policy = self._policy(
-            "/f", "remote_only", "deny", wifi="!office-wifi,guest-wifi",
-            bt="!approved-bt", process="!/usr/bin/remote", network="!vpn:on",
-            device="!device:usb:disk:approved:drive",
-        )
-        empty_context = {"wifi": [], "bt": [], "all_processes": [], "gateway": {"tun0": 0}, "devices": []}
-        self.assertTrue(api_server.policy_matches_now(policy, empty_context, 10))
-
-        office_context = {**empty_context, "wifi": [{"bssid": "office-wifi"}]}
-        self.assertFalse(api_server.policy_matches_now(policy, office_context, 10))
-        vpn_context = {**empty_context, "gateway": {"tun0": 1}}
-        self.assertFalse(api_server.policy_matches_now(policy, vpn_context, 10))
-        process_context = {**empty_context, "all_processes": [{"path": "/usr/bin/remote"}]}
-        self.assertFalse(api_server.policy_matches_now(policy, process_context, 10))
-        device_context = {**empty_context, "devices": [{
-            "subsystem": "usb", "model": "disk", "serial": "approved", "name": "drive"
-        }]}
-        self.assertFalse(api_server.policy_matches_now(policy, device_context, 10))
-
     def test_whole_policy_mismatch_inverts_the_complete_and_result(self):
         policy = self._policy(
             "/f", "outside", "deny", start="09:00", end="18:00", weekdays="1,2,3,4,5",
@@ -431,12 +371,6 @@ class PriorityPreviewTests(unittest.TestCase):
         self.assertFalse(api_server.policy_matches_now(
             self._policy("/f", "empty", "deny", mode="mismatch"), {}, 10, 0, 1
         ))
-
-    def test_negative_csv_is_not_or_across_its_values(self):
-        policy = self._policy("/f", "not_office_or_guest", "deny", wifi="!office,guest")
-        self.assertTrue(api_server.policy_matches_now(policy, {"wifi": []}, 10))
-        self.assertFalse(api_server.policy_matches_now(policy, {"wifi": [{"bssid": "office"}]}, 10))
-        self.assertFalse(api_server.policy_matches_now(policy, {"wifi": [{"bssid": "guest"}]}, 10))
 
     def test_malformed_stored_context_condition_is_a_non_match(self):
         for value in (",", "office,", ",office", "office,,guest"):
@@ -628,6 +562,21 @@ class PolicyApiRouteTests(unittest.TestCase):
                 )
                 self.assertEqual(400, response.status_code)
                 self.assertEqual("invalid_policy_condition", response.get_json()["error"])
+
+    def test_post_policy_rejects_negated_context_and_weekday_conditions(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "file.txt"
+            target.touch()
+            context_response = self.client.post(
+                "/api/policy", json=self._base_payload(str(target), root, wifi="!office")
+            )
+            weekday_response = self.client.post(
+                "/api/policy", json=self._base_payload(str(target), root, weekdays="!1,2,3")
+            )
+        self.assertEqual(400, context_response.status_code)
+        self.assertEqual("invalid_policy_condition", context_response.get_json()["error"])
+        self.assertEqual(400, weekday_response.status_code)
+        self.assertEqual("invalid_schedule", weekday_response.get_json()["error"])
 
     def test_post_policy_rejects_unconditional_whole_policy_mismatch(self):
         with tempfile.TemporaryDirectory() as root:

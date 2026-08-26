@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   hasConfiguredPolicyCondition,
-  hasNegatedContextCondition,
   normalizePolicyMode,
   POLICY_MODE_MATCH,
   POLICY_MODE_MISMATCH
@@ -19,9 +18,7 @@ test("mismatch mode requires a real schedule or context condition", () => {
   assert.equal(hasConfiguredPolicyCondition({ ...emptyPolicy, start: "09:00", end: "18:00" }), true);
 });
 
-test("stored negated context conditions restore advanced settings and modes default safely", () => {
-  assert.equal(hasNegatedContextCondition({ ...emptyPolicy, network: "!vpn:on" }), true);
-  assert.equal(hasNegatedContextCondition(emptyPolicy), false);
+test("whole-policy mode defaults safely", () => {
   assert.equal(normalizePolicyMode("mismatch"), POLICY_MODE_MISMATCH);
   assert.equal(normalizePolicyMode("legacy"), POLICY_MODE_MATCH);
 });
