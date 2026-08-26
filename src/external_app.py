@@ -561,7 +561,7 @@ def policy_matches_context(policy, context, current_minute):
         wifi_values.append(connected_wifi["bssid"])
 
     bt_values = [item.get("mac", "") for item in context.get("bt", [])]
-    bt_values.extend(item.get("mac", "") for item in context.get("connected_bt", []))
+    # 연결된 BT 는 여기 섞지 않는다 — network 의 connected_bt: 조건이 따로 본다.
 
     process_values = [
         item.get("path", "")
@@ -577,6 +577,9 @@ def policy_matches_context(policy, context, current_minute):
     network_values.append(f"vpn:{'on' if gateway.get('tun0') else 'off'}")
     if connected_wifi.get("bssid"):
         network_values.append(f"connected_wifi:{connected_wifi['bssid']}")
+    for item in context.get("connected_bt", []):
+        if item.get("mac"):
+            network_values.append(f"connected_bt:{item['mac']}")
 
     device_values = [
         "device:{subsystem}:{model}:{serial}:{name}".format(

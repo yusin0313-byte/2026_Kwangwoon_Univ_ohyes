@@ -406,9 +406,10 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
   const wifiList = context.wifi || [];
   const btList = context.bt || [];
   const connectedWifi = context.connected_wifi || null;
-  const gatewayList = (context.gateway || connectedWifi)
-    ? [{ ...(context.gateway || {}), connected_wifi: connectedWifi }]
-    : [];
+  // 연결된 것들은 카드로 따로 뺀다 — 정책 조건도 connected_wifi: / connected_bt: 로 나뉜다.
+  const connectedWifiList = connectedWifi ? [connectedWifi] : [];
+  const connectedBtList = context.connected_bt || [];
+  const gatewayList = context.gateway ? [context.gateway] : [];
   const deviceList = context.devices || [];
   const visibleProcesses = context.visible_processes || context.process || [];
   const hiddenProcesses = context.hidden_processes || [];
@@ -422,7 +423,7 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
       <div className="mt-5 grid items-stretch gap-4 md:grid-cols-2">
         <ContextList
           icon={Wifi}
-          title="Wi-Fi"
+          title="주변 Wi-Fi"
           emptyText="감지된 Wi-Fi가 없습니다."
           items={wifiList}
           renderItem={(item) => (
@@ -435,7 +436,7 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
         />
         <ContextList
           icon={Bluetooth}
-          title="Bluetooth"
+          title="주변 Bluetooth"
           emptyText="감지된 Bluetooth 장치가 없습니다."
           items={btList}
           renderItem={(item) => (
@@ -454,11 +455,36 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
           items={gatewayList}
           renderItem={(item) => (
             <>
-              <p className="font-semibold text-white">{item.connected_wifi?.ssid || "Gateway"}</p>
-              {item.connected_wifi?.bssid && <p className="mt-1 text-xs text-slate-400">Wi-Fi {item.connected_wifi.bssid}</p>}
+              <p className="font-semibold text-white">Gateway</p>
               <p className="mt-2 text-sm text-sky-200">Gateway MAC {item.gw_mac || "none"}</p>
               <p className="mt-1 text-xs text-slate-400">Subnet {item.subnet || "none"}</p>
               <p className="mt-1 text-xs text-slate-400">VPN {item.tun0 ? "on" : "off"}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={Wifi}
+          title="연결된 Wi-Fi"
+          emptyText="연결된 Wi-Fi가 없습니다."
+          items={connectedWifiList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.ssid || "Unknown SSID"}</p>
+              <p className="mt-1 text-xs text-slate-400">{item.bssid}</p>
+              <p className="mt-2 text-sm text-sky-200">Signal {item.signal}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={Bluetooth}
+          title="연결된 Bluetooth"
+          emptyText="연결된 Bluetooth 장치가 없습니다."
+          items={connectedBtList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.name || item.mac}</p>
+              {item.name && <p className="mt-1 text-xs text-slate-400">{item.mac}</p>}
+              <p className="mt-2 text-sm text-sky-200">RSSI {item.rssi}</p>
             </>
           )}
         />
@@ -563,8 +589,18 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
       });
     }
 
+    // 연결된 BT 는 이름으로 보여주고 값은 MAC 으로 저장한다 (이름은 바뀔 수 있다)
+    (context.connected_bt || []).forEach((item, index) => {
+      if (!item.mac) return;
+      options.push({
+        key: `connected-bt-${item.mac}-${index}`,
+        value: `connected_bt:${item.mac}`,
+        label: `Connected BT / ${item.name ? `${item.name} (${item.mac})` : item.mac}`
+      });
+    });
+
     return options;
-  }, [context.gateway, context.connected_wifi]);
+  }, [context.gateway, context.connected_wifi, context.connected_bt]);
   const deviceOptions = useMemo(() => (
     (context.devices || []).map((item, index) => ({
       key: `${item.subsystem}-${item.model}-${item.serial}-${item.name}-${index}`,

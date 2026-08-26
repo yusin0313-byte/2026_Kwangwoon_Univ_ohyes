@@ -87,6 +87,31 @@ static void test_overnight_and_multiple_time_ranges(void)
     assert(policy_eval_line("r|22,9|2,10|deny", HM(12, 0), NULL, NULL, 0) == POLICY_ALLOW);
 }
 
+static void test_connected_bt_is_separate_from_scanned_bt(void)
+{
+    /* 연결된 기기만 있고 주변 스캔은 비어 있는 상태 */
+    Context context = {0};
+    snprintf(context.connected_bt[0].mac, sizeof(context.connected_bt[0].mac),
+             "AA:BB:CC:11:22:33");
+    /* 연결된 기기는 rssi 가 0 으로 올라올 수 있다 — 그래도 잡혀야 한다 */
+
+    /* network 의 connected_bt: 로는 잡힌다 */
+    assert(policy_eval_line(
+        "r|X|X|X|X|X|connected_bt:AA:BB:CC:11:22:33|X|deny",
+        0, &context, NULL, 0) == POLICY_DENY);
+
+    /* bt 필드(주변 스캔)로는 안 잡힌다 — 두 조건이 갈라져 있다는 뜻 */
+    assert(policy_eval_line(
+        "r|X|X|X|AA:BB:CC:11:22:33|X|X|X|deny",
+        0, &context, NULL, 0) == POLICY_ALLOW);
+
+    /* 연결이 끊기면(목록이 비면) 조건도 풀린다 */
+    Context empty = {0};
+    assert(policy_eval_line(
+        "r|X|X|X|X|X|connected_bt:AA:BB:CC:11:22:33|X|deny",
+        0, &empty, NULL, 0) == POLICY_ALLOW);
+}
+
 static void test_minute_level_time_ranges(void)
 {
     /* 분을 적으면 그 분부터·그 분까지다 */
@@ -160,6 +185,7 @@ int main(void)
     test_each_mismatched_dimension_allows_access();
     test_overnight_and_multiple_time_ranges();
     test_minute_level_time_ranges();
+    test_connected_bt_is_separate_from_scanned_bt();
     test_deny_hide_and_read_only_statuses();
     test_legacy_policy_formats_remain_supported();
     test_show_and_auto_run_are_explicit_allowing_overrides();

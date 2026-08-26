@@ -143,7 +143,7 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
 
 | 파일 | 역할 |
 |---|---|
-| `QA/테스트_매트릭스.md` | 모듈·기능 110개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/테스트_매트릭스.md` | 모듈·기능 111개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
 | `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
 | `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다 |
@@ -329,7 +329,7 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
 | `wifi` | 주변 WiFi BSSID 목록 | `aa:bb:cc:dd:ee:ff` |
 | `bt` | 주변 블루투스 MAC 목록 | `11:22:33:44:55:66` |
 | `process` | 실행 중 프로세스 경로 목록 | `/usr/bin/chrome` |
-| `network` | 접두어 있는 네트워크 조건 | `gw:<mac>`, `subnet:<cidr>`, `vpn:on`/`vpn:off`, `connected_wifi:<bssid>` |
+| `network` | 접두어 있는 네트워크 조건 | `gw:<mac>`, `subnet:<cidr>`, `vpn:on`/`vpn:off`, `connected_wifi:<bssid>`, `connected_bt:<mac>` |
 | `device` | 연결 장치 조건 | `device:<subsystem>:<model>:<serial>:<name>` |
 | `action` | `deny` / `read_only` / `auto_run` / `show` | — |
 | `option` | `true`/`false`. `deny`면 `hide`, `auto_run`이면 `auto_close` | — |

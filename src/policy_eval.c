@@ -162,6 +162,14 @@ static int network_matches(const char *list, const Context *context)
                  context->connected_Wifi.bssid);
         if (value_in_csv(list, value)) return 1;
     }
+    /* 연결된 BT 는 주변 스캔(bt 필드)과 따로 본다. rssi 가 아니라 MAC 이 비었는지로
+       목록의 끝을 판단한다 — 연결된 기기는 rssi 가 0 으로 올라올 수 있다. */
+    for (int i = 0; i < MAX_CONNECTED_BT; i++) {
+        if (context->connected_bt[i].mac[0] == '\0') break;
+        snprintf(value, sizeof(value), "connected_bt:%s",
+                 context->connected_bt[i].mac);
+        if (value_in_csv(list, value)) return 1;
+    }
     return 0;
 }
 

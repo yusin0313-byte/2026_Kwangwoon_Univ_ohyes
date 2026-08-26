@@ -258,6 +258,20 @@ class PriorityPreviewTests(unittest.TestCase):
             api_server.policy_matches_now(policy, {"wifi": [{"bssid": "cc:dd"}]}, 10 * 60)
         )
 
+    def test_connected_bt_is_separate_from_scanned_bt(self):
+        # 연결된 기기만 있고 주변 스캔은 비어 있는 상태
+        context = {"bt": [], "connected_bt": [{"mac": "aa:bb", "name": "buds"}]}
+
+        by_network = self._policy("/f", "r1", "deny", network="connected_bt:aa:bb")
+        self.assertTrue(api_server.policy_matches_now(by_network, context, 10 * 60))
+
+        # bt 필드(주변 스캔)로는 안 잡혀야 한다 — 데몬과 같은 판정
+        by_bt = self._policy("/f", "r2", "deny", bt="aa:bb")
+        self.assertFalse(api_server.policy_matches_now(by_bt, context, 10 * 60))
+
+        # 연결이 끊기면 조건도 풀린다
+        self.assertFalse(api_server.policy_matches_now(by_network, {"connected_bt": []}, 10 * 60))
+
     def test_show_outranks_deny_on_the_same_target(self):
         rows = [
             self._policy("/f", "deny_rule", "deny"),
