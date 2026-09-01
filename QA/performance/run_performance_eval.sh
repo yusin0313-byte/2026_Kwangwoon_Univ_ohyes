@@ -296,19 +296,23 @@ set_nonmatching_policy() {
     setfattr -n user.cafs.policy -v "$blob" "$path"
 }
 
-clear_fixture_policies() {
-    find "$BACKING_DIR/data" -exec setfattr -x user.cafs.policy {} \; 2>/dev/null || true
-}
-
 apply_workload_policy() {
-    clear_fixture_policies
-    while IFS= read -r -d '' item; do
+    # 10,000개 확장성 fixture 전체에 xattr을 붙일 필요는 없다. 그렇게 하면
+    # 정책 없는 FUSE 측정 뒤에 수 분 동안 무출력 준비 작업만 하게 된다.
+    # 아래 항목은 FUSE 성능 비교에서 실제 접근하는 파일·디렉터리 전부다.
+    local items=(
+        "$BACKING_DIR/data/read_1B.bin"
+        "$BACKING_DIR/data/read_4KiB.bin"
+        "$BACKING_DIR/data/read_1MiB.bin"
+        "$BACKING_DIR/data/copy_source_1MiB.bin"
+        "$BACKING_DIR/data/sequential.bin"
+        "$BACKING_DIR/data/scratch"
+        "$BACKING_DIR/data/scale/listing_100"
+    )
+    local item
+    for item in "${items[@]}"; do
         set_nonmatching_policy "$item" 1
-    done < <(find "$BACKING_DIR/data" -type f -print0)
-    # 디렉터리 자체의 정책 탐색 비용도 반영한다.
-    while IFS= read -r -d '' item; do
-        set_nonmatching_policy "$item" 1
-    done < <(find "$BACKING_DIR/data" -type d -print0)
+    done
 }
 
 measure_filesystem() {
@@ -816,10 +820,11 @@ fi
 
 [ -d "$VIEW_DIR" ] || { printf 'FUSE view에 작업 디렉터리가 보이지 않습니다: %s\n' "$VIEW_DIR" >&2; exit 4; }
 
+# 새 실행의 fixture에는 정책이 없으므로 별도의 전체 xattr 제거가 필요 없다.
 # 1) 일반 파일시스템, 2) FUSE 정책 없음, 3) FUSE 정책 있음
-clear_fixture_policies
 measure_filesystem plain "$BACKING_DIR"
 measure_filesystem fuse_no_policy "$VIEW_DIR"
+log '정책 모드 대상에 불일치 정책을 적용합니다.'
 apply_workload_policy
 measure_filesystem fuse_policy "$VIEW_DIR"
 
