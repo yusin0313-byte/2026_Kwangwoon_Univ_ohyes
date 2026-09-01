@@ -211,7 +211,8 @@ write_environment() {
 }
 
 write_intro_files() {
-    cat > "$OUT_DIR/README.md" <<EOF
+    # Markdown 안의 `...` 표기를 셸 명령 치환으로 해석하지 않도록 heredoc을 인용한다.
+    cat > "$OUT_DIR/README.md" <<'EOF'
 # CAAFS 성능 평가 결과
 
 이 폴더 하나가 실행 결과의 완결된 묶음입니다. 먼저 **report.md**를 읽으세요.
