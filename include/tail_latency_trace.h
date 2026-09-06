@@ -23,6 +23,8 @@ typedef struct {
     uint32_t size;
     uint64_t generation;
     uint64_t event_id;
+    /* 공식 성능 실행이 부여하는 반복 번호. 운영 detector/aggregator에서는 0이다. */
+    uint64_t iteration;
     uint64_t detector_event_monotonic_ns;
     uint64_t detector_dgram_monotonic_ns;
     uint64_t aggregator_receive_monotonic_ns;

@@ -478,6 +478,7 @@ class TailTraceState(ctypes.Structure):
         ("magic", ctypes.c_uint64), ("version", ctypes.c_uint32),
         ("size", ctypes.c_uint32), ("generation", ctypes.c_uint64),
         ("event_id", ctypes.c_uint64),
+        ("iteration", ctypes.c_uint64),
         ("detector_event_monotonic_ns", ctypes.c_uint64),
         ("detector_dgram_monotonic_ns", ctypes.c_uint64),
         ("aggregator_receive_monotonic_ns", ctypes.c_uint64),
@@ -491,9 +492,9 @@ trace_writer = None
 trace_generation = 0
 trace_sequence = 0
 
-def trace_emit(event_type, event_id, generation, timestamp, result, detail=""):
+def trace_emit(event_type, event_id, generation, iteration, timestamp, result, detail=""):
     if trace_writer is not None:
-        trace_writer.writerow([event_type, event_id, run_id, 0, timestamp,
+        trace_writer.writerow([event_type, event_id, run_id, iteration, timestamp,
                                os.getpid(), 0, "", generation, -1,
                                result, 0, detail])
 
@@ -512,7 +513,7 @@ def context_args(wifi):
         device="", process="",
     )
 
-def write_context(wifi):
+def write_context(wifi, iteration):
     global trace_generation, trace_sequence
     context = fc.build_context(context_args(wifi))
     shm, sem = fc.open_shared_memory(create=True)
@@ -542,13 +543,14 @@ def write_context(wifi):
                 state.size = ctypes.sizeof(TailTraceState)
                 state.generation = generation
                 state.event_id = event_id
+                state.iteration = iteration
                 state.shm_write_start_monotonic_ns = start
                 state.shm_write_end_monotonic_ns = end
                 trace_mapped[:ctypes.sizeof(TailTraceState)] = bytes(state)
             finally:
                 trace_mapped.close()
-            trace_emit("shared_memory_write_start", event_id, generation, start, "started")
-            trace_emit("shared_memory_write_end", event_id, generation, end, "written")
+            trace_emit("shared_memory_write_start", event_id, generation, iteration, start, "started")
+            trace_emit("shared_memory_write_end", event_id, generation, iteration, end, "written")
         return start, end, event_id, generation
     finally:
         if acquired:
@@ -568,10 +570,10 @@ with open(output, "a", newline="", encoding="utf-8") as fp:
 
     for iteration in range(1, runs + 1):
         # 이전 반복의 deny 문맥을 비운 뒤 watcher가 허용 상태를 볼 시간을 준다.
-        write_context("")
+        write_context("", iteration)
         time.sleep(0.30)
 
-        start, write_end, event_id, generation = write_context("AA:BB:CC:DD:EE:FF")
+        start, write_end, event_id, generation = write_context("AA:BB:CC:DD:EE:FF", iteration)
         deadline = start + 5_000_000_000
         attempts = 0
         status, detail, denied_at = "timeout", "5초 안에 EACCES를 관측하지 못함", 0
@@ -583,7 +585,7 @@ with open(output, "a", newline="", encoding="utf-8") as fp:
             except PermissionError:
                 denied_at = time.monotonic_ns()
                 status, detail = "ok", "EACCES observed"
-                trace_emit("measurement_open_observed", event_id, generation,
+                trace_emit("measurement_open_observed", event_id, generation, iteration,
                            denied_at, "EACCES")
                 break
             except OSError as exc:

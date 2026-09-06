@@ -157,7 +157,8 @@ void tail_trace_emit_at(const char *event_type,
     fprintf(trace_file, "%s,%llu,", event_type,
             (unsigned long long)(state == NULL ? 0 : state->event_id));
     csv_string(trace_file, trace_run_id);
-    fprintf(trace_file, ",0,%llu,%ld,%ld,%016llx,%llu,%d,",
+    fprintf(trace_file, ",%llu,%llu,%ld,%ld,%016llx,%llu,%d,",
+            (unsigned long long)(state == NULL ? 0 : state->iteration),
             (unsigned long long)monotonic_ns,
             (long)getpid(), trace_thread_id(),
             (unsigned long long)path_identifier(path),
