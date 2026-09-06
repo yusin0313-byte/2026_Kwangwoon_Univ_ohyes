@@ -121,6 +121,15 @@ typedef struct
 
     time_t timestamp; /*감지기가 이 값을 감지/전송한 시각 (time(NULL))*/
 
+    /*
+     * 선택적 꼬리 지연 추적용 상관 정보. 기본 실행에서는 모두 0이며 정책
+     * Context 공유 메모리 ABI와는 독립적이다. trace를 켠 뒤에는 detector가
+     * event_id와 두 monotonic timestamp를 채우고 aggregator가 그대로 쓴다.
+     */
+    uint64_t event_id;
+    uint64_t detector_event_monotonic_ns;
+    uint64_t detector_dgram_monotonic_ns;
+
     union
     {
         BTDevice bt[MAX_BT_DEVICE];

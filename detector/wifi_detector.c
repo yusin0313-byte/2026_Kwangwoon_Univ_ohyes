@@ -16,6 +16,7 @@
 
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include "tail_latency_trace.h"
 
 /*============================ socket =============================*/
 
@@ -312,6 +313,8 @@ static int send_wifi_context(const Wifi *wifis,
         wifi_count
     );
 
+    tail_trace_prepare_dgram(&event, tail_trace_monotonic_ns());
+
     ssize_t result =
         sendto(aggregator_sock_fd,
                &event,
@@ -356,6 +359,8 @@ static int send_connected_wifi_event(const Wifi *scanned_wifis,
         scanned_count
     );
 
+    tail_trace_prepare_dgram(&event, tail_trace_monotonic_ns());
+
     mvprintw(9,
              0,
              "===================== [CONNECTED WIFI] =====================");
@@ -398,6 +403,7 @@ static int send_connected_wifi_event(const Wifi *scanned_wifis,
 
 int main(void)
 {
+    tail_trace_init("detector_wifi");
     if (set_socket() < 0) {
         fprintf(stderr,
                 "[WIFI] socket setting failure\n");

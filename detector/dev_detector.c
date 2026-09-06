@@ -12,6 +12,7 @@
 #include "caafs_socket.h"
 #include "caafs_struct.h"
 #include "detector_utils.h"
+#include "tail_latency_trace.h"
 
 static int aggregator_sock_fd = -1;
 static struct sockaddr_un addr;
@@ -58,6 +59,8 @@ static void send_table(void)
     for (int i = 0; i < dev_table_count; i++) {
         ev.data.Devices.list[i] = dev_table[i].info;
     }
+
+    tail_trace_prepare_dgram(&ev, tail_trace_monotonic_ns());
 
     if (sendto(aggregator_sock_fd,
                &ev,
@@ -284,6 +287,7 @@ static void init_scanning(struct udev *udev)
 
 int main(void)
 {
+    tail_trace_init("detector_device");
     if (set_socket() == -1) {
         printf("[Device] socket setting failure.\n");
         return 1;

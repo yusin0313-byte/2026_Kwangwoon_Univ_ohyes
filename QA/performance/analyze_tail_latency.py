@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import re
 import statistics
 import sys
 from dataclasses import dataclass
@@ -163,6 +164,62 @@ def fmt_ms(value_ns: float | int) -> str:
     return f"{value_ns / 1_000_000:.3f} ms"
 
 
+def load_trace_stages(csv_path: Path, samples: list[Sample]) -> tuple[dict[int, dict[str, int | str]], str]:
+    """trace CSV의 측정 process EACCES event를 기존 원시 표본에 연결한다."""
+    trace_paths = sorted(csv_path.parent.glob("tail_latency_trace*.csv"))
+    if not trace_paths:
+        return {}, "trace CSV 없음 — 단계별 분해를 수행하지 않았다."
+
+    events: dict[str, dict[str, list[dict[str, str]]]] = {}
+    for trace_path in trace_paths:
+        with trace_path.open(newline="", encoding="utf-8-sig") as source:
+            reader = csv.DictReader(source)
+            if reader.fieldnames is None or not {"event_type", "event_id", "monotonic_ns"} <= set(reader.fieldnames):
+                continue
+            for row in reader:
+                event_id = row.get("event_id", "")
+                if event_id and event_id != "0":
+                    events.setdefault(event_id, {}).setdefault(row["event_type"], []).append(row)
+
+    def first_time(group: dict[str, list[dict[str, str]]], event_type: str, after: int = 0) -> int:
+        values = [int(row["monotonic_ns"]) for row in group.get(event_type, [])
+                  if int(row["monotonic_ns"]) >= after]
+        return min(values) if values else 0
+
+    measurement = [(int(row["monotonic_ns"]), event_id)
+                   for event_id, group in events.items()
+                   for row in group.get("measurement_open_observed", [])]
+    stages: dict[int, dict[str, int | str]] = {}
+    for sample in samples:
+        denied_at = int(sample.row["access_denied_monotonic_ns"])
+        if not measurement:
+            break
+        difference, event_id = min((abs(timestamp - denied_at), candidate)
+                                   for timestamp, candidate in measurement)
+        if difference > 1_000_000:
+            continue
+        group = events[event_id]
+        write_end = first_time(group, "shared_memory_write_end")
+        observed = first_time(group, "fuse_context_change_detected", write_end)
+        policy_start = first_time(group, "policy_resolution_start")
+        policy_end = first_time(group, "policy_resolution_end", policy_start)
+        fuse_return = first_time(group, "fuse_open_returns_EACCES", policy_end)
+        received = first_time(group, "aggregator_event_received")
+        detail = (group.get("policy_resolution_end") or [{}])[0].get("detail", "")
+        wait = re.search(r"semaphore_wait_ns=(\d+)", detail)
+        stages[id(sample)] = {
+            "event_id": event_id,
+            "generation": (group.get("policy_resolution_end") or [{}])[0].get("context_generation", ""),
+            "aggregator_to_write_ns": max(0, write_end - received) if received and write_end else 0,
+            "write_to_observed_ns": max(0, observed - write_end) if observed and write_end else 0,
+            "snapshot_wait_ns": int(wait.group(1)) if wait else 0,
+            "policy_resolution_ns": max(0, policy_end - policy_start) if policy_end and policy_start else 0,
+            "return_after_policy_ns": max(0, fuse_return - policy_end) if fuse_return and policy_end else 0,
+            "measurement_after_return_ns": max(0, denied_at - fuse_return) if fuse_return else 0,
+        }
+    return stages, f"trace CSV {len(trace_paths)}개, 원시 표본 {len(stages)}개를 event_id로 연결했다."
+
+
 def markdown_table(samples: Iterable[Sample], ranks: dict[int, int]) -> str:
     rows = list(samples)
     if not rows:
@@ -192,7 +249,8 @@ def markdown_table(samples: Iterable[Sample], ranks: dict[int, int]) -> str:
 
 
 def render_summary(
-    csv_path: Path, samples: list[Sample], skipped: int, columns: list[str]
+    csv_path: Path, samples: list[Sample], skipped: int, columns: list[str],
+    trace_stages: dict[int, dict[str, int | str]], trace_note: str,
 ) -> tuple[str, list[Sample], float, float]:
     """통계와 세 범주의 표본 목록을 같은 기준으로 만든다."""
     ordered = sorted(samples, key=lambda sample: sample.delay_ns, reverse=True)
@@ -247,6 +305,29 @@ def render_summary(
         "",
         markdown_table(top_1pct, ranks),
         "",
+        "## Trace 단계별 분해 (10 ms 이상 표본)",
+        "",
+        trace_note,
+        "",
+        "| iteration | event_id | generation | aggregator→write | write→FUSE 관측 | semaphore snapshot 대기 | 정책 해석 | 판정→EACCES 반환 | 반환→측정 관측 |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for sample in over_10ms:
+        stage = trace_stages.get(id(sample))
+        if stage is None:
+            lines.append(f"| {sample.row.get('iteration', '')} | — | — | — | — | — | — | — | — |")
+            continue
+        lines.append(
+            "| {iteration} | {event_id} | {generation} | {aggregator} | {observed} | {wait} | {policy} | {returned} | {measurement} |".format(
+                iteration=sample.row.get("iteration", ""), event_id=stage["event_id"],
+                generation=stage["generation"], aggregator=fmt_ms(stage["aggregator_to_write_ns"]),
+                observed=fmt_ms(stage["write_to_observed_ns"]), wait=fmt_ms(stage["snapshot_wait_ns"]),
+                policy=fmt_ms(stage["policy_resolution_ns"]), returned=fmt_ms(stage["return_after_policy_ns"]),
+                measurement=fmt_ms(stage["measurement_after_return_ns"]),
+            )
+        )
+    lines += [
+        "",
         "## 해석 한계",
         "",
         "이 CSV는 측정 프로세스가 공유 메모리 쓰기를 끝낸 시각과, 측정 프로세스가 `open()`의 `EACCES`를 받은 시각만 담는다. FUSE daemon 내부의 문맥 감지·semaphore 대기·정책 판정 시작/종료·스케줄러 지연·CPU·page fault·로그 I/O timestamp는 없으므로, 이 목록만으로 꼬리 지연의 원인을 확정할 수 없다.",
@@ -260,7 +341,8 @@ def default_output_dir(csv_path: Path) -> Path:
 
 
 def write_outliers(
-    output_path: Path, ordered: list[Sample], p95: float, p99: float, overwrite: bool
+    output_path: Path, ordered: list[Sample], p95: float, p99: float, overwrite: bool,
+    trace_stages: dict[int, dict[str, int | str]],
 ) -> None:
     if output_path.exists() and not overwrite:
         raise InputError(f"분석 산출물이 이미 있습니다: {output_path} (--overwrite로 덮어쓰기 가능)")
@@ -268,6 +350,8 @@ def write_outliers(
         "rank", "delay_ns", "delay_ms", "is_ge_10ms", "is_top_5pct", "is_top_1pct",
         "category", "iteration", "shm_write_start_monotonic_ns", "shm_write_end_monotonic_ns",
         "access_denied_monotonic_ns", "attempts", "status", "detail",
+        "trace_event_id", "trace_generation", "aggregator_to_write_ns", "write_to_observed_ns",
+        "snapshot_wait_ns", "policy_resolution_ns", "return_after_policy_ns", "measurement_after_return_ns",
     ]
     with output_path.open("w", newline="", encoding="utf-8") as destination:
         writer = csv.DictWriter(destination, fieldnames=fieldnames)
@@ -276,6 +360,7 @@ def write_outliers(
             if sample.delay_ns < 10_000_000 and sample.delay_ns < p95 and sample.delay_ns < p99:
                 continue
             row = sample.row
+            stage = trace_stages.get(id(sample), {})
             writer.writerow({
                 "rank": rank,
                 "delay_ns": sample.delay_ns,
@@ -283,7 +368,10 @@ def write_outliers(
                 "is_ge_10ms": str(sample.delay_ns >= 10_000_000).lower(),
                 "is_top_5pct": str(sample.delay_ns >= p95).lower(),
                 "is_top_1pct": str(sample.delay_ns >= p99).lower(),
-                **{name: row.get(name, "") for name in fieldnames[6:]},
+                **{name: row.get(name, "") for name in fieldnames[6:14]},
+                "trace_event_id": stage.get("event_id", ""),
+                "trace_generation": stage.get("generation", ""),
+                **{name: stage.get(name, "") for name in fieldnames[16:]},
             })
 
 
@@ -292,7 +380,8 @@ def main() -> int:
     try:
         csv_path = locate_csv(args.input)
         samples, skipped, columns = read_samples(csv_path)
-        summary, ordered, p95, p99 = render_summary(csv_path, samples, skipped, columns)
+        trace_stages, trace_note = load_trace_stages(csv_path, samples)
+        summary, ordered, p95, p99 = render_summary(csv_path, samples, skipped, columns, trace_stages, trace_note)
         if not args.no_output_files:
             output_dir = args.output_dir or default_output_dir(csv_path)
             if not output_dir.exists() or not output_dir.is_dir():
@@ -307,7 +396,7 @@ def main() -> int:
                         + " (--overwrite로 덮어쓰기 가능)"
                     )
             summary_path.write_text(summary, encoding="utf-8")
-            write_outliers(outlier_path, ordered, p95, p99, overwrite=True)
+            write_outliers(outlier_path, ordered, p95, p99, overwrite=True, trace_stages=trace_stages)
             print(f"분석 요약: {summary_path}")
             print(f"outlier CSV: {outlier_path}")
         print(summary)

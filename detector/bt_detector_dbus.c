@@ -14,6 +14,7 @@
 
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include "tail_latency_trace.h"
 
 #define MAX_DEVICE 256
 
@@ -59,6 +60,7 @@ static int send_top20(void)
     dgram.type = BT;
     dgram.timestamp = time(NULL);
     memcpy(dgram.data.bt, table, sizeof(BTDevice) * MAX_BT_DEVICE);
+    tail_trace_prepare_dgram(&dgram, tail_trace_monotonic_ns());
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
         (struct sockaddr *)&addr, sizeof(addr));
@@ -99,6 +101,7 @@ static int send_connected(void)
     dgram.type = CONNECTED_BT;
     dgram.timestamp = time(NULL);
     memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice) * MAX_CONNECTED_BT);
+    tail_trace_prepare_dgram(&dgram, tail_trace_monotonic_ns());
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
         (struct sockaddr *)&addr, sizeof(addr));
@@ -481,6 +484,7 @@ static gchar *find_adapter_path(GDBusConnection *connection)
 
 int main(void)
 {
+    tail_trace_init("detector_bt");
     setlocale(LC_ALL, "");
 
     if (set_socket() < 0) {
