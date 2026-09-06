@@ -10,7 +10,10 @@ detector가 사용하는 순수 로직을 직접 컴파일하고 실행합니다
 - `test_fuse_integration.c`: 임시 디렉터리의 실제 `user.cafs.policy` xattr를
   사용해 폴더 정책 상속, 가장 가까운 비허용 정책 우선, 같은 노드의 정책
   강도 비교, deny+hide 목록 처리, read-only 부모 아래의 FUSE 변경 콜백
-  차단을 검증합니다. 실제 FUSE 마운트는 필요하지 않습니다.
+  차단을 검증합니다. `readdir`는 부모 xattr 변경·rename 뒤 상속 재판정,
+  자식 `show`/`auto_run`/`deny+hide` 우선순위, `ctx_generation` 뒤 문맥
+  재판정과 **열거 도중 세대 변경 뒤 다음 항목 재판정**까지 고정합니다. 실제 FUSE
+  마운트는 필요하지 않습니다.
 - `test_policy_edge.c`: 정책 파서·판정의 **경계값과 실패 모드**.
   빈 필드로 인한 파싱 밀림(D9/F-10), 미지원 필드 수의 조용한 격하(D11),
   4096B 초과(D10/F-2 — **2026-08-25 확인, 데몬 쪽은 해결됐고 여기서 보는 건

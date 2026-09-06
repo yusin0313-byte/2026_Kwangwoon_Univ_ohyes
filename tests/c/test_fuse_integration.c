@@ -19,6 +19,7 @@
 
 /* Include the daemon implementation so its internal policy resolver and FUSE
  * callbacks can be exercised without mounting a filesystem. */
+#define CAAFS_TESTING 1
 #define main caafs_daemon_embedded_main
 #include "../../src/fuse_passthrough.c"
 #undef main
@@ -79,6 +80,38 @@ static bool contains_entry(const DirectoryEntries *entries, const char *name)
         if (strcmp(entries->names[i], name) == 0) return true;
     }
     return false;
+}
+
+static size_t count_actual_entries(const DirectoryEntries *entries)
+{
+    size_t count = 0;
+
+    for (size_t i = 0; i < entries->count; i++) {
+        if (strcmp(entries->names[i], ".") != 0 &&
+            strcmp(entries->names[i], "..") != 0) {
+            count++;
+        }
+    }
+
+    return count;
+}
+
+static Context *mid_readdir_context;
+static int mid_readdir_hook_calls;
+
+/* caf_readdir가 첫 실제 항목을 filler에 넘긴 뒤 호출한다. 이 시점부터 남은
+   항목은 새 문맥과 새 ctx_generation으로 판정돼야 한다. */
+static void switch_context_after_first_readdir_entry(void)
+{
+    assert(mid_readdir_context != NULL);
+    assert(mid_readdir_hook_calls == 0);
+
+    snprintf(mid_readdir_context->Wifis[0].bssid,
+             sizeof(mid_readdir_context->Wifis[0].bssid),
+             "%s", "AA:BB:CC:DD:EE:FF");
+    mid_readdir_context->Wifis[0].signal = -40;
+    ctx_generation++;
+    mid_readdir_hook_calls++;
 }
 
 static void test_parent_deny_is_inherited(void)
@@ -155,6 +188,158 @@ static void test_deny_hide_directory_listing_rules(void)
     assert(!contains_entry(&child_entries, "secret.txt"));
 }
 
+/* readdir 지역 캐시는 호출을 넘지 않는다. 백업 경로에서 정책 xattr을 고친 직후
+   다음 목록 조회가 새 부모 정책을 써야 한다. */
+static void test_readdir_rechecks_parent_xattr_between_calls(void)
+{
+    make_directory("/readdir_xattr");
+    make_file("/readdir_xattr/plain.txt");
+    set_policy("/readdir_xattr", "hidden|X|X|X|X|X|X|X|deny|true");
+
+    DirectoryEntries hidden_entries = {0};
+    assert(caf_readdir("/readdir_xattr", &hidden_entries,
+                       collect_entry, 0, NULL, 0) == 0);
+    assert(!contains_entry(&hidden_entries, "plain.txt"));
+
+    set_policy("/readdir_xattr", "shown|X|X|show");
+
+    DirectoryEntries visible_entries = {0};
+    assert(caf_readdir("/readdir_xattr", &visible_entries,
+                       collect_entry, 0, NULL, 0) == 0);
+    assert(contains_entry(&visible_entries, "plain.txt"));
+}
+
+/* 자식 자신의 결과는 부모 캐시보다 항상 우선이다. show·auto_run은 상속을 끊어
+   목록에 남고, 자식 자신의 deny+hide는 계속 숨겨져야 한다. */
+static void test_readdir_preserves_child_policy_priority(void)
+{
+    make_directory("/readdir_priority");
+    make_file("/readdir_priority/plain.txt");
+    make_file("/readdir_priority/shown.txt");
+    make_file("/readdir_priority/autorun.txt");
+    make_file("/readdir_priority/direct_hidden.txt");
+    set_policy("/readdir_priority", "parent|X|X|X|X|X|X|X|deny|true");
+    set_policy("/readdir_priority/shown.txt", "show|X|X|show");
+    set_policy("/readdir_priority/autorun.txt", "run|X|X|auto_run");
+    set_policy("/readdir_priority/direct_hidden.txt",
+               "hide|X|X|X|X|X|X|X|deny|true");
+
+    DirectoryEntries entries = {0};
+    assert(caf_readdir("/readdir_priority", &entries,
+                       collect_entry, 0, NULL, 0) == 0);
+    assert(!contains_entry(&entries, "plain.txt"));
+    assert(contains_entry(&entries, "shown.txt"));
+    assert(contains_entry(&entries, "autorun.txt"));
+    assert(!contains_entry(&entries, "direct_hidden.txt"));
+}
+
+/* 파일 이동으로 조상 정책이 달라진 뒤에도 지역 캐시가 이전 부모 결과를 누수하면
+   안 된다. 정책 없는 파일은 deny+hide 부모 밖으로 옮긴 다음 목록에 보여야 한다. */
+static void test_readdir_rechecks_parent_after_rename(void)
+{
+    make_directory("/move_source");
+    make_directory("/move_destination");
+    make_file("/move_source/moved.txt");
+    set_policy("/move_source", "parent|X|X|X|X|X|X|X|deny|true");
+
+    DirectoryEntries source_entries = {0};
+    assert(caf_readdir("/move_source", &source_entries,
+                       collect_entry, 0, NULL, 0) == 0);
+    assert(!contains_entry(&source_entries, "moved.txt"));
+
+    char source[PATH_MAX];
+    char destination[PATH_MAX];
+    physical_path(source, "/move_source/moved.txt");
+    physical_path(destination, "/move_destination/moved.txt");
+    assert(rename(source, destination) == 0);
+
+    DirectoryEntries destination_entries = {0};
+    assert(caf_readdir("/move_destination", &destination_entries,
+                       collect_entry, 0, NULL, 0) == 0);
+    assert(contains_entry(&destination_entries, "moved.txt"));
+}
+
+/* ctx_generation 이 바뀌면 다음 목록 조회는 이전 snapshot을 재사용하지 않는다.
+   실제 ctx_watch와 같은 순서로 공유 메모리를 바꾸고 세대를 올려 검증한다. */
+static void test_readdir_rechecks_context_generation(void)
+{
+    Context test_context = {0};
+    sem_t test_semaphore;
+    assert(sem_init(&test_semaphore, 0, 1) == 0);
+    shm_context = &test_context;
+    shm_sema = &test_semaphore;
+    ctx_generation = 100;
+
+    make_directory("/readdir_context");
+    make_file("/readdir_context/switch.txt");
+    set_policy("/readdir_context/switch.txt",
+               "wifi|X|X|AA:BB:CC:DD:EE:FF|X|X|X|X|deny|true");
+
+    DirectoryEntries before_entries = {0};
+    assert(caf_readdir("/readdir_context", &before_entries,
+                       collect_entry, 0, NULL, 0) == 0);
+    assert(contains_entry(&before_entries, "switch.txt"));
+
+    snprintf(test_context.Wifis[0].bssid,
+             sizeof(test_context.Wifis[0].bssid),
+             "%s", "AA:BB:CC:DD:EE:FF");
+    test_context.Wifis[0].signal = -40;
+    ctx_generation++;
+
+    DirectoryEntries blocked_entries = {0};
+    assert(caf_readdir("/readdir_context", &blocked_entries,
+                       collect_entry, 0, NULL, 0) == 0);
+    assert(!contains_entry(&blocked_entries, "switch.txt"));
+
+    memset(&test_context, 0, sizeof(test_context));
+    ctx_generation++;
+
+    DirectoryEntries after_entries = {0};
+    assert(caf_readdir("/readdir_context", &after_entries,
+                       collect_entry, 0, NULL, 0) == 0);
+    assert(contains_entry(&after_entries, "switch.txt"));
+
+    shm_context = NULL;
+    shm_sema = NULL;
+    assert(sem_destroy(&test_semaphore) == 0);
+}
+
+/* 긴 목록 도중의 문맥 변화도 다음 실제 항목부터 반영해야 한다. 첫 항목은 문맥
+   전환 전이라 보이고, 부모의 WiFi deny+hide가 켜진 뒤 나머지는 숨겨져야 한다. */
+static void test_readdir_refreshes_context_during_listing(void)
+{
+    Context test_context = {0};
+    sem_t test_semaphore;
+    assert(sem_init(&test_semaphore, 0, 1) == 0);
+    shm_context = &test_context;
+    shm_sema = &test_semaphore;
+    ctx_generation = 200;
+
+    make_directory("/readdir_context_mid");
+    make_file("/readdir_context_mid/one.txt");
+    make_file("/readdir_context_mid/two.txt");
+    make_file("/readdir_context_mid/three.txt");
+    make_file("/readdir_context_mid/four.txt");
+    set_policy("/readdir_context_mid",
+               "wifi|X|X|AA:BB:CC:DD:EE:FF|X|X|X|X|deny|true");
+
+    mid_readdir_context = &test_context;
+    mid_readdir_hook_calls = 0;
+    readdir_after_first_entry_hook = switch_context_after_first_readdir_entry;
+
+    DirectoryEntries entries = {0};
+    assert(caf_readdir("/readdir_context_mid", &entries,
+                       collect_entry, 0, NULL, 0) == 0);
+    assert(mid_readdir_hook_calls == 1);
+    assert(count_actual_entries(&entries) == 1);
+
+    readdir_after_first_entry_hook = NULL;
+    mid_readdir_context = NULL;
+    shm_context = NULL;
+    shm_sema = NULL;
+    assert(sem_destroy(&test_semaphore) == 0);
+}
+
 static void test_read_only_parent_blocks_modifying_callbacks(void)
 {
     make_directory("/readonly_parent");
@@ -184,14 +369,31 @@ static void cleanup(void)
         "/show_child/file.txt",
         "/multi.txt",
         "/hidden_folder/secret.txt",
+        "/readdir_xattr/plain.txt",
+        "/readdir_priority/plain.txt",
+        "/readdir_priority/shown.txt",
+        "/readdir_priority/autorun.txt",
+        "/readdir_priority/direct_hidden.txt",
+        "/readdir_context/switch.txt",
+        "/readdir_context_mid/one.txt",
+        "/readdir_context_mid/two.txt",
+        "/readdir_context_mid/three.txt",
+        "/readdir_context_mid/four.txt",
         "/readonly_parent/file.txt",
+        "/move_destination/moved.txt",
     };
     const char *directories[] = {
         "/deny_parent",
         "/nearest",
         "/show_child",
         "/hidden_folder",
+        "/readdir_xattr",
+        "/readdir_priority",
+        "/readdir_context",
+        "/readdir_context_mid",
         "/readonly_parent",
+        "/move_source",
+        "/move_destination",
     };
 
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
@@ -221,6 +423,11 @@ int main(void)
     test_show_overrides_inherited_deny();
     test_same_node_show_overrides_restrictive_policies();
     test_deny_hide_directory_listing_rules();
+    test_readdir_rechecks_parent_xattr_between_calls();
+    test_readdir_preserves_child_policy_priority();
+    test_readdir_rechecks_parent_after_rename();
+    test_readdir_rechecks_context_generation();
+    test_readdir_refreshes_context_during_listing();
     test_read_only_parent_blocks_modifying_callbacks();
 
     cleanup();
