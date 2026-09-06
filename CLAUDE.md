@@ -159,8 +159,8 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
   `mktemp -d`, 백업은 `/tmp/fuse_root/.qa_<PID>/` 하위만 쓰고 `trap`으로 항상 정리한다.
 - 알려진 결함은 `qa_known_fail` 래퍼로 감싸 **KNOWN-FAIL로 집계**한다. 종료 코드에
   영향을 주지 않으며, 누가 고치면 `★ FIXED`로 알려준다. **`FAIL 0`이면 통과다.**
-  (2026-08-25 확인 — e2e `07` 케이스 6의 `F-1`은 이미 고쳐졌다. **다음 `make qa`에서
-  `★ FIXED`로 뜰 것이므로 그때 래퍼를 벗기면 된다.**)
+  (2026-09-06 확인 — e2e 스크립트에 남아 있는 래퍼는 없다. `F-1`은 2026-08-26에 벗겼고
+  그 뒤 새로 감싼 것도 없으므로, `make qa`에 KNOWN-FAIL이 뜨면 새로 추가된 것이다.)
 
 ## 전체 스택 실행
 
@@ -217,6 +217,20 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   `DGRAM_Event`로 만들어 aggregator 소켓에 `sendto()`한다. `process_detector`는 의도적으로 권한 없이
   실행된다 — `/proc/PID/exe`를 읽기 때문에 현재 사용자가 소유한 프로세스만 볼 수 있으며, root 데몬을
   보려면 sudo로 실행하도록 바꿔야 한다.
+
+  **목록형 필드는 "빈 항목이 목록 끝"이라는 계약을 지켜야 한다.** 소비자
+  (`policy_eval.c:105`, `api_server.py:211`, `context_aggregator.c:163`)가 전부 첫 빈 항목에서
+  순회를 멈추기 때문이다 — 주변 BT/WiFi는 `rssi`/`signal == 0`, `connected_bt`는 `mac[0] == '\0'`이
+  끝 표시다. 그래서 감지기는 **유효 개수만 채우고 나머지는 0으로 둔 채** 보내야 한다.
+  내부 테이블은 swap-and-shrink로 원소를 빼면서 슬롯 데이터를 남기므로, 배열을 통째로 복사하면
+  **이미 빠진 장치가 계속 살아 있는 것으로 읽힌다**(2026-08-27 수정 — `send_top20()`이
+  `MAX_BT_DEVICE` 전부를 복사해 `RSSI_THRESHOLD`·`EXPIRE_SEC`이 무효였다. 지금은 `table_size`까지만
+  복사한다. 감지기 TUI는 `table_size`까지만 그리므로 **화면만 보면 정상으로 보인다** — 새 목록형
+  필드를 추가하면 화면이 아니라 `GET /api/context`로 확인할 것).
+  BT 임계·만료 상수는 `include/caafs_struct.h`에 있다(`RSSI_THRESHOLD -80`, `EXPIRE_SEC 60`).
+  **값을 바꾸면 `make -C detector clean`이 필요하다** — `detector/Makefile`의 `%.o:%.c` 규칙에
+  헤더 의존성이 없어 재컴파일을 건너뛴다. 경위는
+  `트러블슈팅/2026-08-27_BT장치가_목록에서_안빠진다.md`.
 - **`src/fuse_passthrough.c`** → 바이너리 `caafs_daemon`(`src/policy_eval.c`와 함께 링크됨). 실제 백업
   디렉토리(`rootdir = "/tmp/fuse_root"`, 하드코딩됨) 위에 마운트되는 FUSE3 passthrough 파일시스템.
   aggregator가 소유한 공유 메모리 세그먼트에 읽기 전용으로 붙는다. `readdir`/`open`/`write` 등이
@@ -224,7 +238,7 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   평가는 두 단계다:
   - `evaluate_policy_node()` — 한 노드(파일/폴더)에 등록된 여러 정책 줄을 평가하고
     `policy_severity()` 순위(`show` 5 > `deny+hide`/legacy `hide` 4 > `deny` 3 > `read_only` 2 >
-    `auto_run` 1)로 하나를 고른다(`fuse_passthrough.c:444`). 정책 xattr 은 크기를 조회해
+    `auto_run` 1)로 하나를 고른다(`fuse_passthrough.c:445`). 정책 xattr 은 크기를 조회해
     `malloc` 하므로 **길이 상한이 없고**, 읽기에 실패하면 `POLICY_DENY`(fail-close)다.
     단 `ENOENT`(아직 없는 경로)는 `ENODATA` 와 같이 통과다 — `create`/`rename_to` 는
     없는 경로를 판정하므로, 막으면 **마운트에서 새 파일을 못 만든다**(2026-08-26 수정).
@@ -234,7 +248,7 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
     (결함 F-13, 차단 여부는 동일).
   - `resolve_policy()` — 대상 경로 → 부모 → 루트 순으로 올라가며 가장 가까운 유효 정책을 찾는다
     (폴더 정책 상속). **`POLICY_ALLOW`가 아닌 상태를 처음 만난 노드에서 즉시 멈춘다**
-    (`fuse_passthrough.c:635`). `show`와 `auto_run`도 `ALLOW`가 아니므로 **자식의 그 한 줄이
+    (`fuse_passthrough.c:639`). `show`와 `auto_run`도 `ALLOW`가 아니므로 **자식의 그 한 줄이
     조상 탐색을 끊는다 — 부모의 `deny`/`read_only`를 아예 안 본다.**
     이는 **의도된 설계**다(`PolicyPriorityDesign.md` 규칙 4: "자기 자신에게 매치되는
     `auto_run` 줄이 있으면 … 조상 탐색을 멈춘다"). 그래야 막아둔 폴더 안의 파일을
@@ -249,14 +263,14 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   게이트가 걸린 콜백은 `open`/`read`/`write`/`truncate`/`create`/`unlink`/`rename`/`mkdir`/
   `rmdir`/`chmod`/`readdir`(hide)/`getattr`·`opendir`(hide 계열만 `-ENOENT`)/`setxattr`·
   `removexattr`/`copy_file_range`다. 이 중 셋은 성격이 다르다:
-  - **`read`**(`:1299`) — 이미 열어 둔 파일도 문맥이 바뀌면 여기서 막힌다. 매 read마다
-    조상까지 xattr을 훑지 않도록 `read_policy_status()`(`:1273`)가 `(문맥 세대, 경로) → 판정`을
+  - **`read`**(`:1438`) — 이미 열어 둔 파일도 문맥이 바뀌면 여기서 막힌다. 매 read마다
+    조상까지 xattr을 훑지 않도록 `read_policy_status()`(`:1412`)가 `(문맥 세대, 경로) → 판정`을
     `__thread` 1엔트리로 캐시하고, `ctx_watch()`가 변화를 감지하면 `ctx_generation`을 올려
     무효화한다. 폴링이 0.2초이므로 **반영 지연은 최대 0.2초**.
-  - **`setxattr`/`removexattr`**(`:1549`, `:1637`) — `user.cafs.policy`는 문맥과 무관하게
+  - **`setxattr`/`removexattr`**(`:1682`, `:1773`) — `user.cafs.policy`는 문맥과 무관하게
     무조건 `-EACCES`다. **마운트를 통해서는 정책을 못 바꾼다**(`api_server.py`는 백업 경로로
     직접 쓰므로 영향 없음). 다른 이름의 xattr은 일반 수정 정책 판정을 거친다.
-  - **`copy_file_range`**(`:1677`) — 원본·사본 양쪽을 판정한 뒤 커널 복사를 돌리고,
+  - **`copy_file_range`**(`:1816`) — 원본·사본 양쪽을 판정한 뒤 커널 복사를 돌리고,
     첫 조각(`off_out == 0`)에서 **원본의 정책 xattr을 사본에 승계한다.** 핸들러가 없으면
     커널이 read/write로 폴백하지만, 구현한 이상 여기서 직접 판정해야 우회가 안 생긴다.
     이 때문에 `cp`가 커널에서 이 경로로 내려가면 **사본에도 정책이 따라붙는다.**
