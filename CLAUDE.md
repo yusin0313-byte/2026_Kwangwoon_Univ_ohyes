@@ -118,6 +118,18 @@ make test-python   # python3 -m unittest discover -s tests -p 'test_*.py' -v
 `Detector_test.sh` / `Run_All.sh`는 대화형으로 수동 실행하는 스크립트로(WiFi 자격증명 입력을 요구하고,
 컴포넌트마다 gnome-terminal 창을 띄우며, 실제 WiFi 동글이 필요함) — 비대화형으로 실행을 시도하지 말 것.
 
+### 메모리 사용량 측정 (`mem/`)
+
+`mem/mem.sh` 가 수집기다(2026-09-08 추가). `bash mem/mem.sh s1` 처럼 서브커맨드로 부르면
+대상 프로세스의 `Pss`/`SwapPss` 를 `mem/out/*.csv` 에 쌓고 `report` 로 요약한다.
+장치 많은 곳으로 이동·USB 핫플러그·Nautilus 창 확인 같은 **사람이 하는 조작은 자동화하지
+않는다** — 사람이 상태를 만들고 서브커맨드를 부르는 방식이다. 진행 순서는 `mem/README.md`,
+지표 선택과 판정 기준의 근거는 `plans/PLAN_메모리사용량측정_2026-09-08.md`.
+
+측정 시 주의: **`./test.sh stop` 은 `soffice` 를 정리하지 않는다**(정리 목록에 없음).
+`external_app` 이 띄운 UNO 리스너가 남아 `MemAvailable` 비교를 오염시키므로
+`mem.sh reset` 이 직접 죽인다.
+
 ### QA 체계 (`QA/`)
 
 `tests/` 와 `QA/` 는 **"무엇이 필요한가"** 로 나뉜다 — 단위/통합이 아니다.
