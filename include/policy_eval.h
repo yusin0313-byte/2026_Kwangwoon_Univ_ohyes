@@ -22,4 +22,11 @@ int policy_eval_line(const char *policy_line, int current_hour,
                      const Context *context, char *out_action,
                      size_t out_action_size);
 
+/* Minute-accurate variant used by the FUSE daemon. iso_weekday follows
+ * ISO-8601 (Monday=1 ... Sunday=7). */
+int policy_eval_line_at(const char *policy_line, int current_hour,
+                        int current_minute, int iso_weekday,
+                        const Context *context, char *out_action,
+                        size_t out_action_size);
+
 #endif

@@ -1,3 +1,4 @@
+/* Keep POSIX localtime_r() while retaining glibc's usleep()/dirent extensions. */
 #define FUSE_USE_VERSION 31
 
 /* copy_file_range(2) 선언을 얻으려면 헤더보다 먼저 있어야 한다. */
@@ -174,12 +175,8 @@ static void write_log(const char *fmt, ...)
     }
 
     time_t now = time(NULL);
-    struct tm *tm_info = NULL;
-
-    if (now != (time_t)-1) {
-        tm_info = localtime(&now);
-    }
-
+    struct tm tm_snapshot;
+    struct tm *tm_info = now == (time_t)-1 ? NULL : localtime_r(&now, &tm_snapshot);
     pid_t pid = getpid();
 
     if (tm_info != NULL) {
@@ -396,7 +393,7 @@ static void *ctx_watch(void *arg)
 
 /*=========================== 시간 처리 =================================*/
 
-static int get_current_hour(void)
+static int get_current_time(int *hour, int *minute, int *iso_weekday)
 {
     time_t now = time(NULL);
 
@@ -405,14 +402,16 @@ static int get_current_hour(void)
         return -1;
     }
 
-    struct tm *tm_info = localtime(&now);
-
+    struct tm tm_snapshot;
+    struct tm *tm_info = localtime_r(&now, &tm_snapshot);
     if (tm_info == NULL) {
-        write_log("[ERROR] localtime() failed");
+        write_log("[ERROR] localtime_r() failed");
         return -1;
     }
-
-    return tm_info->tm_hour;
+    *hour = tm_info->tm_hour;
+    *minute = tm_info->tm_min;
+    *iso_weekday = tm_info->tm_wday == 0 ? 7 : tm_info->tm_wday;
+    return 0;
 }
 
 static char *trim_spaces(char *value)
@@ -524,15 +523,19 @@ static int evaluate_policy_node(const char *path, char *out_action)
     policy_buf[result] = '\0';
 
     /* 시간을 못 읽어도 계속 간다. 시간 조건이 없는 줄은 그대로 평가된다. */
-    int current_hour = get_current_hour();
+    int current_hour = 0;
+    int current_minute = 0;
+    int iso_weekday = 1;
 
-    if (current_hour < 0) {
+    if (get_current_time(&current_hour, &current_minute, &iso_weekday) != 0) {
         write_log("[POLICY_NODE] time lookup failed path=%s", path);
     }
 
-    write_log("[POLICY_NODE] path=%s hour=%d raw_xattr=%s",
+    write_log("[POLICY_NODE] path=%s time=%02d:%02d weekday=%d raw_xattr=%s",
               path,
               current_hour,
+              current_minute,
+              iso_weekday,
               policy_buf);
 
     /* 문맥은 노드당 한 번만 뜬다. 줄마다 다시 읽으면 줄별로 문맥이 달라진다. */
@@ -560,15 +563,10 @@ static int evaluate_policy_node(const char *path, char *out_action)
         line = trim_spaces(line);
 
         if (line[0] != '\0') {
-            char local_action[64];
-            memset(local_action, 0, sizeof(local_action));
-
-            int status = policy_eval_line(line,
-                                          current_hour,
-                                          context,
-                                          local_action,
-                                          sizeof(local_action));
-
+            char local_action[64] = {0};
+            int status = policy_eval_line_at(line, current_hour, current_minute,
+                                             iso_weekday, context, local_action,
+                                             sizeof(local_action));
             int rank = policy_severity(status);
 
             if (status != POLICY_ALLOW &&

@@ -4,8 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "test": "node --test src/policyCondition.test.js src/policySchedule.test.js src/policyMode.test.js src/policyUi.test.js",
     "dev": "vite --host 0.0.0.0",
-    "build": "vite build",
+    "build": "vite build && node scripts/verify-dist-assets.mjs",
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {
