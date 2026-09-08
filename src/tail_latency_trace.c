@@ -118,6 +118,7 @@ int tail_trace_init(const char *component)
     if (directory == NULL || component == NULL ||
         snprintf(path, sizeof(path), "%s/tail_latency_trace.%s.%ld.csv",
                  directory, component, (long)getpid()) >= (int)sizeof(path)) {
+        fprintf(stderr, "[tail-trace] trace CSV 경로를 만들 수 없습니다.\n");
         return -1;
     }
 
@@ -129,6 +130,8 @@ int tail_trace_init(const char *component)
 
     trace_file = fopen(path, "a");
     if (trace_file == NULL) {
+        fprintf(stderr, "[tail-trace] trace CSV를 열 수 없습니다: %s: %s\n",
+                path, strerror(errno));
         return -1;
     }
 

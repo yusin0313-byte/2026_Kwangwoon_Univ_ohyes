@@ -142,6 +142,11 @@ OUT_DIR="$OUTPUT_ROOT/$RUN_ID"
 RAW_DIR="$OUT_DIR/raw"
 CHART_DIR="$OUT_DIR/charts"
 mkdir -p "$RAW_DIR" "$CHART_DIR"
+# FUSE daemon은 결과 폴더로 chdir하므로, 자식에게 전달할 trace 출력 경로는
+# 반드시 절대 경로여야 한다. 상대 경로면 daemon이 다른 위치를 찾아 CSV를 못 연다.
+OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
+RAW_DIR="$OUT_DIR/raw"
+CHART_DIR="$OUT_DIR/charts"
 
 EXEC_LOG="$OUT_DIR/execution.log"
 exec > >(tee "$EXEC_LOG") 2>&1
