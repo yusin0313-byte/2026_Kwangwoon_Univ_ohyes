@@ -118,6 +118,18 @@ make test-python   # python3 -m unittest discover -s tests -p 'test_*.py' -v
 `Detector_test.sh` / `Run_All.sh`는 대화형으로 수동 실행하는 스크립트로(WiFi 자격증명 입력을 요구하고,
 컴포넌트마다 gnome-terminal 창을 띄우며, 실제 WiFi 동글이 필요함) — 비대화형으로 실행을 시도하지 말 것.
 
+### 메모리 사용량 측정 (`mem/`)
+
+`mem/mem.sh` 가 수집기다(2026-09-08 추가). `bash mem/mem.sh s1` 처럼 서브커맨드로 부르면
+대상 프로세스의 `Pss`/`SwapPss` 를 `mem/out/*.csv` 에 쌓고 `report` 로 요약한다.
+장치 많은 곳으로 이동·USB 핫플러그·Nautilus 창 확인 같은 **사람이 하는 조작은 자동화하지
+않는다** — 사람이 상태를 만들고 서브커맨드를 부르는 방식이다. 진행 순서는 `mem/README.md`,
+지표 선택과 판정 기준의 근거는 `plans/PLAN_메모리사용량측정_2026-09-08.md`.
+
+측정 시 주의: **`./test.sh stop` 은 `soffice` 를 정리하지 않는다**(정리 목록에 없음).
+`external_app` 이 띄운 UNO 리스너가 남아 `MemAvailable` 비교를 오염시키므로
+`mem.sh reset` 이 직접 죽인다.
+
 ### QA 체계 (`QA/`)
 
 `tests/` 와 `QA/` 는 **"무엇이 필요한가"** 로 나뉜다 — 단위/통합이 아니다.
@@ -143,7 +155,7 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
 
 | 파일 | 역할 |
 |---|---|
-| `QA/테스트_매트릭스.md` | 모듈·기능 109개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/테스트_매트릭스.md` | 모듈·기능 111개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
 | `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
 | `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다 |
@@ -159,8 +171,8 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
   `mktemp -d`, 백업은 `/tmp/fuse_root/.qa_<PID>/` 하위만 쓰고 `trap`으로 항상 정리한다.
 - 알려진 결함은 `qa_known_fail` 래퍼로 감싸 **KNOWN-FAIL로 집계**한다. 종료 코드에
   영향을 주지 않으며, 누가 고치면 `★ FIXED`로 알려준다. **`FAIL 0`이면 통과다.**
-  (2026-08-25 확인 — e2e `07` 케이스 6의 `F-1`은 이미 고쳐졌다. **다음 `make qa`에서
-  `★ FIXED`로 뜰 것이므로 그때 래퍼를 벗기면 된다.**)
+  (2026-09-06 확인 — e2e 스크립트에 남아 있는 래퍼는 없다. `F-1`은 2026-08-26에 벗겼고
+  그 뒤 새로 감싼 것도 없으므로, `make qa`에 KNOWN-FAIL이 뜨면 새로 추가된 것이다.)
 
 ## 전체 스택 실행
 
@@ -217,6 +229,20 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   `DGRAM_Event`로 만들어 aggregator 소켓에 `sendto()`한다. `process_detector`는 의도적으로 권한 없이
   실행된다 — `/proc/PID/exe`를 읽기 때문에 현재 사용자가 소유한 프로세스만 볼 수 있으며, root 데몬을
   보려면 sudo로 실행하도록 바꿔야 한다.
+
+  **목록형 필드는 "빈 항목이 목록 끝"이라는 계약을 지켜야 한다.** 소비자
+  (`policy_eval.c:105`, `api_server.py:211`, `context_aggregator.c:163`)가 전부 첫 빈 항목에서
+  순회를 멈추기 때문이다 — 주변 BT/WiFi는 `rssi`/`signal == 0`, `connected_bt`는 `mac[0] == '\0'`이
+  끝 표시다. 그래서 감지기는 **유효 개수만 채우고 나머지는 0으로 둔 채** 보내야 한다.
+  내부 테이블은 swap-and-shrink로 원소를 빼면서 슬롯 데이터를 남기므로, 배열을 통째로 복사하면
+  **이미 빠진 장치가 계속 살아 있는 것으로 읽힌다**(2026-08-27 수정 — `send_top20()`이
+  `MAX_BT_DEVICE` 전부를 복사해 `RSSI_THRESHOLD`·`EXPIRE_SEC`이 무효였다. 지금은 `table_size`까지만
+  복사한다. 감지기 TUI는 `table_size`까지만 그리므로 **화면만 보면 정상으로 보인다** — 새 목록형
+  필드를 추가하면 화면이 아니라 `GET /api/context`로 확인할 것).
+  BT 임계·만료 상수는 `include/caafs_struct.h`에 있다(`RSSI_THRESHOLD -80`, `EXPIRE_SEC 60`).
+  **값을 바꾸면 `make -C detector clean`이 필요하다** — `detector/Makefile`의 `%.o:%.c` 규칙에
+  헤더 의존성이 없어 재컴파일을 건너뛴다. 경위는
+  `트러블슈팅/2026-08-27_BT장치가_목록에서_안빠진다.md`.
 - **`src/fuse_passthrough.c`** → 바이너리 `caafs_daemon`(`src/policy_eval.c`와 함께 링크됨). 실제 백업
   디렉토리(`rootdir = "/tmp/fuse_root"`, 하드코딩됨) 위에 마운트되는 FUSE3 passthrough 파일시스템.
   aggregator가 소유한 공유 메모리 세그먼트에 읽기 전용으로 붙는다. `readdir`/`open`/`write` 등이
@@ -224,7 +250,7 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   평가는 두 단계다:
   - `evaluate_policy_node()` — 한 노드(파일/폴더)에 등록된 여러 정책 줄을 평가하고
     `policy_severity()` 순위(`show` 5 > `deny+hide`/legacy `hide` 4 > `deny` 3 > `read_only` 2 >
-    `auto_run` 1)로 하나를 고른다(`fuse_passthrough.c:444`). 정책 xattr 은 크기를 조회해
+    `auto_run` 1)로 하나를 고른다(`fuse_passthrough.c:445`). 정책 xattr 은 크기를 조회해
     `malloc` 하므로 **길이 상한이 없고**, 읽기에 실패하면 `POLICY_DENY`(fail-close)다.
     단 `ENOENT`(아직 없는 경로)는 `ENODATA` 와 같이 통과다 — `create`/`rename_to` 는
     없는 경로를 판정하므로, 막으면 **마운트에서 새 파일을 못 만든다**(2026-08-26 수정).
@@ -234,7 +260,7 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
     (결함 F-13, 차단 여부는 동일).
   - `resolve_policy()` — 대상 경로 → 부모 → 루트 순으로 올라가며 가장 가까운 유효 정책을 찾는다
     (폴더 정책 상속). **`POLICY_ALLOW`가 아닌 상태를 처음 만난 노드에서 즉시 멈춘다**
-    (`fuse_passthrough.c:635`). `show`와 `auto_run`도 `ALLOW`가 아니므로 **자식의 그 한 줄이
+    (`fuse_passthrough.c:639`). `show`와 `auto_run`도 `ALLOW`가 아니므로 **자식의 그 한 줄이
     조상 탐색을 끊는다 — 부모의 `deny`/`read_only`를 아예 안 본다.**
     이는 **의도된 설계**다(`PolicyPriorityDesign.md` 규칙 4: "자기 자신에게 매치되는
     `auto_run` 줄이 있으면 … 조상 탐색을 멈춘다"). 그래야 막아둔 폴더 안의 파일을
@@ -249,17 +275,26 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   게이트가 걸린 콜백은 `open`/`read`/`write`/`truncate`/`create`/`unlink`/`rename`/`mkdir`/
   `rmdir`/`chmod`/`readdir`(hide)/`getattr`·`opendir`(hide 계열만 `-ENOENT`)/`setxattr`·
   `removexattr`/`copy_file_range`다. 이 중 셋은 성격이 다르다:
-  - **`read`**(`:1299`) — 이미 열어 둔 파일도 문맥이 바뀌면 여기서 막힌다. 매 read마다
-    조상까지 xattr을 훑지 않도록 `read_policy_status()`(`:1273`)가 `(문맥 세대, 경로) → 판정`을
+  - **`read`**(`:1438`) — 이미 열어 둔 파일도 문맥이 바뀌면 여기서 막힌다. 매 read마다
+    조상까지 xattr을 훑지 않도록 `read_policy_status()`(`:1412`)가 `(문맥 세대, 경로) → 판정`을
     `__thread` 1엔트리로 캐시하고, `ctx_watch()`가 변화를 감지하면 `ctx_generation`을 올려
     무효화한다. 폴링이 0.2초이므로 **반영 지연은 최대 0.2초**.
-  - **`setxattr`/`removexattr`**(`:1549`, `:1637`) — `user.cafs.policy`는 문맥과 무관하게
+  - **`setxattr`/`removexattr`**(`:1682`, `:1773`) — `user.cafs.policy`는 문맥과 무관하게
     무조건 `-EACCES`다. **마운트를 통해서는 정책을 못 바꾼다**(`api_server.py`는 백업 경로로
     직접 쓰므로 영향 없음). 다른 이름의 xattr은 일반 수정 정책 판정을 거친다.
-  - **`copy_file_range`**(`:1677`) — 원본·사본 양쪽을 판정한 뒤 커널 복사를 돌리고,
+  - **`copy_file_range`**(`:1816`) — 원본·사본 양쪽을 판정한 뒤 커널 복사를 돌리고,
     첫 조각(`off_out == 0`)에서 **원본의 정책 xattr을 사본에 승계한다.** 핸들러가 없으면
     커널이 read/write로 폴백하지만, 구현한 이상 여기서 직접 판정해야 우회가 안 생긴다.
     이 때문에 `cp`가 커널에서 이 경로로 내려가면 **사본에도 정책이 따라붙는다.**
+
+  **복사 승계**(2026-08-26 추가) — 커널이 `copy_file_range`를 안 태우면 `cp`는 데몬 눈에
+  "새 파일 만들고 쓰기"로만 보여 사본에 정책이 안 붙는다. 그래서 `caf_open`이 **정책 있는
+  파일을 읽기로 열 때** 그 정책을 호출자 pid·시각과 함께 8칸 배열에 적어 두고
+  (`copy_hint_remember`), 같은 pid가 **5초 안에** 만든 새 파일에 붙인다
+  (`copy_hint_apply`, 붙이면 `[POLICY_COPY]` 로그). 파일 관리자 붙여넣기도 같은 경로다.
+  한 번 쓰면 칸을 비우고, FUSE 요청 밖(단위 테스트)에서는 pid가 0이라 아무 일도 하지 않는다.
+  **정책 파일을 읽은 직후 5초 안에 만든 무관한 새 파일에도 붙는다**(알려진 오탐,
+  `plans/PLAN_복사시_정책승계_2026-08-26.md` 4-2 미구현).
 
   거부되거나 읽기 전용 제한에 걸린 접근은 Unix 데이터그램 소켓(`EXT_SOCK_PATH`, `/tmp/caafs_ext_sock`)을 통해
   `src/external_app.py`로도 전달되어 데스크톱 팝업을 띄우며, 공유 메모리 문맥이 바뀔 때마다
@@ -316,11 +351,11 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
 
 | 필드 | 의미 | 값 예시 |
 |---|---|---|
-| `start` / `end` | 시(hour) 범위, 쉼표로 여러 구간 | `9,13` / `12,18` |
+| `start` / `end` | 시각 범위, 쉼표로 여러 구간. `H` 또는 `H:M` — **분을 안 적으면 00분**(`18` = 18:00) | `9,13` / `12:30,18` |
 | `wifi` | 주변 WiFi BSSID 목록 | `aa:bb:cc:dd:ee:ff` |
 | `bt` | 주변 블루투스 MAC 목록 | `11:22:33:44:55:66` |
 | `process` | 실행 중 프로세스 경로 목록 | `/usr/bin/chrome` |
-| `network` | 접두어 있는 네트워크 조건 | `gw:<mac>`, `subnet:<cidr>`, `vpn:on`/`vpn:off`, `connected_wifi:<bssid>` |
+| `network` | 접두어 있는 네트워크 조건 | `gw:<mac>`, `subnet:<cidr>`, `vpn:on`/`vpn:off`, `connected_wifi:<bssid>`, `connected_bt:<mac>` |
 | `device` | 연결 장치 조건 | `device:<subsystem>:<model>:<serial>:<name>` |
 | `action` | `deny` / `read_only` / `auto_run` / `show` | — |
 | `option` | `true`/`false`. `deny`면 `hide`, `auto_run`이면 `auto_close` | — |
@@ -331,7 +366,7 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
 - `show`는 명시적 허용이며, 부모 폴더의 제한 상속을 현재 노드에서 끊는 override 역할을 한다.
 - 어느 조건 필드든 `X`(또는 빈 값)이면 "제약 없음" / 항상 매칭됨을 뜻한다. 조건들은 전부 **AND**로
   결합된다.
-- 시간 범위는 넘어갈 수 있다: `start > end`이면 `hour >= start || hour <= end`로 매칭한다(밤을 넘기는
+- 시간 범위는 넘어갈 수 있다: `start > end`이면 `분 >= start || 분 <= end`로 매칭한다(밤을 넘기는
   범위).
 - 하위 호환: 4 / 6 / 7 / 8필드 옛 포맷도 여전히 파싱된다. 7필드는 마지막 값이 `true`/`false`인지에
   따라 `...|process|action` 인지 `...|action|option` 인지 구분한다.

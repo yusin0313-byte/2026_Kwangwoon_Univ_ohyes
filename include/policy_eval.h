@@ -16,9 +16,11 @@ enum PolicyStatus {
 };
 
 /* Evaluate one serialized policy line against a context snapshot.
+ * current_minute 은 하루 기준 분(0~1439) 이다 — 시(hour)가 아니다.
+ * 정책의 시간 값은 "H" 또는 "H:M" 이며, 분을 안 적으면 00분이다.
  * A NULL context is valid: policies containing only time/action fields can
  * still match, while an explicit context condition cannot. */
-int policy_eval_line(const char *policy_line, int current_hour,
+int policy_eval_line(const char *policy_line, int current_minute,
                      const Context *context, char *out_action,
                      size_t out_action_size);
 

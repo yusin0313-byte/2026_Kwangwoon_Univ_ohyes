@@ -10,6 +10,11 @@
 > 커졌다(2026-08-24 팀원 코드 이식). 이 문서는 액션·WEB UI 흐름을 읽는 용도로만 쓰고,
 > **현재 집행 동작은 `CLAUDE.md` 와 `Doc/claude/FUSE_정책_로직_검증.md` 를 정본으로 본다.**
 >
+> **2026-09-06 — 라인 참조뿐 아니라 기능 범위도 낡았다.** 이 문서에 없는 것:
+> `connected_bt:` 조건과 대시보드 카드, 분 단위 시간(`H:M`), 복사 시 정책 승계
+> (`copy_file_range` + `copy_hint_*`), `auto_close` 의 UNO 저장. **액션·WEB UI 흐름의
+> 큰 그림을 읽는 용도로만 쓸 것.**
+>
 > **갱신 요약**: 2026-07-20 시점에 이 문서가 P0 결함으로 지적했던 두 가지 — ① 최신 9/10필드 `auto_run` 정책과 `external_app.py` 파서의 필드 위치 불일치, ② 자동실행 감시 루프가 시간 문맥만 평가하던 문제 — 는 `b4f05fc`(`Evaluate auto-run policies against all contexts`)와 `4530a4d`(`Track auto-run windows for targeted close`) 커밋에서 수정되었다. 관련 단위 테스트도 15개 → 20개로 늘었고 전부 통과한다(`python -m unittest discover -s tests -v`). `src/backend/api_server.py`, `src/context_aggregator.c`, `include/caafs_struct.h`, `tests/test_api_server.py`, `policy-manager/Policy_CLI/cli_configurator.py`는 이 기간 변경되지 않았으므로 해당 파일의 라인 참조는 원문 그대로 유효하다.
 
 ## 1. 요약 결론

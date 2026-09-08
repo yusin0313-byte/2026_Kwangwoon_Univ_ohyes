@@ -20,6 +20,12 @@
   별도로 관리 중이며 건드리지 않습니다. 아래에서 `policy_eval_line`에 필요한 변경은
   액션 키워드 분기 끝에 두 줄 추가하는 것뿐입니다 (`show`, `auto_run`).
 
+> **2026-09-06 확인 — 이 설계는 구현이 끝났다.** 아래 내용은 "앞으로 옮길 설계" 가 아니라
+> **현재 `fuse_passthrough.c` 의 동작 설명**으로 읽으면 된다.
+> 이후 추가된 것들(`connected_wifi:`/`connected_bt:` 조건, 분 단위 시간 `H:M`,
+> 복사 시 정책 승계, UNO 자동 저장)은 **전부 조건 매칭·액션 집행 쪽이라 여기 적힌
+> 상속·우선순위 규칙을 바꾸지 않는다.** 조건 문법과 필드 표의 정본은 `CLAUDE.md` 다.
+
 ## 우선순위 규칙 (정리)
 
 1. **다른 노드끼리 (조상 vs 자손)**: 더 구체적인(가까운) 노드가 이긴다.
@@ -191,6 +197,15 @@ static int resolve_policy(const char *path, char *out_action, bool *matched_at_s
 | `caf_unlink` | `path` (대상) | 2/3/4 → `-EACCES` |
 | `caf_rmdir` | `path` (대상 디렉터리 자신) | 2/3/4 → `-EACCES` |
 | `caf_rename` | `from`과 `to` 둘 다 | 둘 중 하나라도 2/3/4면 `-EACCES` |
+
+> **2026-09-06 확인 — 실제 게이트는 위 표보다 넓다.** 이 표가 틀린 게 아니라
+> 설계 당시 범위만 적힌 것이다. 지금 게이트가 걸린 콜백은 위에 더해
+> `caf_read`·`caf_truncate`·`caf_chmod`·`caf_getattr`(hide 계열만 `-ENOENT`)·
+> `caf_setxattr`/`caf_removexattr`·`caf_copy_file_range` 다. 이 중 셋은 성격이 다르므로
+> **`CLAUDE.md` 의 "콜백 게이트" 설명을 함께 볼 것** —
+> `read` 는 열어 둔 파일도 문맥이 바뀌면 막고(`__thread` 1엔트리 캐시, 최대 0.2초 지연),
+> `setxattr` 은 `user.cafs.policy` 에 한해 문맥과 무관하게 무조건 `-EACCES` 이며,
+> `copy_file_range` 는 원본·사본 양쪽을 판정한 뒤 **원본의 정책을 사본에 승계**한다.
 
 `mkdir`/`create`/`unlink`/`rmdir`/`rename`은 전부 `matched_at_self`를 무시하고 status만
 본다 — 이건 "폴더 안을 들여다보는" 게 아니라 "특정 대상에 직접 뭘 하는" 연산이라

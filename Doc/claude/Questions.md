@@ -367,15 +367,15 @@ if not window_closed:
 
 ```
 [축 A] 노드끼리  (파일 vs 폴더 vs 조부모)  →  거리(구체성) 우선
-       resolve_policy()  fuse_passthrough.c:482
+       resolve_policy()  fuse_passthrough.c:613
        대상 → 부모 → 조부모 → … → 루트 순으로 올라가다가
-       비-ALLOW 상태를 처음 만난 노드에서 즉시 멈춘다 (:508)
+       비-ALLOW 상태를 처음 만난 노드에서 즉시 멈춘다 (:639)
        ★ 위험도는 여기서 전혀 쓰이지 않는다
 
 [축 B] 한 노드 안 (같은 파일의 여러 정책 줄)  →  위험도 우선
-       evaluate_policy_node()  fuse_passthrough.c:376
-       매치된 줄들 중 policy_severity() 가 가장 높은 것 (:444)
-       show 4 > deny/deny+hide/hide 3 > read_only 2 > auto_run 1
+       evaluate_policy_node()  fuse_passthrough.c:478
+       매치된 줄들 중 policy_severity() 가 가장 높은 것 (:445)
+       show 5 > deny+hide/hide 4 > deny 3 > read_only 2 > auto_run 1
 ```
 
 ## 조합별 결과표
@@ -492,7 +492,7 @@ bool hide_from_listing = (status == POLICY_HIDE || status == POLICY_DENY_HIDE)
 
 | 항목 | 내용 | 출처 |
 |---|---|---|
-| legacy `hide` 액션 | 위험도 3점이라 `read_only`(2점)를 이겨 **"숨겨졌지만 자유롭게 쓸 수 있는 파일"** 이 된다. 문서에는 "hide는 deny의 옵션"이라고 적혀 있어 실제와 다름 | `액션_설계_검토.md` 2.1, `FUSE_정책_로직_검증.md` F-4 |
+| legacy `hide` 액션 | 위험도 4점이라 `read_only`(2점)를 이겨 **"숨겨졌지만 자유롭게 쓸 수 있는 파일"** 이 된다. 문서에는 "hide는 deny의 옵션"이라고 적혀 있어 실제와 다름 | `액션_설계_검토.md` 2.1, `FUSE_정책_로직_검증.md` F-4 |
 | CLI 설정기 | 11필드 생성 + `auto_close`를 독립 액션 취급 → WEB/API의 9/10필드와 불일치 | `REMAINING_WORK.md` D-2 |
 | 정책 크기 상한 | **어느 문서에도 안 적혀 있다** (7번 질문 관련, F-2) | — |
 

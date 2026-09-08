@@ -254,15 +254,15 @@ static void test_d11_unsupported_field_count_degrades(void)
 
     /* 기준: 지원하는 필드 수는 정상이다 */
     expect("D11-0", "4필드 legacy",
-           policy_eval_line("r|9|18|deny", 12, NULL, NULL, 0),
+           policy_eval_line("r|9|18|deny", 12 * 60, NULL, NULL, 0),
            POLICY_DENY);
     expect("D11-0b", "10필드 정식 포맷 + hide",
-           policy_eval_line("r|9|18|X|X|X|X|X|deny|true", 12, NULL, NULL, 0),
+           policy_eval_line("r|9|18|X|X|X|X|X|deny|true", 12 * 60, NULL, NULL, 0),
            POLICY_DENY_HIDE);
 
     /* 5필드 — option 이 통째로 무시되어 hide 를 잃는다 */
     known_defect("D11-1", "5필드  r|9|18|deny|true  (hide 상실)",
-                 policy_eval_line("r|9|18|deny|true", 12, NULL, NULL, 0),
+                 policy_eval_line("r|9|18|deny|true", 12 * 60, NULL, NULL, 0),
                  POLICY_DENY,        /* hide 가 빠진 채 살아남는다 */
                  POLICY_DENY_HIDE);
 
@@ -271,13 +271,13 @@ static void test_d11_unsupported_field_count_degrades(void)
      * 4필드 분기로 떨어져 **조건이 action 으로 읽힌다.**
      */
     known_defect("D11-2", "5필드  r|9|18|X|deny  (조건이 action 자리로)",
-                 policy_eval_line("r|9|18|X|deny", 12, NULL, NULL, 0),
+                 policy_eval_line("r|9|18|X|deny", 12 * 60, NULL, NULL, 0),
                  POLICY_ALLOW,       /* action 이 "X" 가 되어 아무것도 안 한다 */
                  POLICY_DENY);
 
     /* 11필드 — 정식(10)보다 많다. 초과분은 버려진다 */
     expect("D11-3", "11필드는 10필드로 잘려 처리된다",
-           policy_eval_line("r|9|18|X|X|X|X|X|deny|true|extra", 12, NULL, NULL, 0),
+           policy_eval_line("r|9|18|X|X|X|X|X|deny|true|extra", 12 * 60, NULL, NULL, 0),
            POLICY_DENY_HIDE);
 }
 
@@ -299,7 +299,7 @@ static void test_f12_open_ended_time_range_never_matches(void)
            POLICY_DENY);
 
     known_defect("F12-1", "시작만 지정  r|9|X|deny  (9시 이후 계속)",
-                 policy_eval_line("r|9|X|deny", 12, NULL, NULL, 0),
+                 policy_eval_line("r|9|X|deny", 12 * 60, NULL, NULL, 0),
                  POLICY_ALLOW,   /* end 가 X 면 무조건 불일치 */
                  POLICY_DENY);
 }
@@ -323,12 +323,12 @@ static void test_e6_time_lookup_failure_is_a_daemon_decision(void)
     section("E6 — 시간 조회 실패 시 fail-open (F-9)");
 
     /* 시간 조건이 X 면 시각이 무엇이든(음수라도) 매칭된다 */
-    expect("E6-1", "시간 무제약 정책은 hour=-1 이어도 판정된다",
+    expect("E6-1", "시간 무제약 정책은 시각=-1 이어도 판정된다",
            policy_eval_line("r|X|X|X|X|X|X|X|deny", -1, NULL, NULL, 0),
            POLICY_DENY);
 
     /* 시간 조건이 있으면 음수 시각은 당연히 불일치 */
-    expect("E6-2", "시간 조건이 있으면 hour=-1 은 불일치",
+    expect("E6-2", "시간 조건이 있으면 시각=-1 은 불일치",
            policy_eval_line("r|9|18|X|X|X|X|X|deny", -1, NULL, NULL, 0),
            POLICY_ALLOW);
 

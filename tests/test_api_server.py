@@ -311,9 +311,28 @@ class PriorityPreviewTests(unittest.TestCase):
         self.assertEqual(["a", "b"], api_server._condition_values("a, b"))
 
     def test_time_matches_handles_overnight_ranges(self):
-        self.assertTrue(api_server._time_matches("22", "6", 23))
-        self.assertTrue(api_server._time_matches("22", "6", 2))
-        self.assertFalse(api_server._time_matches("22", "6", 12))
+        # 인자는 하루 기준 분(0~1439)이다. 시(hour)가 아니다.
+        self.assertTrue(api_server._time_matches("22", "6", 23 * 60))
+        self.assertTrue(api_server._time_matches("22", "6", 2 * 60))
+        self.assertFalse(api_server._time_matches("22", "6", 12 * 60))
+
+    def test_time_matches_reads_minutes(self):
+        # 분을 적으면 그 분부터·그 분까지
+        self.assertFalse(api_server._time_matches("9:30", "10:30", 9 * 60 + 29))
+        self.assertTrue(api_server._time_matches("9:30", "10:30", 9 * 60 + 30))
+        self.assertTrue(api_server._time_matches("9:30", "10:30", 10 * 60 + 30))
+        self.assertFalse(api_server._time_matches("9:30", "10:30", 10 * 60 + 31))
+
+        # 분을 안 적으면 00분 — 끝이 18 이면 18:00 까지다
+        self.assertTrue(api_server._time_matches("9", "18", 18 * 60))
+        self.assertFalse(api_server._time_matches("9", "18", 18 * 60 + 1))
+
+        # 밤을 넘기는 구간도 분 단위
+        self.assertTrue(api_server._time_matches("22:30", "6:15", 6 * 60 + 15))
+        self.assertFalse(api_server._time_matches("22:30", "6:15", 22 * 60 + 29))
+
+        # 범위를 벗어난 값은 조건으로 치지 않는다
+        self.assertFalse(api_server._time_matches("9:70", "10:00", 9 * 60 + 30))
 
     def test_minute_schedule_and_weekdays_handle_overnight_start_day(self):
         policy = self._policy(
@@ -353,10 +372,10 @@ class PriorityPreviewTests(unittest.TestCase):
         policy = self._policy("/f", "r1", "deny", wifi="aa:bb", start="0", end="23")
 
         self.assertTrue(
-            api_server.policy_matches_now(policy, {"wifi": [{"bssid": "aa:bb"}]}, 10)
+            api_server.policy_matches_now(policy, {"wifi": [{"bssid": "aa:bb"}]}, 10, 0, 1)
         )
         self.assertFalse(
-            api_server.policy_matches_now(policy, {"wifi": [{"bssid": "cc:dd"}]}, 10)
+            api_server.policy_matches_now(policy, {"wifi": [{"bssid": "cc:dd"}]}, 10, 0, 1)
         )
 
     def test_whole_policy_mismatch_inverts_the_complete_and_result(self):
@@ -388,13 +407,27 @@ class PriorityPreviewTests(unittest.TestCase):
             policy = self._policy("/f", "bad-weekdays", "deny", start="09:00", end="18:00", weekdays=weekdays)
             self.assertFalse(api_server.policy_matches_now(policy, {}, 10, 0, 1), weekdays)
 
+    def test_connected_bt_is_separate_from_scanned_bt(self):
+        # 연결된 기기만 있고 주변 스캔은 비어 있는 상태
+        context = {"bt": [], "connected_bt": [{"mac": "aa:bb", "name": "buds"}]}
+
+        by_network = self._policy("/f", "r1", "deny", network="connected_bt:aa:bb")
+        self.assertTrue(api_server.policy_matches_now(by_network, context, 10, 0, 1))
+
+        # bt 필드(주변 스캔)로는 안 잡혀야 한다 — 데몬과 같은 판정
+        by_bt = self._policy("/f", "r2", "deny", bt="aa:bb")
+        self.assertFalse(api_server.policy_matches_now(by_bt, context, 10, 0, 1))
+
+        # 연결이 끊기면 조건도 풀린다
+        self.assertFalse(api_server.policy_matches_now(by_network, {"connected_bt": []}, 10, 0, 1))
+
     def test_show_outranks_deny_on_the_same_target(self):
         rows = [
             self._policy("/f", "deny_rule", "deny"),
             self._policy("/f", "show_rule", "show"),
         ]
 
-        api_server.annotate_priority_preview(rows, {}, 12)
+        api_server.annotate_priority_preview(rows, {}, 12, 0, 1)
 
         deny_row, show_row = rows
         self.assertFalse(deny_row["effective_now"])
@@ -411,7 +444,7 @@ class PriorityPreviewTests(unittest.TestCase):
         folder_row = self._policy("/scan_root", "office_hide", "deny")
         file_row = self._policy("/scan_root/report.docx", "night_show", "show")
 
-        api_server.annotate_priority_preview([folder_row, file_row], {}, 12)
+        api_server.annotate_priority_preview([folder_row, file_row], {}, 12, 0, 1)
 
         self.assertTrue(folder_row["effective_now"])
         self.assertTrue(file_row["effective_now"])
@@ -422,7 +455,7 @@ class PriorityPreviewTests(unittest.TestCase):
             self._policy("/f", "show_rule", "show"),
         ]
 
-        api_server.annotate_priority_preview(rows, {}, 12)
+        api_server.annotate_priority_preview(rows, {}, 12, 0, 1)
 
         auto_row, show_row = rows
         self.assertTrue(auto_row["context_match_now"])
@@ -433,7 +466,7 @@ class PriorityPreviewTests(unittest.TestCase):
     def test_non_matching_context_never_becomes_effective(self):
         rows = [self._policy("/f", "r1", "deny", wifi="aa:bb", start="0", end="1")]
 
-        api_server.annotate_priority_preview(rows, {}, 12)
+        api_server.annotate_priority_preview(rows, {}, 12, 0, 1)
 
         self.assertFalse(rows[0]["context_match_now"])
         self.assertFalse(rows[0]["effective_now"])
@@ -441,7 +474,7 @@ class PriorityPreviewTests(unittest.TestCase):
     def test_parse_error_rows_are_excluded_from_the_preview(self):
         rows = [{"target_file": "/f", "raw_policy": "garbage", "parse_error": "bad"}]
 
-        api_server.annotate_priority_preview(rows, {}, 12)
+        api_server.annotate_priority_preview(rows, {}, 12, 0, 1)
 
         self.assertFalse(rows[0]["context_match_now"])
         self.assertFalse(rows[0]["effective_now"])

@@ -58,7 +58,6 @@ static int value_in_csv(const char *csv, const char *value)
     }
     return 0;
 }
-
 static int parse_time_token(const char *token, int is_end, int *out_minutes)
 {
     int hour = 0, minute = 0;
@@ -206,7 +205,6 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
                 matched_any = 1;
             }
         }
-
         start_token = strtok_r(NULL, ",", &start_saveptr);
         end_token = strtok_r(NULL, ",", &end_saveptr);
     }
@@ -318,6 +316,14 @@ static int network_matches(const char *list, const Context *context)
     if (context->connected_Wifi.bssid[0] != '\0') {
         snprintf(value, sizeof(value), "connected_wifi:%s",
                  context->connected_Wifi.bssid);
+        if (value_in_csv(values, value)) matched = 1;
+    }
+    /* 연결된 BT 는 주변 스캔(bt 필드)과 따로 본다. rssi 가 아니라 MAC 이 비었는지로
+       목록의 끝을 판단한다 — 연결된 기기는 rssi 가 0 으로 올라올 수 있다. */
+    for (int i = 0; i < MAX_CONNECTED_BT; i++) {
+        if (context->connected_bt[i].mac[0] == '\0') break;
+        snprintf(value, sizeof(value), "connected_bt:%s",
+                 context->connected_bt[i].mac);
         if (value_in_csv(values, value)) matched = 1;
     }
     return matched;
