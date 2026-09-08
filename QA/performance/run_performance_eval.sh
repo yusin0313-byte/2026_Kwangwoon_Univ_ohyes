@@ -887,7 +887,9 @@ import posix_ipc
 import struct
 
 name = '/caafs_tail_latency_trace'
-size = 80
+# TailTraceState와 같은 native ABI: Q, I, I, Q x 8, I, I = 88 bytes.
+# 이 별도 trace metadata shm은 Context ABI와 독립적이다.
+size = struct.calcsize('=QIIQQQQQQQQII')
 shm = posix_ipc.SharedMemory(name, flags=posix_ipc.O_CREAT, mode=0o600, size=size)
 mapped = mmap.mmap(shm.fd, shm.size)
 shm.close_fd()
