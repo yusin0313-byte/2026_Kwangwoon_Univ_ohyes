@@ -129,6 +129,26 @@ static void test_show_and_auto_run_are_explicit_allowing_overrides(void)
     assert(strcmp(action, "HIDE") == 0);
 }
 
+static void test_parse_once_evaluation_matches_compatibility_wrapper(void)
+{
+    Context context = sample_context();
+    const char *line =
+        "cached|9|18|AA:BB:CC:DD:EE:FF|11:22:33:44:55:66|/usr/bin/firefox|"
+        "vpn:on|device:usb:disk:SN123:drive|deny|true";
+    ParsedPolicyLine parsed;
+    char parsed_action[64] = {0};
+    char wrapper_action[64] = {0};
+
+    assert(policy_parse_line(line, &parsed) == 0);
+    int parsed_status = policy_eval_parsed_line(
+        &parsed, 12, &context, parsed_action, sizeof(parsed_action));
+    int wrapper_status = policy_eval_line(
+        line, 12, &context, wrapper_action, sizeof(wrapper_action));
+
+    assert(parsed_status == wrapper_status);
+    assert(strcmp(parsed_action, wrapper_action) == 0);
+}
+
 int main(void)
 {
     test_latest_policy_matches_every_context_dimension();
@@ -137,6 +157,7 @@ int main(void)
     test_deny_hide_and_read_only_statuses();
     test_legacy_policy_formats_remain_supported();
     test_show_and_auto_run_are_explicit_allowing_overrides();
+    test_parse_once_evaluation_matches_compatibility_wrapper();
     puts("PASS: FUSE policy evaluation tests");
     return 0;
 }

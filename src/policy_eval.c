@@ -167,35 +167,52 @@ static void set_action(char *out_action, size_t size, const char *value)
     }
 }
 
-int policy_eval_line(const char *policy_line, int current_hour,
-                     const Context *context, char *out_action,
-                     size_t out_action_size)
+int policy_parse_line(const char *policy_line, ParsedPolicyLine *parsed)
 {
-    if (!policy_line) return POLICY_ALLOW;
+    if (!policy_line || !parsed) return -1;
 
-    char policy_buf[4096];
-    snprintf(policy_buf, sizeof(policy_buf), "%s", policy_line);
-    char *normalized_policy = trim_spaces(policy_buf);
+    memset(parsed, 0, sizeof(*parsed));
+    snprintf(parsed->storage, sizeof(parsed->storage), "%s", policy_line);
+    char *normalized_policy = trim_spaces(parsed->storage);
 
-    char *parts[10] = {0};
-    int part_count = 0;
-    char *saveptr = NULL;
-    for (char *part = strtok_r(normalized_policy, "|", &saveptr);
-         part != NULL && part_count < 10;
-         part = strtok_r(NULL, "|", &saveptr)) {
-        parts[part_count++] = part;
+    if (normalized_policy != parsed->storage) {
+        memmove(parsed->storage, normalized_policy, strlen(normalized_policy) + 1);
     }
 
-    char *rule_id = part_count > 0 ? parts[0] : NULL;
-    char *start = part_count > 1 ? parts[1] : NULL;
-    char *end = part_count > 2 ? parts[2] : NULL;
-    char *fourth = part_count > 3 ? parts[3] : NULL;
-    char *fifth = part_count > 4 ? parts[4] : NULL;
-    char *sixth = part_count > 5 ? parts[5] : NULL;
-    char *seventh = part_count > 6 ? parts[6] : NULL;
-    char *eighth = part_count > 7 ? parts[7] : NULL;
-    char *wifi = "X", *bt = "X", *process = "X", *network = "X", *device = "X";
-    char *action = NULL, *option = NULL;
+    char *saveptr = NULL;
+    for (char *part = strtok_r(parsed->storage, "|", &saveptr);
+         part != NULL && parsed->part_count < POLICY_SERIALIZED_PARTS_MAX;
+         part = strtok_r(NULL, "|", &saveptr)) {
+        parsed->part_offsets[parsed->part_count++] =
+            (uint16_t)(part - parsed->storage);
+    }
+
+    return 0;
+}
+
+int policy_eval_parsed_line(const ParsedPolicyLine *parsed, int current_hour,
+                            const Context *context, char *out_action,
+                            size_t out_action_size)
+{
+    if (!parsed) return POLICY_ALLOW;
+
+    const char *parts[POLICY_SERIALIZED_PARTS_MAX] = {0};
+    int part_count = parsed->part_count;
+
+    for (int i = 0; i < part_count; i++) {
+        parts[i] = parsed->storage + parsed->part_offsets[i];
+    }
+
+    const char *rule_id = part_count > 0 ? parts[0] : NULL;
+    const char *start = part_count > 1 ? parts[1] : NULL;
+    const char *end = part_count > 2 ? parts[2] : NULL;
+    const char *fourth = part_count > 3 ? parts[3] : NULL;
+    const char *fifth = part_count > 4 ? parts[4] : NULL;
+    const char *sixth = part_count > 5 ? parts[5] : NULL;
+    const char *seventh = part_count > 6 ? parts[6] : NULL;
+    const char *eighth = part_count > 7 ? parts[7] : NULL;
+    const char *wifi = "X", *bt = "X", *process = "X", *network = "X", *device = "X";
+    const char *action = NULL, *option = NULL;
 
     if (part_count >= 9 && rule_id && start && end) {
         wifi = fourth; bt = fifth; process = sixth; network = seventh; device = eighth;
@@ -249,4 +266,18 @@ int policy_eval_line(const char *policy_line, int current_hour,
         return POLICY_HIDE;
     }
     return POLICY_ALLOW;
+}
+
+int policy_eval_line(const char *policy_line, int current_hour,
+                     const Context *context, char *out_action,
+                     size_t out_action_size)
+{
+    ParsedPolicyLine parsed;
+
+    if (policy_parse_line(policy_line, &parsed) != 0) {
+        return POLICY_ALLOW;
+    }
+
+    return policy_eval_parsed_line(&parsed, current_hour, context,
+                                   out_action, out_action_size);
 }

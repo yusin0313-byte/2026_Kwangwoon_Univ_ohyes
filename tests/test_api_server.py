@@ -552,6 +552,47 @@ class PolicyApiRouteTests(unittest.TestCase):
         self.assertEqual("deny", child["effective_action"])
         self.assertTrue(child["effective_hide"])
         self.assertEqual(str(logical_folder / "report.txt"), child["target_file"])
+        self.assertEqual(str(logical_folder), child["applied_policy_source"])
+        self.assertEqual(1, child["inheritance_depth"])
+        self.assertFalse(child["direct_policy_present"])
+
+    def test_get_policies_skips_mismatched_near_ancestor_for_effective_source(self):
+        with tempfile.TemporaryDirectory() as parent:
+            browser_root = Path(parent) / "mount"
+            backing_root = Path(parent) / "backing"
+            logical_folder = browser_root / "upper" / "near"
+            storage_upper = backing_root / "upper"
+            storage_folder = storage_upper / "near"
+            browser_root.mkdir()
+            storage_folder.mkdir(parents=True)
+            storage_child = storage_folder / "report.txt"
+            storage_child.touch()
+
+            def fake_getxattr(path, _key):
+                if Path(path) == storage_folder:
+                    return b"near|X|X|OTHER-WIFI|X|show"
+                if Path(path) == storage_upper:
+                    return b"upper|X|X|deny"
+                raise OSError(61, "No data available")
+
+            with mock.patch.dict(os.environ, {
+                    api_server.FILE_BROWSER_ROOT_ENV: str(browser_root),
+                    api_server.POLICY_BACKING_ROOT_ENV: str(backing_root),
+                }), mock.patch.object(
+                    api_server.os, "getxattr", side_effect=fake_getxattr, create=True
+                ), mock.patch.object(
+                    api_server, "get_current_context", return_value=dict(EMPTY_CONTEXT)
+                ):
+                response = self.client.get(f"/api/policies?path={logical_folder}")
+
+        self.assertEqual(200, response.status_code)
+        child = next(
+            row for row in response.get_json()["policies"]
+            if row["file_name"] == "report.txt"
+        )
+        self.assertEqual(str(browser_root / "upper"), child["applied_policy_source"])
+        self.assertEqual(2, child["inheritance_depth"])
+        self.assertEqual("deny", child["effective_action"])
 
     def test_post_policy_writes_xattr_to_backing_path(self):
         with tempfile.TemporaryDirectory() as parent:

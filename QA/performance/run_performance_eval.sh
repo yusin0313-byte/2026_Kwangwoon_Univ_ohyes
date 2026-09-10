@@ -800,11 +800,18 @@ IPC_CREATED=1
 
 mkdir -p "$BACKING_ROOT" "$BACKING_DIR"
 prepare_fixture
+printf 'COMMITTED:performance-%s\n' "$RUN_ID" >"$OUT_DIR/policy-generation"
 
 log "FUSE daemon 기동: $MOUNT_DIR"
 (
     cd "$OUT_DIR"
-    exec env CAAFS_LOG_FILE="$OUT_DIR/fuse_daemon.log" \
+    # 공식 시간 결과에는 상세 정책/캐시 계측 비용을 섞지 않는다.
+    exec env -u CAAFS_POLICY_TRACE \
+        -u CAAFS_READDIR_PROFILE \
+        -u CAAFS_POLICY_CACHE_PROFILE \
+        -u CAAFS_POLICY_CACHE \
+        CAAFS_POLICY_GENERATION_FILE="$OUT_DIR/policy-generation" \
+        CAAFS_LOG_FILE="$OUT_DIR/fuse_daemon.log" \
         "$REPO_ROOT/caafs_daemon" "$MOUNT_DIR" -f -s
 ) >>"$EXEC_LOG" 2>&1 &
 DAEMON_PID=$!

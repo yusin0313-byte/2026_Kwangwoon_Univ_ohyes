@@ -59,6 +59,21 @@ static void set_policy(const char *path, const char *policy)
     char fullpath[PATH_MAX];
     physical_path(fullpath, path);
     assert(lsetxattr(fullpath, "user.cafs.policy", policy, strlen(policy), 0) == 0);
+    /* Direct backing changes require the documented explicit invalidation. */
+    policy_cache_invalidate("test_set_policy");
+}
+
+static void publish_generation_token(const char *token)
+{
+    char temporary_path[PATH_MAX];
+    int written = snprintf(temporary_path, sizeof(temporary_path),
+                           "%s.tmp", policy_generation_file);
+    assert(written > 0 && written < (int)sizeof(temporary_path));
+    int fd = open(temporary_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    assert(fd >= 0);
+    assert(write(fd, token, strlen(token)) == (ssize_t)strlen(token));
+    assert(close(fd) == 0);
+    assert(rename(temporary_path, policy_generation_file) == 0);
 }
 
 static int collect_entry(void *buffer, const char *name, const struct stat *st,
@@ -252,6 +267,7 @@ static void test_readdir_rechecks_parent_after_rename(void)
     physical_path(source, "/move_source/moved.txt");
     physical_path(destination, "/move_destination/moved.txt");
     assert(rename(source, destination) == 0);
+    policy_cache_invalidate("test_external_rename");
 
     DirectoryEntries destination_entries = {0};
     assert(caf_readdir("/move_destination", &destination_entries,
@@ -361,6 +377,173 @@ static void test_read_only_parent_blocks_modifying_callbacks(void)
     assert(caf_release("/readonly_parent/file.txt", &fi) == 0);
 }
 
+static void test_direct_deny_hide_overrides_parent_show(void)
+{
+    make_directory("/direct_deny_hide");
+    make_file("/direct_deny_hide/file.txt");
+    set_policy("/direct_deny_hide", "parent|X|X|show");
+    set_policy("/direct_deny_hide/file.txt",
+               "child|X|X|X|X|X|X|X|deny|true");
+
+    char action[64] = {0};
+    bool matched_at_self = false;
+    assert(resolve_policy("/direct_deny_hide/file.txt", action,
+                          &matched_at_self) == POLICY_DENY_HIDE);
+    assert(matched_at_self);
+    assert(caf_getattr("/direct_deny_hide/file.txt", &(struct stat){0}, NULL) ==
+           -ENOENT);
+}
+
+static void test_conditional_child_miss_continues_to_parent(void)
+{
+    Context test_context = {0};
+    sem_t test_semaphore;
+    assert(sem_init(&test_semaphore, 0, 1) == 0);
+    shm_context = &test_context;
+    shm_sema = &test_semaphore;
+    ctx_generation = 300;
+
+    make_directory("/conditional_parent");
+    make_file("/conditional_parent/file.txt");
+    set_policy("/conditional_parent", "parent|X|X|deny");
+    set_policy("/conditional_parent/file.txt",
+               "child|X|X|AA:BB:CC:DD:EE:FF|X|show");
+
+    char action[64] = {0};
+    bool matched_at_self = true;
+    assert(resolve_policy("/conditional_parent/file.txt", action,
+                          &matched_at_self) == POLICY_DENY);
+    assert(!matched_at_self);
+    assert(strcmp(action, "DENY_ACCESS") == 0);
+
+    shm_context = NULL;
+    shm_sema = NULL;
+    assert(sem_destroy(&test_semaphore) == 0);
+}
+
+static void test_read_cache_rejects_previous_context_generation(void)
+{
+    Context test_context = {0};
+    sem_t test_semaphore;
+    assert(sem_init(&test_semaphore, 0, 1) == 0);
+    shm_context = &test_context;
+    shm_sema = &test_semaphore;
+    ctx_generation = 350;
+
+    make_file("/read_context.txt");
+    set_policy("/read_context.txt",
+               "wifi|X|X|AA:BB:CC:DD:EE:FF|X|deny");
+    assert(read_policy_status("/read_context.txt") == POLICY_ALLOW);
+    assert(read_policy_status("/read_context.txt") == POLICY_ALLOW);
+
+    snprintf(test_context.Wifis[0].bssid,
+             sizeof(test_context.Wifis[0].bssid),
+             "%s", "AA:BB:CC:DD:EE:FF");
+    test_context.Wifis[0].signal = -40;
+    ctx_generation++;
+    assert(read_policy_status("/read_context.txt") == POLICY_DENY);
+
+    shm_context = NULL;
+    shm_sema = NULL;
+    assert(sem_destroy(&test_semaphore) == 0);
+}
+
+static void test_policy_invalidation_changes_next_cached_decision(void)
+{
+    make_directory("/policy_change");
+    make_file("/policy_change/file.txt");
+    set_policy("/policy_change", "before|X|X|deny");
+
+    char action[64] = {0};
+    assert(resolve_policy("/policy_change/file.txt", action, NULL) == POLICY_DENY);
+    memset(action, 0, sizeof(action));
+    assert(resolve_policy("/policy_change/file.txt", action, NULL) == POLICY_DENY);
+
+    set_policy("/policy_change", "after|X|X|show");
+    memset(action, 0, sizeof(action));
+    assert(resolve_policy("/policy_change/file.txt", action, NULL) == POLICY_SHOW);
+    assert(strcmp(action, "SHOW_ALLOW") == 0);
+}
+
+static void test_successful_rename_invalidates_inherited_route(void)
+{
+    make_directory("/rename_allowed_source");
+    make_directory("/rename_allowed_destination");
+    make_file("/rename_allowed_source/file.txt");
+    set_policy("/rename_allowed_source", "source|X|X|auto_run");
+    set_policy("/rename_allowed_destination", "destination|X|X|show");
+
+    char action[64] = {0};
+    assert(resolve_policy("/rename_allowed_source/file.txt", action, NULL) ==
+           POLICY_AUTO_RUN);
+    assert(caf_rename("/rename_allowed_source/file.txt",
+                      "/rename_allowed_destination/file.txt", 0) == 0);
+
+    memset(action, 0, sizeof(action));
+    assert(resolve_policy("/rename_allowed_destination/file.txt", action, NULL) ==
+           POLICY_SHOW);
+}
+
+static void test_external_generation_invalidates_next_access(void)
+{
+    make_directory("/external_generation");
+    make_file("/external_generation/file.txt");
+    set_policy("/external_generation", "before|X|X|deny");
+
+    snprintf(policy_generation_file, sizeof(policy_generation_file),
+             "%s/policy-generation", test_root);
+    observed_policy_generation_initialized = false;
+    publish_generation_token("COMMITTED:before\n");
+
+    char action[64] = {0};
+    assert(resolve_policy("/external_generation/file.txt", action, NULL) ==
+           POLICY_DENY);
+
+    char fullpath[PATH_MAX];
+    physical_path(fullpath, "/external_generation");
+    const char *replacement = "after|X|X|show";
+    assert(lsetxattr(fullpath, "user.cafs.policy", replacement,
+                     strlen(replacement), 0) == 0);
+    publish_generation_token("COMMITTED:after\n");
+
+    memset(action, 0, sizeof(action));
+    assert(resolve_policy("/external_generation/file.txt", action, NULL) ==
+           POLICY_SHOW);
+}
+
+static void test_cache_hit_and_disabled_results_are_identical(void)
+{
+    make_directory("/cache_equivalence");
+    make_file("/cache_equivalence/file.txt");
+    set_policy("/cache_equivalence", "parent|X|X|read_only");
+
+    char cold_action[64] = {0};
+    bool cold_self = true;
+    policy_cache_enabled = 0;
+    int cold_status = resolve_policy("/cache_equivalence/file.txt",
+                                     cold_action, &cold_self);
+
+    char warm_action[64] = {0};
+    bool warm_self = true;
+    policy_cache_enabled = 1;
+    policy_cache_profile_enabled = 1;
+    int warm_status = resolve_policy("/cache_equivalence/file.txt",
+                                     warm_action, &warm_self);
+    unsigned long hits_before = atomic_load(&policy_cache_counters.route_hits);
+    char hit_action[64] = {0};
+    bool hit_self = true;
+    int hit_status = resolve_policy("/cache_equivalence/file.txt",
+                                    hit_action, &hit_self);
+
+    assert(cold_status == POLICY_READ_ONLY);
+    assert(cold_status == warm_status && warm_status == hit_status);
+    assert(strcmp(cold_action, warm_action) == 0);
+    assert(strcmp(warm_action, hit_action) == 0);
+    assert(cold_self == warm_self && warm_self == hit_self);
+    assert(atomic_load(&policy_cache_counters.route_hits) > hits_before);
+    policy_cache_profile_enabled = 0;
+}
+
 static void cleanup(void)
 {
     const char *files[] = {
@@ -381,6 +564,13 @@ static void cleanup(void)
         "/readdir_context_mid/four.txt",
         "/readonly_parent/file.txt",
         "/move_destination/moved.txt",
+        "/conditional_parent/file.txt",
+        "/policy_change/file.txt",
+        "/rename_allowed_destination/file.txt",
+        "/cache_equivalence/file.txt",
+        "/external_generation/file.txt",
+        "/direct_deny_hide/file.txt",
+        "/read_context.txt",
     };
     const char *directories[] = {
         "/deny_parent",
@@ -394,6 +584,13 @@ static void cleanup(void)
         "/readonly_parent",
         "/move_source",
         "/move_destination",
+        "/conditional_parent",
+        "/policy_change",
+        "/rename_allowed_source",
+        "/rename_allowed_destination",
+        "/cache_equivalence",
+        "/external_generation",
+        "/direct_deny_hide",
     };
 
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
@@ -422,6 +619,7 @@ int main(void)
     test_nearest_non_allowing_policy_wins();
     test_show_overrides_inherited_deny();
     test_same_node_show_overrides_restrictive_policies();
+    test_direct_deny_hide_overrides_parent_show();
     test_deny_hide_directory_listing_rules();
     test_readdir_rechecks_parent_xattr_between_calls();
     test_readdir_preserves_child_policy_priority();
@@ -429,7 +627,14 @@ int main(void)
     test_readdir_rechecks_context_generation();
     test_readdir_refreshes_context_during_listing();
     test_read_only_parent_blocks_modifying_callbacks();
+    test_conditional_child_miss_continues_to_parent();
+    test_read_cache_rejects_previous_context_generation();
+    test_policy_invalidation_changes_next_cached_decision();
+    test_successful_rename_invalidates_inherited_route();
+    test_external_generation_invalidates_next_access();
+    test_cache_hit_and_disabled_results_are_identical();
 
+    assert(unlink(policy_generation_file) == 0);
     cleanup();
     puts("PASS: FUSE inheritance and callback tests");
     return 0;

@@ -1,7 +1,9 @@
 import ctypes
 import mmap
 import os
+import tempfile
 import threading
+import time
 from datetime import datetime
 
 import posix_ipc
@@ -28,12 +30,60 @@ FILE_BROWSER_ROOT_ENV = "CAAFS_FILE_ROOT"
 DEFAULT_FILE_BROWSER_ROOT = "/tmp/fuse_mount"
 POLICY_BACKING_ROOT_ENV = "CAAFS_POLICY_BACKING_ROOT"
 DEFAULT_POLICY_BACKING_ROOT = "/tmp/fuse_root"
+POLICY_GENERATION_FILE_ENV = "CAAFS_POLICY_GENERATION_FILE"
+DEFAULT_POLICY_GENERATION_FILE = "/tmp/caafs-policy-generation"
 VALID_ACTIONS = {"deny", "read_only", "auto_run", "show"}
 # Actions that participate in the allow/deny priority preview below. auto_run is a
 # separate concern (it launches something, it doesn't gate access) so it never wins
 # or loses against these.
 ALLOW_DENY_ACTIONS = {"deny", "read_only", "show"}
 POLICY_WRITE_LOCK = threading.Lock()
+
+
+def get_policy_generation_file():
+    return os.path.abspath(os.path.expanduser(os.environ.get(
+        POLICY_GENERATION_FILE_ENV, DEFAULT_POLICY_GENERATION_FILE
+    )))
+
+
+def _publish_policy_generation(state, token):
+    """Atomically publish cache coherency state for the FUSE daemon.
+
+    UPDATING makes the daemon bypass persistent entries.  COMMITTED/ABORTED
+    changes the token once more so any observation made during the write is
+    invalidated before caching resumes.
+    """
+    if os.name == "nt":
+        return
+
+    target = get_policy_generation_file()
+    directory = os.path.dirname(target) or "."
+    fd, temporary_path = tempfile.mkstemp(prefix=".caafs-policy-generation-",
+                                          dir=directory)
+    try:
+        payload = f"{state}:{token}\n".encode("ascii")
+        with os.fdopen(fd, "wb") as generation_file:
+            generation_file.write(payload)
+            generation_file.flush()
+            os.fsync(generation_file.fileno())
+        os.chmod(temporary_path, 0o644)
+        os.replace(temporary_path, target)
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except OSError:
+            pass
+        raise
+
+
+def begin_policy_cache_update():
+    token = f"{time.time_ns()}-{os.getpid()}-{threading.get_ident()}"
+    _publish_policy_generation("UPDATING", token)
+    return token
+
+
+def finish_policy_cache_update(token, committed):
+    _publish_policy_generation("COMMITTED" if committed else "ABORTED", token)
 
 IGNORE_KEYWORDS = [
     "/usr/lib/systemd",
@@ -469,20 +519,16 @@ def create_app():
                 }
                 break
 
-        scan_root_inherited_policies = [
-            {
-                "rule_id": policy.get("rule_id"),
-                "action": policy.get("action"),
-                "hide": policy.get("hide", False),
-            }
-            for policy in policies
-            if policy.get("is_scan_root")
-            and policy.get("action") in ALLOW_DENY_ACTIONS
-            and not policy.get("parse_error")
-        ]
-
         for target_file, file_name, target_type in policyless_entries:
-            inherited = bool(scan_root_inherited_policies)
+            storage_target = browser_to_backing_path(
+                target_file, get_file_browser_root(), get_policy_backing_root()
+            )
+            inheritance = resolve_inherited_policy_preview(
+                storage_target,
+                context if "error" not in context else None,
+                datetime.now().hour,
+            )
+            inherited = inheritance["source"] is not None
             policies.append({
                 "file_name": file_name,
                 "target_file": target_file,
@@ -490,11 +536,14 @@ def create_app():
                 "is_scan_root": False,
                 "policy_state": "inherited" if inherited else "none",
                 "direct_policies": [],
-                "inherited_from": logical_directory_path if inherited else None,
-                "inherited_policies": scan_root_inherited_policies,
-                "effective_action": scan_root_effective_policy["action"] if scan_root_effective_policy else None,
-                "effective_hide": scan_root_effective_policy.get("hide", False) if scan_root_effective_policy else False,
-                "inherited_rule_id": scan_root_effective_policy["rule_id"] if scan_root_effective_policy else None,
+                "direct_policy_present": False,
+                "inherited_from": inheritance["source"],
+                "applied_policy_source": inheritance["source"] if inheritance["effective_policy"] else None,
+                "inheritance_depth": inheritance["depth"],
+                "inherited_policies": inheritance["policies"],
+                "effective_action": inheritance["effective_policy"].get("action") if inheritance["effective_policy"] else None,
+                "effective_hide": inheritance["effective_policy"].get("hide", False) if inheritance["effective_policy"] else False,
+                "inherited_rule_id": inheritance["effective_policy"].get("rule_id") if inheritance["effective_policy"] else None,
             })
 
         return jsonify({
@@ -569,6 +618,13 @@ def create_app():
                     "conflicting_target_file": logical_conflict
                 }), 409
             try:
+                cache_update_token = begin_policy_cache_update()
+            except OSError as e:
+                return jsonify({
+                    "error": "cache_invalidation_unavailable",
+                    "message": f"Policy was not changed because cache invalidation could not start: {e}",
+                }), 503
+            try:
                 existing_policy_blob = read_policy_blob(storage_target_file)
                 existing_policies = [
                     policy
@@ -579,7 +635,26 @@ def create_app():
                 next_policy_blob = format_policy_blob(existing_policies)
                 os.setxattr(storage_target_file, XATTR_KEY, next_policy_blob.encode("utf-8"))
             except OSError as e:
+                try:
+                    finish_policy_cache_update(cache_update_token, committed=False)
+                except OSError:
+                    # Leaving UPDATING published intentionally keeps FUSE on
+                    # the safe uncached path until an operator invalidates it.
+                    pass
                 return jsonify({"error": "setxattr_failed", "message": str(e)}), 500
+
+            try:
+                finish_policy_cache_update(cache_update_token, committed=True)
+            except OSError as e:
+                return jsonify({
+                    "error": "cache_invalidation_incomplete",
+                    "message": (
+                        "Policy was written, but cache invalidation could not finish; "
+                        "FUSE will stay on the safe uncached path."
+                    ),
+                    "detail": str(e),
+                    "policy_applied": True,
+                }), 503
 
         return jsonify({
             "message": "Policy applied successfully.",
@@ -605,7 +680,7 @@ def create_app():
 
         rule_id = str(payload.get("rule_id") or request.args.get("rule_id") or "").strip()
 
-        try:
+        with POLICY_WRITE_LOCK:
             if rule_id:
                 existing_policies = parse_policy_blob(read_policy_blob(storage_target_file))
                 next_policies = [policy for policy in existing_policies if policy["rule_id"] != rule_id]
@@ -617,18 +692,42 @@ def create_app():
                         "rule_id": rule_id
                     }), 200
 
-                if next_policies:
+            try:
+                cache_update_token = begin_policy_cache_update()
+            except OSError as e:
+                return jsonify({
+                    "error": "cache_invalidation_unavailable",
+                    "message": f"Policy was not changed because cache invalidation could not start: {e}",
+                }), 503
+
+            try:
+                if rule_id and next_policies:
                     os.setxattr(storage_target_file, XATTR_KEY, format_policy_blob(next_policies).encode("utf-8"))
                 else:
                     os.removexattr(storage_target_file, XATTR_KEY)
-            else:
-                os.removexattr(storage_target_file, XATTR_KEY)
-        except OSError as e:
-            return jsonify({
-                "message": "No policy xattr existed on the target file.",
-                "target_file": target_file,
-                "detail": str(e)
-            }), 200
+            except OSError as e:
+                try:
+                    finish_policy_cache_update(cache_update_token, committed=False)
+                except OSError:
+                    pass
+                return jsonify({
+                    "message": "No policy xattr existed on the target file.",
+                    "target_file": target_file,
+                    "detail": str(e)
+                }), 200
+
+            try:
+                finish_policy_cache_update(cache_update_token, committed=True)
+            except OSError as e:
+                return jsonify({
+                    "error": "cache_invalidation_incomplete",
+                    "message": (
+                        "Policy was removed, but cache invalidation could not finish; "
+                        "FUSE will stay on the safe uncached path."
+                    ),
+                    "detail": str(e),
+                    "policy_applied": True,
+                }), 503
 
         return jsonify({"message": "Policy removed successfully.", "target_file": logical_target_file, "rule_id": rule_id or None}), 200
 
@@ -965,10 +1064,9 @@ def normalize_policy_value(value):
 # would actually take effect right now. They are NOT the enforcement engine --
 # the FUSE daemon (src/fuse_passthrough.c) makes the real decision at access time
 # and does not call into this code. This is an independent, preview-only mirror
-# of the same context-matching semantics, scoped to the folder the admin scanned
-# (it does not walk above the scanned root, unlike the real FUSE evaluation which
-# walks all the way to the mount root). If the real matching semantics change,
-# this needs to be updated separately.
+# of the same context-matching semantics. Inherited-source metadata walks from
+# the target's parent through the configured backing root, like FUSE. If the
+# real matching semantics change, this needs to be updated separately.
 # ============================================================================
 def _condition_values(raw_value):
     text_value = (raw_value or "").strip()
@@ -1057,12 +1155,69 @@ def policy_matches_now(policy, context, current_hour):
 def _policy_severity(policy):
     action = policy.get("action")
     if action == "show":
+        return 5
+    if action == "deny" and policy.get("hide"):
         return 4
     if action == "deny":
         return 3
     if action == "read_only":
         return 2
+    if action == "auto_run":
+        return 1
     return 0
+
+
+def resolve_inherited_policy_preview(storage_target, context, current_hour):
+    """Mirror FUSE's nearest *matching* ancestor rule for display metadata.
+
+    Every ancestor carrying an xattr remains a candidate.  A nearer conditional
+    policy that does not match now does not hide a matching policy above it.
+    """
+    backing_root = get_policy_backing_root()
+    browser_root = get_file_browser_root()
+    current = os.path.dirname(os.path.realpath(storage_target))
+    depth = 1
+    nearest_source = None
+    nearest_depth = None
+    nearest_policies = []
+
+    while is_path_within_root(backing_root, current):
+        candidate_policies = parse_policy_blob(read_policy_blob(current))
+        if candidate_policies:
+            source = backing_to_browser_path(current, backing_root, browser_root)
+            if nearest_source is None:
+                nearest_source = source
+                nearest_depth = depth
+                nearest_policies = candidate_policies
+
+            if context is not None:
+                matching = [
+                    policy for policy in candidate_policies
+                    if policy_matches_now(policy, context, current_hour)
+                ]
+                if matching:
+                    winner = max(matching, key=_policy_severity)
+                    return {
+                        "source": source,
+                        "depth": depth,
+                        "policies": candidate_policies,
+                        "effective_policy": winner,
+                    }
+
+        if os.path.realpath(current) == os.path.realpath(backing_root):
+            break
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+        depth += 1
+
+    return {
+        "source": nearest_source,
+        "depth": nearest_depth,
+        "policies": nearest_policies,
+        "effective_policy": None,
+    }
 
 
 def annotate_priority_preview(rows, context, current_hour):
