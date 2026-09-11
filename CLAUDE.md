@@ -60,10 +60,14 @@ bash CHECK.sh    # 데모 직전 장치·환경 점검 (읽기 전용, 시스템
 ```
 
 `SETUP.sh`는 `build-essential`, `pkg-config`, `libglib2.0-dev`, `libfuse3-dev`, `fuse3`,
-`libudev-dev`, `libncurses-dev`, `wmctrl`, `python3-tk`, `python3-nautilus`, `attr` 등을
-설치하고 Node 22 확인, `/etc/fuse.conf`의 `user_allow_other` 추가, Nautilus 확장 배치까지 한다.
+`libudev-dev`, `libncurses-dev`, `wmctrl`, `python3-tk`, `python3-nautilus`, `attr`,
+`python3-uno`, `fio` 등을 설치하고 Node 22 확인, `/etc/fuse.conf`의 `user_allow_other` 추가,
+Nautilus 확장 배치까지 한다. `soffice` 는 자동 설치하지 않고 없으면 경고만 한다(수백 MB).
+(2026-09-08 추가 — `python3-uno` 는 2026-08-25 의 `.pptx`/`.docx` `auto_close` 에 필수인데
+빠져 있었다. `fio` 는 `mem/` 측정용. 신규 PC 라면 `bash SETUP.sh` 를 다시 돌리면 된다.)
 `CHECK.sh`는 빌드 산출물·필수 명령·`pkg-config` 모듈·FUSE·무선·BT·IPC 잔존물·포트·xattr 지원
-여부를 점검하고 PASS/WARN/FAIL로 요약한다. 동글과 유선 인터페이스명은 `CAAFS_DONGLE` /
+여부를 점검하고 PASS/WARN/FAIL로 요약한다. 2a 절에서 `soffice`/`python3-uno` 도 본다
+(2026-09-08 추가 — 없으면 `.pptx`/`.docx` `auto_close` 만 못 쓰므로 FAIL 이 아니라 WARN 이다). 동글과 유선 인터페이스명은 `CAAFS_DONGLE` /
 `CAAFS_WIRED_IF` 환경변수로 덮어쓸 수 있다.
 
 ## 빌드
@@ -126,9 +130,19 @@ make test-python   # python3 -m unittest discover -s tests -p 'test_*.py' -v
 않는다** — 사람이 상태를 만들고 서브커맨드를 부르는 방식이다. 진행 순서는 `mem/README.md`,
 지표 선택과 판정 기준의 근거는 `plans/PLAN_메모리사용량측정_2026-09-08.md`.
 
+측정 결과는 **`mem/최종_메모리사용량.md` 가 정본**이다(2026-09-11 작성 — 상주 123 MB,
+그중 `soffice` 63 % / 파이썬 34 % / C 컴포넌트 전부 4 MB. 예상 질문 대응까지 들어 있다).
+회차별 원자료 해석은 `mem/결과분석_0910_2141.md`(S1/S2 3회),
+`mem/결과분석_0910_2328.md`(S3 6시간), `mem/결과분석_0911_보조측정.md`(빈 Flask·Nautilus 확장·
+`import uno`)를 본다. 보조 측정은 `mem/probe_uno.sh` / `mem/probe_nautilus.sh` 가 따로 있다
+(2026-09-11 추가 — `mem.sh` 서브커맨드가 아니라 별도 파일이다).
+S3 에서 `bt_detector_dbus.c:343` 의 GVariant 포맷 누수(시간당 60 kB)를 찾아 `&o` 로 고쳤다 —
+**수정 후 6시간 재측정은 아직 안 했다**. 경위는 `트러블슈팅/2026-09-11_bt_detector_메모리누수.md`.
+
 측정 시 주의: **`./test.sh stop` 은 `soffice` 를 정리하지 않는다**(정리 목록에 없음).
 `external_app` 이 띄운 UNO 리스너가 남아 `MemAvailable` 비교를 오염시키므로
-`mem.sh reset` 이 직접 죽인다.
+`mem.sh reset` 이 직접 죽인다. **복귀 확인용 `s1` 은 `./test.sh run` 으로 스택을 다시 띄운 뒤에
+불러야 한다** — 내린 채 부르면 대상이 0~1개로 잡혀 빈 결과가 나온다.
 
 ### QA 체계 (`QA/`)
 
