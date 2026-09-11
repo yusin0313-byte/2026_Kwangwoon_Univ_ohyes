@@ -544,6 +544,23 @@ static void test_cache_hit_and_disabled_results_are_identical(void)
     policy_cache_profile_enabled = 0;
 }
 
+static void test_route_deeper_than_1024_reaches_root_policy(void)
+{
+    set_policy("/", "deep-root|X|X|deny");
+
+    char deep_path[PATH_MAX] = {0};
+    for (int depth = 0; depth < 1100; depth++) {
+        assert(strlen(deep_path) + 2 < sizeof(deep_path));
+        strcat(deep_path, "/a");
+    }
+
+    char action[64] = {0};
+    assert(resolve_policy(deep_path, action, NULL) == POLICY_DENY);
+    assert(strcmp(action, "DENY_ACCESS") == 0);
+    assert(lremovexattr(test_root, "user.cafs.policy") == 0);
+    policy_cache_invalidate("test_remove_root_policy");
+}
+
 static void cleanup(void)
 {
     const char *files[] = {
@@ -633,6 +650,7 @@ int main(void)
     test_successful_rename_invalidates_inherited_route();
     test_external_generation_invalidates_next_access();
     test_cache_hit_and_disabled_results_are_identical();
+    test_route_deeper_than_1024_reaches_root_policy();
 
     assert(unlink(policy_generation_file) == 0);
     cleanup();

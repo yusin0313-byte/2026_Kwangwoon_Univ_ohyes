@@ -135,6 +135,7 @@ RUN_ID="perf_$(date +%Y%m%d_%H%M%S)_$$"
 OUT_DIR="$OUTPUT_ROOT/$RUN_ID"
 RAW_DIR="$OUT_DIR/raw"
 CHART_DIR="$OUT_DIR/charts"
+POLICY_GENERATION_FILE="$OUT_DIR/policy-generation"
 mkdir -p "$RAW_DIR" "$CHART_DIR"
 
 EXEC_LOG="$OUT_DIR/execution.log"
@@ -285,6 +286,28 @@ os.makedirs(os.path.join(data, "scale", "depth"), exist_ok=True)
 PY
 }
 
+publish_policy_generation() {
+    local state="$1" token="$2" temporary_path
+    temporary_path="$(mktemp "${POLICY_GENERATION_FILE}.XXXXXX")"
+    printf '%s:%s\n' "$state" "$token" >"$temporary_path"
+    chmod 0644 "$temporary_path"
+    mv -f "$temporary_path" "$POLICY_GENERATION_FILE"
+}
+
+set_policy_blob() {
+    local path="$1" blob="$2"
+    local token="performance-$$-${RANDOM}-$(date +%s%N)"
+    publish_policy_generation UPDATING "$token"
+    if setfattr -n user.cafs.policy -v "$blob" "$path"; then
+        publish_policy_generation COMMITTED "$token"
+        return 0
+    else
+        local status=$?
+    fi
+    publish_policy_generation ABORTED "$token" || true
+    return "$status"
+}
+
 set_nonmatching_policy() {
     local path="$1" line_count="$2" blob="" i
     for ((i = 1; i <= line_count; i++)); do
@@ -293,7 +316,7 @@ set_nonmatching_policy() {
         blob+="r${i}|X|X|z|X|X|X|X|deny"
         [ "$i" -lt "$line_count" ] && blob+=$'\n'
     done
-    setfattr -n user.cafs.policy -v "$blob" "$path"
+    set_policy_blob "$path" "$blob"
 }
 
 apply_workload_policy() {
@@ -436,7 +459,8 @@ measure_context_to_block() {
     log '공유 메모리 갱신 → FUSE EACCES 지연을 측정합니다.'
     local target_backing="$BACKING_DIR/data/context_transition_target.txt"
     printf 'restricted' > "$target_backing"
-    setfattr -n user.cafs.policy -v 'transition|X|X|AA:BB:CC:DD:EE:FF|X|X|X|X|deny' "$target_backing"
+    set_policy_blob "$target_backing" \
+        'transition|X|X|AA:BB:CC:DD:EE:FF|X|X|X|X|deny'
 
     python3 - "$REPO_ROOT" "$VIEW_DIR/data/context_transition_target.txt" "$TRANSITION_RAW" "$RUNS" <<'PY'
 import argparse
@@ -800,7 +824,7 @@ IPC_CREATED=1
 
 mkdir -p "$BACKING_ROOT" "$BACKING_DIR"
 prepare_fixture
-printf 'COMMITTED:performance-%s\n' "$RUN_ID" >"$OUT_DIR/policy-generation"
+printf 'COMMITTED:performance-%s\n' "$RUN_ID" >"$POLICY_GENERATION_FILE"
 
 log "FUSE daemon 기동: $MOUNT_DIR"
 (
@@ -810,7 +834,7 @@ log "FUSE daemon 기동: $MOUNT_DIR"
         -u CAAFS_READDIR_PROFILE \
         -u CAAFS_POLICY_CACHE_PROFILE \
         -u CAAFS_POLICY_CACHE \
-        CAAFS_POLICY_GENERATION_FILE="$OUT_DIR/policy-generation" \
+        CAAFS_POLICY_GENERATION_FILE="$POLICY_GENERATION_FILE" \
         CAAFS_LOG_FILE="$OUT_DIR/fuse_daemon.log" \
         "$REPO_ROOT/caafs_daemon" "$MOUNT_DIR" -f -s
 ) >>"$EXEC_LOG" 2>&1 &

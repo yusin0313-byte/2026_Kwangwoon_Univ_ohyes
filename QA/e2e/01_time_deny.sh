@@ -4,13 +4,13 @@
 # QA-WHAT:  시간 조건 deny
 # QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
 # QA-RUN:   bash QA/e2e/01_time_deny.sh   (전체는 make qa-e2e)
-# QA-COVERS: D3(시간 범위 파싱) E2(조상 탐색) E7(open 차단) M1(시간 시나리오)
+# QA-COVERS: D3(시간 범위 파싱·분 단위) E2(조상 탐색) E7(open 차단) M1(시간 시나리오)
 #
 # 01 — 시간 조건 deny
 #
 # 검증 항목: D3(시간 범위 파싱) E2(조상 탐색) E7(open 차단) M1(시간 시나리오)
 #
-# 시간은 문맥 주입기로 바꿀 수 없다. get_current_hour() 가 시스템 시각을 읽기 때문이다.
+# 시간은 문맥 주입기로 바꿀 수 없다. get_current_minute() 가 시스템 시각을 읽기 때문이다.
 # 그래서 반대로 **현재 시각을 읽어 그에 맞는 정책을 만들어** 검사한다.
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/qa_lib.sh"
@@ -101,6 +101,38 @@ qa_case "4. 복수 시간 구간 — 두 구간 중 하나가 현재를 포함 �
     qa_info "정책 시작 '${OUTSIDE_START},${INSIDE_START}' 끝 '${OUTSIDE_END},${INSIDE_END}'"
 
     qa_assert_denied "multi.txt"
+fi
+
+# ---------------------------------------------------------------------------
+if qa_should_run 5; then
+qa_case "5. 분 단위 — 같은 시(hour) 안이어도 분이 다르면 안 걸린다"
+
+    # 시 단위 판정이었다면 'H:00|H:00' 은 그냥 'H|H' 로 읽혀 지금도 걸렸을 것이다.
+    # 분까지 보기 때문에 0분이 아닌 지금은 통과해야 한다.
+    CURRENT_MIN="$(date +%-M)"
+
+    if [ "$CURRENT_MIN" -eq 0 ]; then
+        qa_info "지금이 정각(0분)이라 '분이 달라서 안 걸린다'를 만들 수 없어 건너뜀"
+    else
+        qa_mkfile "minute_out.txt" "hello"
+        qa_set_policy "minute_out.txt" \
+            "r_min_out|${CURRENT_HOUR}:00|${CURRENT_HOUR}:00|X|X|X|X|X|deny|false"
+        qa_info "정책 r_min_out|${CURRENT_HOUR}:00|${CURRENT_HOUR}:00|...|deny (지금은 ${CURRENT_MIN}분)"
+
+        qa_assert_readable "minute_out.txt" "hello"
+    fi
+
+    # 지금 분부터 그 시각 끝까지 → 차단. 59분에는 시가 넘어갈 수 있어 건너뛴다.
+    if [ "$CURRENT_MIN" -ge 58 ]; then
+        qa_info "지금이 ${CURRENT_MIN}분이라 시가 넘어갈 수 있어 '범위 안' 검사를 건너뜀"
+    else
+        qa_mkfile "minute_in.txt" "hello"
+        qa_set_policy "minute_in.txt" \
+            "r_min_in|${CURRENT_HOUR}:${CURRENT_MIN}|${CURRENT_HOUR}:59|X|X|X|X|X|deny|false"
+        qa_info "정책 r_min_in|${CURRENT_HOUR}:${CURRENT_MIN}|${CURRENT_HOUR}:59|...|deny"
+
+        qa_assert_denied "minute_in.txt"
+    fi
 fi
 
 qa_report

@@ -58,7 +58,18 @@ static int send_top20(void)
     memset(&dgram, 0, sizeof(dgram));
     dgram.type = BT;
     dgram.timestamp = time(NULL);
-    memcpy(dgram.data.bt, table, sizeof(BTDevice) * MAX_BT_DEVICE);
+
+    /* 유효 개수만 복사한다. table 에서 장치를 뺄 때(중복 정리·EXPIRE_SEC 만료)
+       마지막 원소를 끌어와 덮고 table_size 만 줄이므로, table[table_size] 이후
+       슬롯에는 옛 데이터가 그대로 남는다. 그걸 같이 실어 보내면 소비자가
+       유효한 장치로 읽는다 — 소비자는 모두 rssi == 0 을 "목록 끝" 으로 보기
+       때문이다(policy_eval.c, api_server.py, context_aggregator.c).
+       위에서 dgram 을 0 으로 초기화했으므로 valid 이후는 rssi == 0 이 되어
+       소비자가 정확히 거기서 멈춘다.
+       MAX_BT_DEVICE 로 한 번 더 자르는 이유: table 은 MAX_DEVICE(256) 칸인데
+       전송 버퍼는 MAX_BT_DEVICE(20) 칸이다. */
+    int valid = table_size < MAX_BT_DEVICE ? table_size : MAX_BT_DEVICE;
+    memcpy(dgram.data.bt, table, sizeof(BTDevice) * valid);
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
         (struct sockaddr *)&addr, sizeof(addr));

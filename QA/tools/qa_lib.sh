@@ -33,6 +33,7 @@ QA_WORK=""                                        # 백업 쪽 작업 디렉터�
 QA_VIEW=""                                        # 마운트 쪽 작업 디렉터리
 QA_ARTIFACTS=""
 QA_DAEMON_PID=""
+QA_POLICY_GENERATION_FILE=""
 
 QA_NAME=""
 QA_TITLE=""
@@ -99,6 +100,7 @@ qa_init() {
     done
 
     QA_ARTIFACTS="$QA_ROOT/QA/.artifacts/$QA_NAME"
+    QA_POLICY_GENERATION_FILE="$QA_ARTIFACTS/policy-generation"
     rm -rf "$QA_ARTIFACTS"
     mkdir -p "$QA_ARTIFACTS"
     qa_title
@@ -165,6 +167,7 @@ qa_setup() {
         cd "$QA_ARTIFACTS" || exit 1
         # env 로 넘긴다 — sudo 는 기본적으로 환경변수를 지운다
         exec "${launcher[@]}" env CAAFS_LOG_FILE="$QA_ARTIFACTS/fuse_log.txt" \
+            CAAFS_POLICY_GENERATION_FILE="$QA_POLICY_GENERATION_FILE" \
             "$QA_ROOT/caafs_daemon" "$QA_MOUNT" -f -s
     ) >"$QA_ARTIFACTS/daemon.log" 2>&1 &
     QA_DAEMON_PID=$!
@@ -267,14 +270,34 @@ qa_mkfile() {
 #   2026-08-14 에 05_folder_hide_rule.sh 가 이걸로 3건 실패했다.
 #   조건을 안 쓸 거면 4필드(`r1|X|X|deny`)로 줄이거나, 옵션이 필요하면
 #   9/10필드를 다 쓴다. 애매하면 10필드로 쓰는 게 항상 안전하다.
+qa_publish_policy_generation() {
+    local state="$1" token="$2" temporary_path
+    temporary_path="$(mktemp "${QA_POLICY_GENERATION_FILE}.XXXXXX")" || return 1
+    if ! printf '%s:%s\n' "$state" "$token" >"$temporary_path" ||
+            ! chmod 0644 "$temporary_path" ||
+            ! mv -f "$temporary_path" "$QA_POLICY_GENERATION_FILE"; then
+        rm -f "$temporary_path"
+        return 1
+    fi
+}
+
 qa_set_policy() {
     local relative_path="$1"; shift
-    local blob=""
+    local blob="" token status
     for line in "$@"; do
         blob="${blob}${line}"$'\n'
     done
     blob="${blob%$'\n'}"
-    setfattr -n user.cafs.policy -v "$blob" "$QA_WORK/$relative_path"
+    token="qa-$$-${RANDOM}-$(date +%s%N)"
+    qa_publish_policy_generation UPDATING "$token" || return 1
+    if setfattr -n user.cafs.policy -v "$blob" "$QA_WORK/$relative_path"; then
+        qa_publish_policy_generation COMMITTED "$token"
+        return $?
+    else
+        status=$?
+    fi
+    qa_publish_policy_generation ABORTED "$token" || true
+    return "$status"
 }
 
 qa_backing_path() { printf '%s/%s' "$QA_WORK" "$1"; }

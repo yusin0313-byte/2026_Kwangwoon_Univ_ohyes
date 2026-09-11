@@ -1,7 +1,7 @@
 import ctypes
 import mmap
 import os
-import tempfile
+import sys
 import threading
 import time
 from datetime import datetime
@@ -9,6 +9,18 @@ from datetime import datetime
 import posix_ipc
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+
+try:
+    from src.policy_generation import (
+        begin_policy_cache_update,
+        finish_policy_cache_update,
+    )
+except ModuleNotFoundError:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from policy_generation import (  # type: ignore[no-redef]
+        begin_policy_cache_update,
+        finish_policy_cache_update,
+    )
 
 
 # --- C header-compatible constants ---
@@ -30,61 +42,12 @@ FILE_BROWSER_ROOT_ENV = "CAAFS_FILE_ROOT"
 DEFAULT_FILE_BROWSER_ROOT = "/tmp/fuse_mount"
 POLICY_BACKING_ROOT_ENV = "CAAFS_POLICY_BACKING_ROOT"
 DEFAULT_POLICY_BACKING_ROOT = "/tmp/fuse_root"
-POLICY_GENERATION_FILE_ENV = "CAAFS_POLICY_GENERATION_FILE"
-DEFAULT_POLICY_GENERATION_FILE = "/tmp/caafs-policy-generation"
 VALID_ACTIONS = {"deny", "read_only", "auto_run", "show"}
 # Actions that participate in the allow/deny priority preview below. auto_run is a
 # separate concern (it launches something, it doesn't gate access) so it never wins
 # or loses against these.
 ALLOW_DENY_ACTIONS = {"deny", "read_only", "show"}
 POLICY_WRITE_LOCK = threading.Lock()
-
-
-def get_policy_generation_file():
-    return os.path.abspath(os.path.expanduser(os.environ.get(
-        POLICY_GENERATION_FILE_ENV, DEFAULT_POLICY_GENERATION_FILE
-    )))
-
-
-def _publish_policy_generation(state, token):
-    """Atomically publish cache coherency state for the FUSE daemon.
-
-    UPDATING makes the daemon bypass persistent entries.  COMMITTED/ABORTED
-    changes the token once more so any observation made during the write is
-    invalidated before caching resumes.
-    """
-    if os.name == "nt":
-        return
-
-    target = get_policy_generation_file()
-    directory = os.path.dirname(target) or "."
-    fd, temporary_path = tempfile.mkstemp(prefix=".caafs-policy-generation-",
-                                          dir=directory)
-    try:
-        payload = f"{state}:{token}\n".encode("ascii")
-        with os.fdopen(fd, "wb") as generation_file:
-            generation_file.write(payload)
-            generation_file.flush()
-            os.fsync(generation_file.fileno())
-        os.chmod(temporary_path, 0o644)
-        os.replace(temporary_path, target)
-    except Exception:
-        try:
-            os.unlink(temporary_path)
-        except OSError:
-            pass
-        raise
-
-
-def begin_policy_cache_update():
-    token = f"{time.time_ns()}-{os.getpid()}-{threading.get_ident()}"
-    _publish_policy_generation("UPDATING", token)
-    return token
-
-
-def finish_policy_cache_update(token, committed):
-    _publish_policy_generation("COMMITTED" if committed else "ABORTED", token)
-
 IGNORE_KEYWORDS = [
     "/usr/lib/systemd",
     "/usr/sbin",
@@ -457,7 +420,7 @@ def create_app():
                     "is_scan_root": is_scan_root,
                     "policy_state": "direct",
                     "raw_policy": raw_policy,
-                    "parse_error": "Expected 4, 6, 7, 8, 9, or 10 policy fields."
+                    "parse_error": "Expected a supported 4-11 field policy format."
                 })
                 return True
 
@@ -502,8 +465,9 @@ def create_app():
                     policyless_entries.append((logical_entry_path, entry_name, "file"))
 
         context = get_current_context()
+        now = datetime.now()
         if "error" not in context:
-            annotate_priority_preview(policies, context, datetime.now().hour)
+            annotate_priority_preview(policies, context, now.hour, now.minute, now.isoweekday())
 
         scan_root_effective_policy = None
         for policy in policies:
@@ -526,7 +490,9 @@ def create_app():
             inheritance = resolve_inherited_policy_preview(
                 storage_target,
                 context if "error" not in context else None,
-                datetime.now().hour,
+                now.hour,
+                now.minute,
+                now.isoweekday(),
             )
             inherited = inheritance["source"] is not None
             policies.append({
@@ -557,6 +523,8 @@ def create_app():
         payload.setdefault("process", "X")
         payload.setdefault("network", "X")
         payload.setdefault("device", "X")
+        payload.setdefault("weekdays", "X")
+        payload.setdefault("mode", "match")
         required_fields = ["target_file", "policy_root", "rule_id", "start", "end", "wifi", "bt", "process", "network", "device", "action"]
         missing_fields = [field for field in required_fields if field not in payload]
         if missing_fields:
@@ -600,6 +568,25 @@ def create_app():
         rule_id = str(payload["rule_id"]).strip()
         if not rule_id:
             return jsonify({"error": "invalid_rule_id", "message": "Rule ID must not be empty."}), 400
+
+        try:
+            payload["weekdays"] = normalize_weekdays(payload.get("weekdays"))
+            validate_time_ranges(payload["start"], payload["end"])
+        except ValueError as e:
+            return jsonify({"error": "invalid_schedule", "message": str(e)}), 400
+
+        try:
+            for field in CONTEXT_CONDITION_FIELDS:
+                payload[field] = normalize_context_condition(payload.get(field))
+            payload["mode"] = normalize_policy_mode(payload.get("mode"))
+        except ValueError as e:
+            return jsonify({"error": "invalid_policy_condition", "message": str(e)}), 400
+
+        if payload["mode"] == "mismatch" and not policy_has_configured_condition(payload):
+            return jsonify({
+                "error": "invalid_policy_condition",
+                "message": "At least one time, weekday, or context condition is required for mismatch mode."
+            }), 400
 
         policy_string = format_policy_string(payload)
         with POLICY_WRITE_LOCK:
@@ -977,6 +964,14 @@ def parse_policy_string(policy_string):
     parts = policy_string.split("|")
     option_enabled = False
     network = device = "X"
+    weekdays = "X"
+    mode = "match"
+    if parts and parts[-1].strip().startswith("mode:"):
+        try:
+            mode = normalize_policy_mode(parts[-1].strip()[5:])
+        except ValueError:
+            return None
+        parts = parts[:-1]
     if len(parts) == 4:
         rule_id, start, end, action = parts
         wifi = bt = process = "X"
@@ -996,7 +991,15 @@ def parse_policy_string(policy_string):
     elif len(parts) == 9:
         rule_id, start, end, wifi, bt, process, network, device, action = parts
     elif len(parts) == 10:
-        rule_id, start, end, wifi, bt, process, network, device, action, option = parts
+        rule_id, start, end, wifi, bt, process, network, device, action, trailing = parts
+        if trailing.strip().lower() in ("true", "false"):
+            option_enabled = trailing.strip().lower() == "true"
+        else:
+            weekdays = trailing
+    elif len(parts) == 11:
+        rule_id, start, end, wifi, bt, process, network, device, action, option, weekdays = parts
+        if option.strip().lower() not in ("true", "false"):
+            return None
         option_enabled = option.strip().lower() == "true"
     else:
         return None
@@ -1005,8 +1008,17 @@ def parse_policy_string(policy_string):
         value.strip()
         for value in (rule_id, start, end, wifi, bt, process, network, device, action)
     )
+    try:
+        weekdays = normalize_weekdays(weekdays)
+        validate_time_ranges(start, end, allow_legacy=True)
+        wifi, bt, process, network, device = (
+            normalize_context_condition(value)
+            for value in (wifi, bt, process, network, device)
+        )
+    except ValueError:
+        return None
     action = "deny" if raw_action == "hide" else raw_action
-    return {
+    parsed_policy = {
         "rule_id": rule_id,
         "start": start,
         "end": end,
@@ -1015,21 +1027,31 @@ def parse_policy_string(policy_string):
         "process": process,
         "network": network,
         "device": device,
+        "weekdays": weekdays,
+        "mode": mode,
         "action": action,
         "hide": raw_action == "hide" or (action == "deny" and option_enabled),
         "auto_close": action.strip() == "auto_run" and option_enabled
     }
+    if mode == "mismatch" and not policy_has_configured_condition(parsed_policy):
+        return None
+    return parsed_policy
 
 
 def format_policy_string(payload):
     fields = [
         normalize_policy_value(payload[field])
+        if field not in CONTEXT_CONDITION_FIELDS else normalize_context_condition(payload[field])
         for field in ["rule_id", "start", "end", "wifi", "bt", "process", "network", "device", "action"]
     ]
     if fields[-1] == "deny":
         fields.append("true" if payload.get("hide") is True else "false")
     elif fields[-1] == "auto_run":
         fields.append("true" if payload.get("auto_close") is True else "false")
+    weekdays = normalize_weekdays(payload.get("weekdays"))
+    if weekdays != "X":
+        fields.append(weekdays)
+    fields.append(f"mode:{normalize_policy_mode(payload.get('mode'))}")
     return "|".join(fields)
 
 
@@ -1057,6 +1079,85 @@ def normalize_policy_value(value):
     return text_value if text_value else "X"
 
 
+CONTEXT_CONDITION_FIELDS = ("wifi", "bt", "process", "network", "device")
+
+
+def normalize_policy_mode(value):
+    mode = str(value or "match").strip().lower()
+    if mode not in ("match", "mismatch"):
+        raise ValueError("Policy mode must be match or mismatch.")
+    return mode
+
+
+def policy_has_configured_condition(policy):
+    """Return whether the policy has a real schedule or context predicate."""
+    try:
+        weekdays = normalize_weekdays(policy.get("weekdays"))
+        schedule_restricted = (
+            normalize_policy_value(policy.get("start")) != "X" or
+            normalize_policy_value(policy.get("end")) != "X" or
+            weekdays != "X"
+        )
+        if schedule_restricted:
+            return True
+        return any(parse_context_condition(policy.get(field)) not in ([], None)
+                   for field in CONTEXT_CONDITION_FIELDS)
+    except ValueError:
+        return False
+
+
+def normalize_context_condition(value):
+    """Validate and normalize a positive CSV (A,B) or X."""
+    if isinstance(value, list):
+        if not value:
+            return "X"
+        text_value = ",".join(str(item) for item in value)
+    else:
+        text_value = str(value).strip() if value is not None else ""
+    if text_value.upper() == "X":
+        return "X"
+    if not text_value:
+        raise ValueError("Context conditions must be X or A,B with no empty values.")
+
+    values = [item.strip() for item in text_value.split(",")]
+    if (any(not item for item in values) or any("!" in item for item in values) or
+            any(item.upper() == "X" for item in values)):
+        raise ValueError("Context conditions must be X or A,B with no empty or mixed values.")
+    return ",".join(values)
+
+
+def parse_context_condition(raw_value):
+    """Return CSV values, or None for a malformed stored xattr field."""
+    try:
+        normalized = normalize_context_condition(raw_value)
+    except ValueError:
+        return None
+    if normalized == "X":
+        return []
+    return normalized.split(",")
+
+
+def normalize_weekdays(value):
+    """Return ISO weekday CSV (Monday=1 ... Sunday=7), or X when unrestricted."""
+    if value is None or value == "":
+        return "X"
+    raw_value = ",".join(str(item) for item in value) if isinstance(value, list) else str(value)
+    raw_value = raw_value.strip()
+    if raw_value.upper() == "X":
+        return "X"
+    raw_values = raw_value.split(",")
+    days = []
+    for raw_value in raw_values:
+        text = str(raw_value).strip()
+        if not text.isdigit() or not 1 <= int(text) <= 7:
+            raise ValueError("Weekdays must be a CSV of ISO values 1 through 7.")
+        day = int(text)
+        if day not in days:
+            days.append(day)
+    normalized = ",".join(str(day) for day in sorted(days)) if days else "X"
+    return normalized
+
+
 # ============================================================================
 # Priority preview (UI display only)
 #
@@ -1081,49 +1182,121 @@ def _values_match(condition_values, available_values):
     return bool(set(condition_values) & set(available_values))
 
 
-def _time_matches(start_raw, end_raw, current_hour):
+def _context_condition_matches(raw_value, available_values):
+    values = parse_context_condition(raw_value)
+    if values is None:
+        return False
+    if not values:
+        return True
+    return bool(set(values) & set(available_values))
+
+
+def _parse_time_token(raw_value, is_end, allow_legacy=True):
+    text = str(raw_value).strip()
+    if allow_legacy and text.isdigit():
+        hour = int(text)
+        return hour * 60 + (59 if is_end else 0) if 0 <= hour <= 23 else None
+    parts = text.split(":")
+    if len(parts) != 2 or not all(part.isdigit() and len(part) == 2 for part in parts):
+        return None
+    hour, minute = (int(part) for part in parts)
+    return hour * 60 + minute if 0 <= hour <= 23 and minute in (0, 30) else None
+
+
+def validate_time_ranges(start_raw, end_raw, allow_legacy=False):
+    starts = _condition_values(start_raw)
+    ends = _condition_values(end_raw)
+    if starts is None and ends is None:
+        return
+    if starts is None or ends is None or len(starts) != len(ends):
+        raise ValueError("Start and end times must be paired.")
+    if any(_parse_time_token(start, False, allow_legacy=allow_legacy) is None or
+           _parse_time_token(end, True, allow_legacy=allow_legacy) is None
+           for start, end in zip(starts, ends)):
+        raise ValueError("Times must use HH:MM with minutes 00 or 30.")
+
+
+def _time_matches(start_raw, end_raw, current_minute):
     starts = _condition_values(start_raw)
     ends = _condition_values(end_raw)
     if starts is None:
-        return True
+        return ends is None
     if ends is None:
+        return False
+    if len(starts) != len(ends):
         return False
 
     for start_text, end_text in zip(starts, ends):
-        if not (start_text.isdigit() and end_text.isdigit()):
-            continue
-        start, end = int(start_text), int(end_text)
+        start = _parse_time_token(start_text, False)
+        end = _parse_time_token(end_text, True)
+        if start is None or end is None:
+            return False
+        now = current_minute
         if start <= end:
-            if start <= current_hour <= end:
+            if start <= now <= end:
                 return True
         else:
-            if current_hour >= start or current_hour <= end:
+            if now >= start or now <= end:
                 return True
     return False
 
 
-def policy_matches_now(policy, context, current_hour):
-    if not _time_matches(policy.get("start"), policy.get("end"), current_hour):
+def _schedule_matches(policy, current_hour, current_minute=0, iso_weekday=None):
+    iso_weekday = datetime.now().isoweekday() if iso_weekday is None else iso_weekday
+    try:
+        normalized_weekdays = normalize_weekdays(policy.get("weekdays"))
+    except ValueError:
+        return False
+    weekday_set = None if normalized_weekdays == "X" else {int(value) for value in normalized_weekdays.split(",")}
+
+    starts = _condition_values(policy.get("start"))
+    ends = _condition_values(policy.get("end"))
+    if starts is None:
+        if ends is not None:
+            return False
+        if weekday_set is None:
+            return True
+        return iso_weekday in weekday_set
+    if ends is None:
+        return False
+    if len(starts) != len(ends):
         return False
 
+    now = current_hour * 60 + current_minute
+    schedule_matches = False
+    for start_text, end_text in zip(starts, ends):
+        start = _parse_time_token(start_text, False)
+        end = _parse_time_token(end_text, True)
+        if start is None or end is None:
+            return False
+        anchor_weekday = iso_weekday
+        if start <= end:
+            matches = start <= now <= end
+        elif now >= start:
+            matches = True
+        elif now <= end:
+            matches = True
+            anchor_weekday = 7 if iso_weekday == 1 else iso_weekday - 1
+        else:
+            matches = False
+        if matches and (weekday_set is None or anchor_weekday in weekday_set):
+            schedule_matches = True
+            break
+    return schedule_matches
+
+
+def policy_matches_now(policy, context, current_hour, current_minute=0, iso_weekday=None):
     wifi_values = [item.get("bssid", "") for item in context.get("wifi", [])]
     connected_wifi = context.get("connected_wifi") or {}
     if connected_wifi.get("bssid"):
         wifi_values.append(connected_wifi["bssid"])
-    if not _values_match(_condition_values(policy.get("wifi")), wifi_values):
-        return False
-
     bt_values = [item.get("mac", "") for item in context.get("bt", [])]
-    bt_values.extend(item.get("mac", "") for item in context.get("connected_bt", []))
-    if not _values_match(_condition_values(policy.get("bt")), bt_values):
-        return False
+    # 연결된 BT 는 여기 섞지 않는다 — network 의 connected_bt: 조건이 따로 본다.
 
     process_values = [
         item.get("path", "")
         for item in context.get("all_processes", context.get("process", []))
     ]
-    if not _values_match(_condition_values(policy.get("process")), process_values):
-        return False
 
     network_values = []
     gateway = context.get("gateway") or {}
@@ -1134,8 +1307,9 @@ def policy_matches_now(policy, context, current_hour):
     network_values.append(f"vpn:{'on' if gateway.get('tun0') else 'off'}")
     if connected_wifi.get("bssid"):
         network_values.append(f"connected_wifi:{connected_wifi['bssid']}")
-    if not _values_match(_condition_values(policy.get("network")), network_values):
-        return False
+    for item in context.get("connected_bt", []):
+        if item.get("mac"):
+            network_values.append(f"connected_bt:{item['mac']}")
 
     device_values = [
         "device:{subsystem}:{model}:{serial}:{name}".format(
@@ -1146,10 +1320,21 @@ def policy_matches_now(policy, context, current_hour):
         )
         for item in context.get("devices", [])
     ]
-    if not _values_match(_condition_values(policy.get("device")), device_values):
+    all_conditions_match = all((
+        _schedule_matches(policy, current_hour, current_minute, iso_weekday),
+        _context_condition_matches(policy.get("wifi"), wifi_values),
+        _context_condition_matches(policy.get("bt"), bt_values),
+        _context_condition_matches(policy.get("process"), process_values),
+        _context_condition_matches(policy.get("network"), network_values),
+        _context_condition_matches(policy.get("device"), device_values),
+    ))
+    try:
+        mode = normalize_policy_mode(policy.get("mode"))
+    except ValueError:
         return False
-
-    return True
+    if mode == "mismatch":
+        return policy_has_configured_condition(policy) and not all_conditions_match
+    return all_conditions_match
 
 
 def _policy_severity(policy):
@@ -1167,7 +1352,8 @@ def _policy_severity(policy):
     return 0
 
 
-def resolve_inherited_policy_preview(storage_target, context, current_hour):
+def resolve_inherited_policy_preview(storage_target, context, current_hour,
+                                     current_minute=0, iso_weekday=None):
     """Mirror FUSE's nearest *matching* ancestor rule for display metadata.
 
     Every ancestor carrying an xattr remains a candidate.  A nearer conditional
@@ -1193,7 +1379,9 @@ def resolve_inherited_policy_preview(storage_target, context, current_hour):
             if context is not None:
                 matching = [
                     policy for policy in candidate_policies
-                    if policy_matches_now(policy, context, current_hour)
+                    if policy_matches_now(
+                        policy, context, current_hour, current_minute, iso_weekday
+                    )
                 ]
                 if matching:
                     winner = max(matching, key=_policy_severity)
@@ -1220,7 +1408,7 @@ def resolve_inherited_policy_preview(storage_target, context, current_hour):
     }
 
 
-def annotate_priority_preview(rows, context, current_hour):
+def annotate_priority_preview(rows, context, current_hour, current_minute=0, iso_weekday=None):
     """Mark each row as matching-now / winning-now among same-target rows.
 
     Cross-target precedence (a file's own rule beating its parent folder's rule)
@@ -1232,7 +1420,9 @@ def annotate_priority_preview(rows, context, current_hour):
     by_target = {}
     for row in rows:
         row["context_match_now"] = (
-            False if "parse_error" in row else policy_matches_now(row, context, current_hour)
+            False if "parse_error" in row else policy_matches_now(
+                row, context, current_hour, current_minute, iso_weekday
+            )
         )
         row["effective_now"] = False
         row["overridden_by"] = None

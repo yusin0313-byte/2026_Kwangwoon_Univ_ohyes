@@ -1,3 +1,4 @@
+/* Keep POSIX localtime_r() while retaining glibc's usleep()/dirent extensions. */
 #define FUSE_USE_VERSION 31
 
 /* copy_file_range(2) 선언을 얻으려면 헤더보다 먼저 있어야 한다. */
@@ -210,12 +211,8 @@ static void write_log(const char *fmt, ...)
     }
 
     time_t now = time(NULL);
-    struct tm *tm_info = NULL;
-
-    if (now != (time_t)-1) {
-        tm_info = localtime(&now);
-    }
-
+    struct tm tm_snapshot;
+    struct tm *tm_info = now == (time_t)-1 ? NULL : localtime_r(&now, &tm_snapshot);
     pid_t pid = getpid();
 
     if (tm_info != NULL) {
@@ -449,7 +446,7 @@ static void *ctx_watch(void *arg)
 
 /*=========================== 시간 처리 =================================*/
 
-static int get_current_hour(void)
+static int get_current_time(int *hour, int *minute, int *iso_weekday)
 {
     time_t now = time(NULL);
 
@@ -458,14 +455,16 @@ static int get_current_hour(void)
         return -1;
     }
 
-    struct tm *tm_info = localtime(&now);
-
+    struct tm tm_snapshot;
+    struct tm *tm_info = localtime_r(&now, &tm_snapshot);
     if (tm_info == NULL) {
-        write_log("[ERROR] localtime() failed");
+        write_log("[ERROR] localtime_r() failed");
         return -1;
     }
-
-    return tm_info->tm_hour;
+    *hour = tm_info->tm_hour;
+    *minute = tm_info->tm_min;
+    *iso_weekday = tm_info->tm_wday == 0 ? 7 : tm_info->tm_wday;
+    return 0;
 }
 
 static char *trim_spaces(char *value)
@@ -551,8 +550,10 @@ struct policy_eval_context {
     Context context_snapshot;
     const Context *context;
     int current_hour;
+    int current_minute;
+    int iso_weekday;
     bool snapshot_attempted;
-    bool hour_attempted;
+    bool time_attempted;
     struct readdir_profile *profile;
 };
 
@@ -561,6 +562,8 @@ static void policy_eval_context_reset(struct policy_eval_context *eval_context,
 {
     memset(eval_context, 0, sizeof(*eval_context));
     eval_context->current_hour = -1;
+    eval_context->current_minute = -1;
+    eval_context->iso_weekday = -1;
     eval_context->profile = profile;
 }
 
@@ -580,18 +583,26 @@ static const Context *policy_eval_context_snapshot(
     return eval_context->context;
 }
 
-static int policy_eval_context_hour(struct policy_eval_context *eval_context)
+static int policy_eval_context_time(struct policy_eval_context *eval_context,
+                                    int *hour, int *minute, int *iso_weekday)
 {
     if (eval_context == NULL) {
-        return get_current_hour();
+        return get_current_time(hour, minute, iso_weekday);
     }
 
-    if (!eval_context->hour_attempted) {
-        eval_context->hour_attempted = true;
-        eval_context->current_hour = get_current_hour();
+    if (!eval_context->time_attempted) {
+        eval_context->time_attempted = true;
+        get_current_time(&eval_context->current_hour,
+                         &eval_context->current_minute,
+                         &eval_context->iso_weekday);
     }
 
-    return eval_context->current_hour;
+    *hour = eval_context->current_hour;
+    *minute = eval_context->current_minute;
+    *iso_weekday = eval_context->iso_weekday;
+    return eval_context->current_hour >= 0 &&
+           eval_context->current_minute >= 0 &&
+           eval_context->iso_weekday >= 1 ? 0 : -1;
 }
 
 /*===========================================================================
@@ -607,7 +618,9 @@ static int policy_eval_context_hour(struct policy_eval_context *eval_context)
 #define POLICY_CACHE_MEMORY_LIMIT (4U * 1024U * 1024U)
 #define POLICY_CACHE_MAX_BLOB (256U * 1024U)
 #define POLICY_CACHE_MAX_PARSED_RULES 64
-#define POLICY_ROUTE_MAX_DEPTH 1024
+/* A valid FUSE path is shorter than PATH_MAX, so PATH_MAX iterations cover
+ * even the degenerate one-character-component case. */
+#define POLICY_ROUTE_MAX_DEPTH PATH_MAX
 
 struct cached_policy_data {
     size_t refs;
@@ -984,8 +997,12 @@ static struct cached_policy_data *cached_policy_data_build(
         }
         if (policy_parse_line(line, &data->rules[index]) != 0) {
             free(scratch);
-            cached_policy_data_free(data);
-            return NULL;
+            /* Preserve the legacy evaluator's handling of malformed or
+             * oversized lines: cache only the immutable raw blob and parse it
+             * again on each access instead of changing the policy result. */
+            data->parsed = false;
+            *cacheable = raw_size <= POLICY_CACHE_MAX_BLOB;
+            return data;
         }
         index++;
         policy_cache_count(&policy_cache_counters.parsed_lines);
@@ -1268,6 +1285,7 @@ static bool policy_route_acquire(const char *path, unsigned long generation,
     policy_cache_count(&policy_cache_counters.route_misses);
     char current_path[PATH_MAX];
     snprintf(current_path, sizeof(current_path), "%s", path);
+    bool reached_root = false;
 
     for (int depth = 0; depth < POLICY_ROUTE_MAX_DEPTH; depth++) {
         if (eval_context != NULL && eval_context->profile != NULL) {
@@ -1292,6 +1310,7 @@ static bool policy_route_acquire(const char *path, unsigned long generation,
         }
 
         if (strcmp(current_path, "/") == 0) {
+            reached_root = true;
             break;
         }
         char *last_slash = strrchr(current_path, '/');
@@ -1305,6 +1324,15 @@ static bool policy_route_acquire(const char *path, unsigned long generation,
         }
     }
 
+    if (!reached_root) {
+        /* Never cache or authorize from a partial ancestor route. */
+        route->error = true;
+        route->error_path_length = (uint16_t)strlen(current_path);
+        route->error_depth = UINT16_MAX;
+        write_log("[POLICY_ROUTE] root was not reached path=%s", path);
+        return false;
+    }
+
     if (use_cache) {
         policy_route_cache_insert(path, hash, generation, route);
     }
@@ -1316,12 +1344,10 @@ static bool policy_route_acquire(const char *path, unsigned long generation,
  * 같은 노드에 여러 정책이 존재하면 우선순위가 높은 정책을 반환한다.
  * eval_context 가 있으면 같은 readdir 의 snapshot·시간·계측기를 공유한다.
  */
-static int evaluate_policy_node_with_context(
-    const char *path, char *out_action, struct policy_eval_context *eval_context)
+static int evaluate_policy_node_cached(
+    const char *path, char *out_action, struct policy_eval_context *eval_context,
+    unsigned long generation, bool use_cache)
 {
-    bool use_cache = policy_cache_sync_external_generation();
-    unsigned long generation =
-        atomic_load_explicit(&policy_generation, memory_order_acquire);
     struct cached_policy_data *data = NULL;
     int node_state = policy_node_data_acquire(path, generation, use_cache,
                                               eval_context, &data);
@@ -1334,14 +1360,18 @@ static int evaluate_policy_node_with_context(
     }
 
     /* 시간을 못 읽어도 계속 간다. 시간 조건이 없는 줄은 그대로 평가된다. */
-    int current_hour = policy_eval_context_hour(eval_context);
+    int current_hour = -1;
+    int current_minute = -1;
+    int iso_weekday = -1;
 
-    if (current_hour < 0) {
+    if (policy_eval_context_time(eval_context, &current_hour, &current_minute,
+                                 &iso_weekday) != 0) {
         write_log("[POLICY_NODE] time lookup failed path=%s", path);
     }
 
-    write_policy_trace("[POLICY_NODE] path=%s hour=%d raw_xattr=%s",
-                       path, current_hour, data->raw);
+    write_policy_trace("[POLICY_NODE] path=%s time=%02d:%02d weekday=%d "
+                       "raw_xattr=%s", path, current_hour, current_minute,
+                       iso_weekday, data->raw);
 
     /* 문맥은 노드당 한 번만 뜬다. readdir 은 eval_context 로 항목 전체에 재사용한다. */
     Context local_context_snapshot;
@@ -1372,12 +1402,9 @@ static int evaluate_policy_node_with_context(
             char local_action[64];
             memset(local_action, 0, sizeof(local_action));
 
-            int status = policy_eval_parsed_line(&data->rules[i],
-                                                 current_hour,
-                                                 context,
-                                                 local_action,
-                                                 sizeof(local_action));
-
+            int status = policy_eval_parsed_line_at(
+                &data->rules[i], current_hour, current_minute, iso_weekday,
+                context, local_action, sizeof(local_action));
             int rank = policy_severity(status);
 
             if (status != POLICY_ALLOW &&
@@ -1410,8 +1437,9 @@ static int evaluate_policy_node_with_context(
                 eval_context->profile->policy_lines++;
             }
             char local_action[64] = {0};
-            int status = policy_eval_line(line, current_hour, context,
-                                          local_action, sizeof(local_action));
+            int status = policy_eval_line_at(line, current_hour, current_minute,
+                                             iso_weekday, context, local_action,
+                                             sizeof(local_action));
             int rank = policy_severity(status);
             if (status != POLICY_ALLOW && rank > best_rank) {
                 best_status = status;
@@ -1441,7 +1469,26 @@ static int evaluate_policy_node_with_context(
 
 static int evaluate_policy_node(const char *path, char *out_action)
 {
-    return evaluate_policy_node_with_context(path, out_action, NULL);
+    for (;;) {
+        bool use_cache = policy_cache_sync_external_generation();
+        unsigned long start_policy_generation =
+            atomic_load_explicit(&policy_generation, memory_order_acquire);
+        unsigned long start_context_generation =
+            atomic_load_explicit(&ctx_generation, memory_order_acquire);
+        struct policy_eval_context eval_context;
+        policy_eval_context_reset(&eval_context, NULL);
+
+        int status = evaluate_policy_node_cached(
+            path, out_action, &eval_context, start_policy_generation, use_cache);
+
+        policy_cache_sync_external_generation();
+        if (start_policy_generation ==
+                atomic_load_explicit(&policy_generation, memory_order_acquire) &&
+            start_context_generation ==
+                atomic_load_explicit(&ctx_generation, memory_order_acquire)) {
+            return status;
+        }
+    }
 }
 
 /*
@@ -1455,6 +1502,10 @@ static int resolve_policy_with_context(const char *path,
 {
     if (path == NULL || path[0] != '/') {
         return POLICY_ALLOW;
+    }
+    if (strlen(path) >= PATH_MAX) {
+        snprintf(out_action, 64, "%s", "DENY_ACCESS");
+        return POLICY_DENY;
     }
 
     if (matched_at_self != NULL) {
@@ -1495,9 +1546,9 @@ static int resolve_policy_with_context(const char *path,
             current_path[path_length] = '\0';
 
             char local_action[64] = {0};
-            int status = evaluate_policy_node_with_context(current_path,
-                                                           local_action,
-                                                           active_context);
+            int status = evaluate_policy_node_cached(
+                current_path, local_action, active_context,
+                start_policy_generation, use_cache);
             if (status != POLICY_ALLOW) {
                 final_status = status;
                 final_depth = route.depths[i];
@@ -1936,7 +1987,7 @@ static int caf_readdir(const char *path,
     policy_eval_context_reset(&eval_context, profile_ptr);
 
     unsigned long cached_generation = ctx_generation;
-    policy_cache_sync_external_generation();
+    bool cached_policy_cache_ready = policy_cache_sync_external_generation();
     unsigned long cached_policy_generation =
         atomic_load_explicit(&policy_generation, memory_order_acquire);
     bool parent_policy_cached = false;
@@ -1997,14 +2048,17 @@ static int caf_readdir(const char *path,
            버리고 현재 항목을 처음부터 다시 판단한다. */
         for (;;) {
             unsigned long observed_generation = ctx_generation;
-            policy_cache_sync_external_generation();
+            bool observed_policy_cache_ready =
+                policy_cache_sync_external_generation();
             unsigned long observed_policy_generation =
                 atomic_load_explicit(&policy_generation, memory_order_acquire);
 
             if (observed_generation != cached_generation ||
-                observed_policy_generation != cached_policy_generation) {
+                observed_policy_generation != cached_policy_generation ||
+                observed_policy_cache_ready != cached_policy_cache_ready) {
                 cached_generation = observed_generation;
                 cached_policy_generation = observed_policy_generation;
+                cached_policy_cache_ready = observed_policy_cache_ready;
                 parent_policy_cached = false;
                 memset(parent_action, 0, sizeof(parent_action));
                 policy_eval_context_reset(&eval_context, profile_ptr);
@@ -2016,11 +2070,19 @@ static int caf_readdir(const char *path,
 
             /* 시간 조건도 부모 정책 결과에 영향을 준다. 이미 시간 의존 정책을 한 번
                평가했다면 시간 경계에서 부모 캐시만 즉시 다시 계산한다. */
-            if (eval_context.hour_attempted) {
-                int observed_hour = get_current_hour();
+            if (eval_context.time_attempted) {
+                int observed_hour = -1;
+                int observed_minute = -1;
+                int observed_weekday = -1;
+                get_current_time(&observed_hour, &observed_minute,
+                                 &observed_weekday);
 
-                if (observed_hour != eval_context.current_hour) {
+                if (observed_hour != eval_context.current_hour ||
+                    observed_minute != eval_context.current_minute ||
+                    observed_weekday != eval_context.iso_weekday) {
                     eval_context.current_hour = observed_hour;
+                    eval_context.current_minute = observed_minute;
+                    eval_context.iso_weekday = observed_weekday;
                     parent_policy_cached = false;
                     memset(parent_action, 0, sizeof(parent_action));
                 }
@@ -2035,9 +2097,9 @@ static int caf_readdir(const char *path,
             if (profile_ptr != NULL) {
                 before_child = *profile_ptr;
             }
-            status = evaluate_policy_node_with_context(childpath,
-                                                       action,
-                                                       &eval_context);
+            status = evaluate_policy_node_cached(
+                childpath, action, &eval_context, cached_policy_generation,
+                cached_policy_cache_ready);
 
             if (profile_ptr != NULL) {
                 profile_ptr->legacy_xattr_size_lookups +=
@@ -2051,6 +2113,7 @@ static int caf_readdir(const char *path,
                     profile_ptr->xattr_value_reads - before_child.xattr_value_reads;
             }
 
+            policy_cache_sync_external_generation();
             if (ctx_generation != cached_generation ||
                 atomic_load_explicit(&policy_generation, memory_order_acquire) !=
                     cached_policy_generation) {
@@ -2092,6 +2155,7 @@ static int caf_readdir(const char *path,
                     profile_ptr->legacy_parent_resolve_nodes += cached_parent_resolve_nodes;
                 }
 
+                policy_cache_sync_external_generation();
                 if (ctx_generation != cached_generation ||
                     atomic_load_explicit(&policy_generation, memory_order_acquire) !=
                         cached_policy_generation) {
@@ -2465,6 +2529,8 @@ static int read_policy_status(const char *path)
     static __thread unsigned long cached_generation = 0;
     static __thread unsigned long cached_policy_generation = 0;
     static __thread int cached_hour = -1;
+    static __thread int cached_minute = -1;
+    static __thread int cached_weekday = -1;
     static __thread char cached_path[PATH_MAX] = {0};
     static __thread int cached_status = POLICY_ALLOW;
 
@@ -2472,11 +2538,15 @@ static int read_policy_status(const char *path)
     unsigned long now_generation = ctx_generation;
     unsigned long now_policy_generation =
         atomic_load_explicit(&policy_generation, memory_order_acquire);
-    int now_hour = get_current_hour();
+    int now_hour = -1;
+    int now_minute = -1;
+    int now_weekday = -1;
+    get_current_time(&now_hour, &now_minute, &now_weekday);
 
     if (use_cache && cached_generation == now_generation &&
         cached_policy_generation == now_policy_generation &&
-        cached_hour == now_hour &&
+        cached_hour == now_hour && cached_minute == now_minute &&
+        cached_weekday == now_weekday &&
         cached_path[0] != '\0' &&
         strcmp(cached_path, path) == 0) {
         return cached_status;
@@ -2490,6 +2560,8 @@ static int read_policy_status(const char *path)
     cached_generation = now_generation;
     cached_policy_generation = now_policy_generation;
     cached_hour = now_hour;
+    cached_minute = now_minute;
+    cached_weekday = now_weekday;
     snprintf(cached_path, sizeof(cached_path), "%s", path);
     cached_status = status;
 
