@@ -294,6 +294,7 @@ API/FUSE 밖에서 backing directory의 xattr이나 경로를 직접 바꾸면 �
 | 상태 | 파일 | 형식 | 변경 내용 |
 | --- | --- | --- | --- |
 | A | `docs/POLICY_INHERITANCE_CACHE_TEAM_GUIDE.md` | Markdown | 처음 접하는 팀원을 위한 용어, 실제 경로 예시, 캐시 동작, 개발 주의사항 설명 |
+| A | `docs/POLICY_INHERITANCE_CACHE_VALIDATION_GUIDE.md` | Markdown | Ubuntu 22.04 환경 점검, 자동·FUSE QA, cache on/off, profile, 실패 모드, 용량·동시성, 공식 100회 성능 검증 절차 |
 | A | `docs/POLICY_INHERITANCE_CACHE.md` | Markdown | 캐시 key, 의미 보존, 제한, 무효화, 외부 변경 제약, profile, 성능 측정법, Ubuntu 22.04 검증 항목 문서화 |
 | A | `docs/POLICY_INHERITANCE_CACHE_IMPLEMENTATION_REPORT.md` | Markdown | 수치, 자료구조, fallback, 파일 manifest를 통합한 현재 보고서 |
 | A | `QA/performance/run_performance_eval.sh` | Bash + embedded Python | 공식 100회 성능 runner와 CSV/Markdown/SVG 생성, fixture xattr 변경 전후 generation 게시 추가 |

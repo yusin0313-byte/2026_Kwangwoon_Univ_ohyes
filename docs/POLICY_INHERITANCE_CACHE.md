@@ -3,6 +3,8 @@
 > 처음 읽는 팀원은 [팀 가이드](POLICY_INHERITANCE_CACHE_TEAM_GUIDE.md)를 먼저 보고,
 > 정확한 상수와 파일별 변경 내역은
 > [상세 구현 보고서](POLICY_INHERITANCE_CACHE_IMPLEMENTATION_REPORT.md)에서 확인한다.
+> 실제 Ubuntu 검증은
+> [구현 검증 절차](POLICY_INHERITANCE_CACHE_VALIDATION_GUIDE.md)를 따른다.
 
 ## 보존하는 정책 의미
 

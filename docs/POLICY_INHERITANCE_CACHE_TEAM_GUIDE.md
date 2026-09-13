@@ -279,3 +279,5 @@ API나 FUSE 밖에서 backing directory를 직접 변경하면 daemon이 자동�
 2. 캐시 key와 무효화 설계: [상속 정책 경로 캐시 설계](POLICY_INHERITANCE_CACHE.md)
 3. 정확한 수치·자료구조·파일별 변경 내역:
    [상속 정책 캐시 상세 구현 보고서](POLICY_INHERITANCE_CACHE_IMPLEMENTATION_REPORT.md)
+4. Ubuntu에서 직접 실행하는 검증 순서:
+   [상속 정책 캐시 구현 검증 절차](POLICY_INHERITANCE_CACHE_VALIDATION_GUIDE.md)
