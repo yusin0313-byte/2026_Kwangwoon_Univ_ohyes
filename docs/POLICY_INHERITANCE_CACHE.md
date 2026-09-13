@@ -1,5 +1,9 @@
 # 상속 정책 경로 캐시
 
+> 처음 읽는 팀원은 [팀 가이드](POLICY_INHERITANCE_CACHE_TEAM_GUIDE.md)를 먼저 보고,
+> 정확한 상수와 파일별 변경 내역은
+> [상세 구현 보고서](POLICY_INHERITANCE_CACHE_IMPLEMENTATION_REPORT.md)에서 확인한다.
+
 ## 보존하는 정책 의미
 
 `resolve_policy()`는 대상 자신부터 루트까지 올라가며, 현재 시간·문맥에서

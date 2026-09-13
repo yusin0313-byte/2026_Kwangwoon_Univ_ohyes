@@ -1,6 +1,10 @@
 # CAAFS 상속 정책 경로 캐시 구현 상세 보고서
 
+> 이 문서는 코드 리뷰와 유지보수용 상세 자료다. 전체 동작을 처음 접하는 팀원은
+> [상속 정책 캐시 팀 가이드](POLICY_INHERITANCE_CACHE_TEAM_GUIDE.md)를 먼저 읽는다.
+
 작성일: 2026-09-11  
+최종 갱신일: 2026-09-13
 대상 브랜치: `codex/cache-inherited-policy`  
 기능 구현 및 통합 커밋: `ddf7a0f3a0a26f43301bb6eb29045f3d0fbc98bf`  
 작업 시작점: `codex/optimize-readdir`의 `1cfd641405f1cb3ad1df23d4cf6d543a5cf477fb`  
@@ -289,6 +293,7 @@ API/FUSE 밖에서 backing directory의 xattr이나 경로를 직접 바꾸면 �
 
 | 상태 | 파일 | 형식 | 변경 내용 |
 | --- | --- | --- | --- |
+| A | `docs/POLICY_INHERITANCE_CACHE_TEAM_GUIDE.md` | Markdown | 처음 접하는 팀원을 위한 용어, 실제 경로 예시, 캐시 동작, 개발 주의사항 설명 |
 | A | `docs/POLICY_INHERITANCE_CACHE.md` | Markdown | 캐시 key, 의미 보존, 제한, 무효화, 외부 변경 제약, profile, 성능 측정법, Ubuntu 22.04 검증 항목 문서화 |
 | A | `docs/POLICY_INHERITANCE_CACHE_IMPLEMENTATION_REPORT.md` | Markdown | 수치, 자료구조, fallback, 파일 manifest를 통합한 현재 보고서 |
 | A | `QA/performance/run_performance_eval.sh` | Bash + embedded Python | 공식 100회 성능 runner와 CSV/Markdown/SVG 생성, fixture xattr 변경 전후 generation 게시 추가 |
