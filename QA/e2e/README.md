@@ -74,7 +74,7 @@ for f in QA/e2e/*.sh; do bash "$f"; done        # 전부, 집계 없이 날것�
    기대      : cat 종료 코드 0
    실제      : 종료 코드 1 / cat: ...: Permission denied
    재현      : bash QA/e2e/04_folder_inherit.sh --only 2
-   관련 소스 : src/fuse_passthrough.c:1063  caf_open 정책 게이트
+   관련 소스 : src/fuse_passthrough.c:1063  caf_open 정책 검사
    fuse 로그 : QA/.artifacts/04_folder_inherit/fuse_log.txt
 ```
 

@@ -35,12 +35,23 @@
     **해당 항목에 한 줄**로 표시하되, 그 한 줄에 **언제 확인했고 / 지금 어떻게 되어 있고 /
     그래서 어떻게 하면 되는지** 셋을 담는다.
 
-    - 좋음: `(2026-08-24 확인 — caf_read 에 게이트 있음. 어서션만 붙이면 된다)`
+    - 좋음: `(2026-08-24 확인 — caf_read 에 정책 검사 있음. 어서션만 붙이면 된다)`
     - 나쁨(너무 짧음): `(2026-08-24 정정)`
-    - 나쁨(일기): `소스를 확인해 보니 게이트가 있었다. 어서션이 없어서 3주 동안 …`
+    - 나쁨(일기): `소스를 확인해 보니 정책 검사가 있었다. 어서션이 없어서 3주 동안 …`
 
-    경위·발견 과정·반성 같은 서술은 **`./Claude/<세션>/작업로그.md` 에만** 쓴다.
-    변경 이력 표가 따로 있는 문서는 거기에 위 형식으로 한 줄 남긴다.
+    경위·발견 과정·반성 같은 서술은 **`./Claude/<세션>/작업로그.md`** 에 쓰고,
+    **거기서도 짧게 핵심만** 적는다 — 한 작업당 몇 줄이면 된다.
+
+    **경위를 짧게나마 적어도 되는 곳은 아래 셋뿐이다**(2026-09-13 확정).
+    허용이지 권장이 아니다 — 여기서도 간결해야 한다.
+
+    | 곳 | 왜 |
+    |---|---|
+    | `트러블슈팅/` | 원인 분석이 문서의 본문이다 |
+    | `plans/` | 그 시점의 계획·판단 기록이다 |
+    | 변경 이력 표 | 이력을 남기라고 만든 자리다. 위 한 줄 형식으로 |
+
+    그 밖의 모든 문서(정본 명세·검토·QA·README)에는 **현재 사실만** 쓴다.
 
 ## 프로젝트 개요
 
@@ -286,7 +297,7 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   `POLICY_DENY`(2), `POLICY_READ_ONLY`(3), `POLICY_DENY_HIDE`(4), `POLICY_SHOW`(5),
   `POLICY_AUTO_RUN`(6).
 
-  게이트가 걸린 콜백은 `open`/`read`/`write`/`truncate`/`create`/`unlink`/`rename`/`mkdir`/
+  정책 검사가 걸린 콜백은 `open`/`read`/`write`/`truncate`/`create`/`unlink`/`rename`/`mkdir`/
   `rmdir`/`chmod`/`readdir`(hide)/`getattr`·`opendir`(hide 계열만 `-ENOENT`)/`setxattr`·
   `removexattr`/`copy_file_range`다. 이 중 셋은 성격이 다르다:
   - **`read`**(`:1438`) — 이미 열어 둔 파일도 문맥이 바뀌면 여기서 막힌다. 매 read마다
@@ -331,7 +342,9 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   편집기. `Context` 구조체를 자체적으로, 더 오래된 `ctypes` 버전으로 미러링하고 있다 — **현재
   `connected_bt` 필드가 빠져 있고 `process`/`connected_Wifi` 순서도
   `caafs_struct.h`/`api_server.py`와 다르다**는 점에 주의. 정책 쪽도 `auto_close`를 독립 액션으로
-  제공하고 11필드 문자열을 생성해 WEB/API의 4액션·9/10필드 형식과 어긋난다. 구조체 레이아웃이나 정책
+  제공하고 **자체 11필드 문자열**을 생성해 WEB/API 형식과 어긋난다 — 액션이 4종이 아니고,
+  `mode:` 접미어도 `weekdays`도 없다(2026-09-13 확인 — 현행 포맷은 아래 "정책 포맷" 절 참조.
+  같은 11필드라도 **자리 배치가 다르다**). 구조체 레이아웃이나 정책
   포맷의 근거로 삼지 말고 구식/미동기화된 클라이언트로 취급할 것.
 - **`caafs_refresh.py`** → GNOME 파일(Nautilus) 파이썬 확장. `/tmp/caafs.sock`을 감시하다가 FUSE
   데몬으로부터 알림을 받으면 마운트 URI 하위에서 열려 있는 창에 `reload` 액션을 발생시킨다.
@@ -355,13 +368,19 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
 
 ### 정책 포맷 (`user.cafs.policy` xattr)
 
-파이프(`|`)로 구분되며, 개별 백업 파일에 줄바꿈으로 구분된 규칙 한 줄씩 설정된다. **현재 정식
-포맷은 9필드(옵션 포함 시 10필드)다** — `api_server.py`의 `format_policy_string()`이 항상 이 형태로
-직렬화한다:
+파이프(`|`)로 구분되며, 개별 백업 파일에 줄바꿈으로 구분된 규칙 한 줄씩 설정된다.
+**현재 정식 포맷은 조건 9필드 + 선택 필드 2개 + `mode:` 접미어다** —
+`api_server.py`의 `format_policy_string()`이 항상 이 형태로 직렬화한다
+(2026-09-13 갱신 — `weekdays`·`mode:` 반영):
 
 ```
-rule_id|start|end|wifi|bt|process|network|device|action[|option]
+rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode:match|mismatch
 ```
+
+- `option`은 `action`이 `deny`/`auto_run`일 때만 붙는다
+- `weekdays`는 `X`가 아닐 때만 붙는다
+- **`mode:`는 항상 마지막에 붙는다.** 값이 아니라 **접두어**이므로 `|match|`가 아니라
+  `|mode:match|`로 쓴다 — 파서가 마지막 필드의 `mode:` 접두어로 판별한다
 
 | 필드 | 의미 | 값 예시 |
 |---|---|---|
@@ -373,6 +392,8 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
 | `device` | 연결 장치 조건 | `device:<subsystem>:<model>:<serial>:<name>` |
 | `action` | `deny` / `read_only` / `auto_run` / `show` | — |
 | `option` | `true`/`false`. `deny`면 `hide`, `auto_run`이면 `auto_close` | — |
+| `weekdays` | **ISO 요일 CSV(월=1 … 일=7).** 제약 없으면 생략하거나 `X` | `1,2,3,4,5` |
+| `mode` | `mode:match`(조건이 맞을 때) / `mode:mismatch`(조건에서 **벗어났을 때**) | `mode:mismatch` |
 
 - **공식 액션은 4가지**(`api_server.py`의 `VALID_ACTIONS`): `deny`, `read_only`, `auto_run`, `show`.
   `hide`와 `auto_close`는 독립 액션이 아니라 10번째 `option` 필드로 표현되는 옵션이다. 예전 액션
@@ -381,9 +402,19 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
 - 어느 조건 필드든 `X`(또는 빈 값)이면 "제약 없음" / 항상 매칭됨을 뜻한다. 조건들은 전부 **AND**로
   결합된다.
 - 시간 범위는 넘어갈 수 있다: `start > end`이면 `분 >= start || 분 <= end`로 매칭한다(밤을 넘기는
-  범위).
-- 하위 호환: 4 / 6 / 7 / 8필드 옛 포맷도 여전히 파싱된다. 7필드는 마지막 값이 `true`/`false`인지에
-  따라 `...|process|action` 인지 `...|action|option` 인지 구분한다.
+  범위). **밤을 넘긴 구간에 요일 조건이 걸리면 시작한 날의 요일로 판정한다**
+  (`policy_eval.c:200` — 금요일 23시 시작 구간은 토요일 새벽까지 "금요일"이다).
+- **`mode:mismatch`는 조건이 하나라도 어긋나면 적용된다.** "이 문맥을 벗어나면 잠근다"를
+  표현하는 수단이며, 조건 필드는 여전히 **긍정으로만** 쓴다(조건별 부정 문법은 없다).
+  **조건이 하나도 없는 `mismatch`는 거부된다** — 파서·API·`auto_run` 세 경로가 모두 막는다.
+  "조건 없음 + 벗어남"은 논리적으로 "항상 차단"이라 실수로만 만들어지는 정책이기 때문이다.
+- 하위 호환: 4 / 6 / 7 / 8 / 9 / 10 / 11필드 옛 포맷도 여전히 파싱되며, `mode:`가 없으면
+  `match`로 읽는다. 7필드는 마지막 값이 `true`/`false`인지에 따라 `...|process|action` 인지
+  `...|action|option` 인지 구분하고, 10필드는 마지막 값이 `true`/`false`면 `option`,
+  아니면 `weekdays`다.
+- **필드 수를 세는 기준이 두 가지다** — C 파서는 `mode:`를 떼어낸 뒤의 개수
+  (`format_part_count`)로 분기하고, 저장된 문자열은 `mode:`를 포함한다.
+  C 파서는 총 12필드를 넘으면 `POLICY_ALLOW`를 반환한다(`policy_eval.c:396-407`).
 - 이 포맷은 **세 곳에서 각각 독립적으로 파싱된다** — C의 `src/policy_eval.c`
   (`policy_eval_line()`, FUSE 데몬과 C 테스트가 공유), Python의 `api_server.py`
   (`parse_policy_string()` / `format_policy_string()`), 그리고 `external_app.py`의

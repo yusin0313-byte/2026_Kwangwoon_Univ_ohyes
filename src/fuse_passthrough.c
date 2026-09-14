@@ -1803,7 +1803,7 @@ static int caf_removexattr(const char *path,
 }
 
 /* 커널이 데이터를 왕복시키지 않고 서버 안에서 복사한다.
-   이 핸들러가 없으면 커널이 read/write 로 폴백하므로 read 게이트를 우회하지 않는다.
+   이 핸들러가 없으면 커널이 read/write 로 폴백하므로 read 정책 검사를 우회하지 않는다.
    구현한 이상 여기서 양쪽 정책을 직접 판정해야 한다.
 
    path_in/fi_in/off_in : 원본 경로·핸들·오프셋
