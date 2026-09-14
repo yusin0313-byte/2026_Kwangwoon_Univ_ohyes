@@ -108,9 +108,16 @@ static const char *rootdir = "/tmp/fuse_root";
 /* 정책을 담는 확장 속성 이름 */
 #define POLICY_XATTR_NAME "user.cafs.policy"
 
-static void make_fullpath(char fullpath[PATH_MAX], const char *path)
+static int make_fullpath(char fullpath[PATH_MAX], const char *path)
 {
-    snprintf(fullpath, PATH_MAX, "%s%s", rootdir, path);
+    int written = snprintf(fullpath, PATH_MAX, "%s%s", rootdir, path);
+
+    if (written < 0 || written >= PATH_MAX) {
+        fullpath[0] = '\0';
+        return written < 0 ? -EIO : -ENAMETOOLONG;
+    }
+
+    return 0;
 }
 
 /* 로그 파일 경로.
@@ -134,6 +141,7 @@ static char policy_generation_file[PATH_MAX] = "/tmp/caafs-policy-generation";
    포함되지 않아 readdir의 일반 경로와 정책 의미에 영향을 주지 않는다. */
 #ifdef CAAFS_TESTING
 static void (*readdir_after_first_entry_hook)(void);
+static void (*resolve_after_traversal_hook)(void);
 #endif
 
 static void init_policy_runtime_options(void)
@@ -1117,7 +1125,12 @@ static int policy_node_data_acquire(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        write_log("[POLICY_NODE] backing path too long path=%s", path);
+        return -1;
+    }
+
     errno = 0;
     ssize_t policy_size = lgetxattr(fullpath, POLICY_XATTR_NAME, NULL, 0);
 
@@ -1467,10 +1480,15 @@ static int evaluate_policy_node_cached(
     return best_status;
 }
 
-static int evaluate_policy_node(const char *path, char *out_action)
+static int __attribute__((unused))
+evaluate_policy_node(const char *path, char *out_action)
 {
+    bool force_uncached = false;
     for (;;) {
         bool use_cache = policy_cache_sync_external_generation();
+        if (force_uncached) {
+            use_cache = false;
+        }
         unsigned long start_policy_generation =
             atomic_load_explicit(&policy_generation, memory_order_acquire);
         unsigned long start_context_generation =
@@ -1481,7 +1499,11 @@ static int evaluate_policy_node(const char *path, char *out_action)
         int status = evaluate_policy_node_cached(
             path, out_action, &eval_context, start_policy_generation, use_cache);
 
-        policy_cache_sync_external_generation();
+        bool end_cache_ready = policy_cache_sync_external_generation();
+        if (use_cache && !end_cache_ready) {
+            force_uncached = true;
+            continue;
+        }
         if (start_policy_generation ==
                 atomic_load_explicit(&policy_generation, memory_order_acquire) &&
             start_context_generation ==
@@ -1498,7 +1520,8 @@ static int evaluate_policy_node(const char *path, char *out_action)
 static int resolve_policy_with_context(const char *path,
                                        char *out_action,
                                        bool *matched_at_self,
-                                       struct policy_eval_context *eval_context)
+                                       struct policy_eval_context *eval_context,
+                                       bool force_uncached)
 {
     if (path == NULL || path[0] != '/') {
         return POLICY_ALLOW;
@@ -1521,6 +1544,9 @@ static int resolve_policy_with_context(const char *path,
 
     for (;;) {
         bool use_cache = policy_cache_sync_external_generation();
+        if (force_uncached) {
+            use_cache = false;
+        }
         unsigned long start_policy_generation =
             atomic_load_explicit(&policy_generation, memory_order_acquire);
         unsigned long start_context_generation =
@@ -1569,7 +1595,20 @@ static int resolve_policy_with_context(const char *path,
 
         /* Re-read the explicit token at the decision boundary.  A generation
          * change during traversal discards the mixed snapshot and retries. */
-        policy_cache_sync_external_generation();
+        bool end_cache_ready = policy_cache_sync_external_generation();
+#ifdef CAAFS_TESTING
+        if (resolve_after_traversal_hook != NULL) {
+            resolve_after_traversal_hook();
+            end_cache_ready = policy_cache_sync_external_generation();
+        }
+#endif
+        if (use_cache && !end_cache_ready) {
+            force_uncached = true;
+            if (eval_context != NULL) {
+                policy_eval_context_reset(active_context, active_context->profile);
+            }
+            continue;
+        }
         if (start_policy_generation !=
                 atomic_load_explicit(&policy_generation, memory_order_acquire) ||
             start_context_generation !=
@@ -1602,7 +1641,8 @@ static int resolve_policy(const char *path,
                           char *out_action,
                           bool *matched_at_self)
 {
-    return resolve_policy_with_context(path, out_action, matched_at_self, NULL);
+    return resolve_policy_with_context(path, out_action, matched_at_self,
+                                       NULL, false);
 }
 
 static int policy_blocks_modification(int status)
@@ -1887,7 +1927,10 @@ static int caf_getattr(const char *path,
     (void)fi;
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = lstat(fullpath, stbuf);
 
@@ -1933,7 +1976,10 @@ static int caf_opendir(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     DIR *directory = opendir(fullpath);
 
@@ -1964,7 +2010,10 @@ static int caf_readdir(const char *path,
     (void)flags;
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     DIR *directory = opendir(fullpath);
 
@@ -2043,6 +2092,7 @@ static int caf_readdir(const char *path,
         char action[64];
         bool matched_at_self = false;
         int status = POLICY_ALLOW;
+        bool force_uncached = false;
 
         /* 문맥 감시 스레드가 세대를 올린 순간에는 부모 캐시·snapshot·시간을 함께
            버리고 현재 항목을 처음부터 다시 판단한다. */
@@ -2050,6 +2100,9 @@ static int caf_readdir(const char *path,
             unsigned long observed_generation = ctx_generation;
             bool observed_policy_cache_ready =
                 policy_cache_sync_external_generation();
+            if (force_uncached) {
+                observed_policy_cache_ready = false;
+            }
             unsigned long observed_policy_generation =
                 atomic_load_explicit(&policy_generation, memory_order_acquire);
 
@@ -2113,7 +2166,14 @@ static int caf_readdir(const char *path,
                     profile_ptr->xattr_value_reads - before_child.xattr_value_reads;
             }
 
-            policy_cache_sync_external_generation();
+            bool decision_cache_ready =
+                policy_cache_sync_external_generation();
+            if (cached_policy_cache_ready && !decision_cache_ready) {
+                force_uncached = true;
+                cached_policy_cache_ready = false;
+                parent_policy_cached = false;
+                continue;
+            }
             if (ctx_generation != cached_generation ||
                 atomic_load_explicit(&policy_generation, memory_order_acquire) !=
                     cached_policy_generation) {
@@ -2132,7 +2192,8 @@ static int caf_readdir(const char *path,
                     parent_status = resolve_policy_with_context(path,
                                                                 parent_action,
                                                                 NULL,
-                                                                &eval_context);
+                                                                &eval_context,
+                                                                !cached_policy_cache_ready);
                     parent_policy_cached = true;
 
                     if (profile_ptr != NULL) {
@@ -2155,7 +2216,13 @@ static int caf_readdir(const char *path,
                     profile_ptr->legacy_parent_resolve_nodes += cached_parent_resolve_nodes;
                 }
 
-                policy_cache_sync_external_generation();
+                decision_cache_ready = policy_cache_sync_external_generation();
+                if (cached_policy_cache_ready && !decision_cache_ready) {
+                    force_uncached = true;
+                    cached_policy_cache_ready = false;
+                    parent_policy_cached = false;
+                    continue;
+                }
                 if (ctx_generation != cached_generation ||
                     atomic_load_explicit(&policy_generation, memory_order_acquire) !=
                         cached_policy_generation) {
@@ -2178,12 +2245,10 @@ static int caf_readdir(const char *path,
             char child_fullpath[PATH_MAX];
             struct stat child_stat;
 
-            make_fullpath(child_fullpath,
-                          childpath);
-
-            if (lstat(child_fullpath,
-                      &child_stat) == 0) {
-                is_directory = S_ISDIR(child_stat.st_mode);
+            if (make_fullpath(child_fullpath, childpath) == 0) {
+                if (lstat(child_fullpath, &child_stat) == 0) {
+                    is_directory = S_ISDIR(child_stat.st_mode);
+                }
             }
         }
 
@@ -2271,7 +2336,10 @@ static int caf_mkdir(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = mkdir(fullpath, mode);
 
@@ -2300,7 +2368,10 @@ static int caf_rmdir(const char *path)
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = rmdir(fullpath);
 
@@ -2328,7 +2399,10 @@ static int caf_create(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int fd = open(fullpath,
                   fi->flags,
@@ -2372,7 +2446,10 @@ static int caf_unlink(const char *path)
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = unlink(fullpath);
 
@@ -2424,8 +2501,13 @@ static int caf_rename(const char *from,
     char full_from[PATH_MAX];
     char full_to[PATH_MAX];
 
-    make_fullpath(full_from, from);
-    make_fullpath(full_to, to);
+    int path_result = make_fullpath(full_from, from);
+    if (path_result == 0) {
+        path_result = make_fullpath(full_to, to);
+    }
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = rename(full_from, full_to);
 
@@ -2488,7 +2570,10 @@ static int caf_open(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int fd = open(fullpath,
                   fi->flags);
@@ -2555,7 +2640,9 @@ static int read_policy_status(const char *path)
     char action[64];
     memset(action, 0, sizeof(action));
 
-    int status = resolve_policy(path, action, NULL);
+    int status = use_cache
+        ? resolve_policy(path, action, NULL)
+        : resolve_policy_with_context(path, action, NULL, NULL, true);
 
     cached_generation = now_generation;
     cached_policy_generation = now_policy_generation;
@@ -2727,7 +2814,10 @@ static int caf_truncate(const char *path,
                            size);
     } else {
         char fullpath[PATH_MAX];
-        make_fullpath(fullpath, path);
+        int path_result = make_fullpath(fullpath, path);
+        if (path_result < 0) {
+            return path_result;
+        }
 
         result = truncate(fullpath,
                           size);
@@ -2768,7 +2858,10 @@ static int caf_chmod(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = chmod(fullpath,
                        mode);
@@ -2831,7 +2924,10 @@ static int caf_setxattr(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = lsetxattr(fullpath,
                            name,
@@ -2860,7 +2956,10 @@ static int caf_getxattr(const char *path,
                         size_t size)
 {
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     ssize_t result = lgetxattr(fullpath,
                                name,
@@ -2885,7 +2984,10 @@ static int caf_listxattr(const char *path,
                          size_t size)
 {
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     ssize_t result = llistxattr(fullpath,
                                 list,
@@ -2919,7 +3021,10 @@ static int caf_removexattr(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = lremovexattr(fullpath,
                               name);
@@ -3011,10 +3116,13 @@ static ssize_t caf_copy_file_range(const char *path_in,
         char src_full[PATH_MAX];
         char dst_full[PATH_MAX];
 
-        make_fullpath(src_full, path_in);
-        make_fullpath(dst_full, path_out);
+        int src_path_result = make_fullpath(src_full, path_in);
+        int dst_path_result = make_fullpath(dst_full, path_out);
 
-        ssize_t policy_size = lgetxattr(src_full, POLICY_XATTR_NAME, NULL, 0);
+        ssize_t policy_size = -1;
+        if (src_path_result == 0 && dst_path_result == 0) {
+            policy_size = lgetxattr(src_full, POLICY_XATTR_NAME, NULL, 0);
+        }
 
         if (policy_size > 0) {
             char *policy_buf = malloc((size_t)policy_size);

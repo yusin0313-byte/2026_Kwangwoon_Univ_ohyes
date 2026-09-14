@@ -490,8 +490,7 @@ static void test_external_generation_invalidates_next_access(void)
     make_file("/external_generation/file.txt");
     set_policy("/external_generation", "before|X|X|deny");
 
-    snprintf(policy_generation_file, sizeof(policy_generation_file),
-             "%s/policy-generation", test_root);
+    physical_path(policy_generation_file, "/policy-generation");
     observed_policy_generation_initialized = false;
     publish_generation_token("COMMITTED:before\n");
 
@@ -509,6 +508,46 @@ static void test_external_generation_invalidates_next_access(void)
     memset(action, 0, sizeof(action));
     assert(resolve_policy("/external_generation/file.txt", action, NULL) ==
            POLICY_SHOW);
+}
+
+static char generation_failure_dir[PATH_MAX];
+
+static void make_generation_source_unreadable(void)
+{
+    snprintf(policy_generation_file, sizeof(policy_generation_file), "%s",
+             generation_failure_dir);
+    resolve_after_traversal_hook = NULL;
+}
+
+static void test_generation_read_failure_retries_uncached(void)
+{
+    make_file("/generation_failure.txt");
+
+    char action[64] = {0};
+    assert(resolve_policy("/generation_failure.txt", action, NULL) == POLICY_ALLOW);
+
+    char fullpath[PATH_MAX];
+    physical_path(fullpath, "/generation_failure.txt");
+    assert(lsetxattr(fullpath, "user.cafs.policy", "new|X|X|deny",
+                     strlen("new|X|X|deny"), 0) == 0);
+
+    char saved_generation_file[PATH_MAX];
+    snprintf(saved_generation_file, sizeof(saved_generation_file), "%s",
+             policy_generation_file);
+    physical_path(generation_failure_dir, "/generation-read-failure");
+    assert(mkdir(generation_failure_dir, 0700) == 0);
+
+    resolve_after_traversal_hook = make_generation_source_unreadable;
+    memset(action, 0, sizeof(action));
+    assert(resolve_policy("/generation_failure.txt", action, NULL) == POLICY_DENY);
+    assert(strcmp(action, "DENY_ACCESS") == 0);
+
+    snprintf(policy_generation_file, sizeof(policy_generation_file), "%s",
+             saved_generation_file);
+    assert(rmdir(generation_failure_dir) == 0);
+    assert(lremovexattr(fullpath, "user.cafs.policy") == 0);
+    assert(unlink(fullpath) == 0);
+    policy_cache_invalidate("generation_failure_test_cleanup");
 }
 
 static void test_cache_hit_and_disabled_results_are_identical(void)
@@ -542,6 +581,160 @@ static void test_cache_hit_and_disabled_results_are_identical(void)
     assert(cold_self == warm_self && warm_self == hit_self);
     assert(atomic_load(&policy_cache_counters.route_hits) > hits_before);
     policy_cache_profile_enabled = 0;
+}
+
+static void reset_cache_boundary_state(void)
+{
+    policy_cache_profile_enabled = 0;
+    policy_cache_destroy();
+    policy_cache_lru_clock = 0;
+    atomic_store(&policy_cache_counters.node_hits, 0);
+    atomic_store(&policy_cache_counters.node_misses, 0);
+    atomic_store(&policy_cache_counters.route_hits, 0);
+    atomic_store(&policy_cache_counters.route_misses, 0);
+    atomic_store(&policy_cache_counters.invalidations, 0);
+    atomic_store(&policy_cache_counters.evictions, 0);
+    atomic_store(&policy_cache_counters.xattr_size_lookups, 0);
+    atomic_store(&policy_cache_counters.xattr_value_reads, 0);
+    atomic_store(&policy_cache_counters.parsed_lines, 0);
+    policy_cache_profile_enabled = 1;
+}
+
+static size_t occupied_node_slots(void)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < POLICY_NODE_CACHE_MAX_ENTRIES; i++) {
+        if (policy_node_cache[i].occupied) count++;
+    }
+    return count;
+}
+
+static size_t occupied_route_slots(void)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < POLICY_ROUTE_CACHE_MAX_ENTRIES; i++) {
+        if (policy_route_cache[i].occupied) count++;
+    }
+    return count;
+}
+
+static void test_cache_capacity_boundaries(void)
+{
+    reset_cache_boundary_state();
+    unsigned long generation = atomic_load(&policy_generation);
+    char path[64];
+
+    for (size_t i = 0; i < POLICY_NODE_CACHE_MAX_ENTRIES + 1; i++) {
+        snprintf(path, sizeof(path), "/node-%zu", i);
+        policy_node_cache_insert(path, policy_path_hash(path), generation, NULL);
+    }
+    assert(occupied_node_slots() == POLICY_NODE_CACHE_MAX_ENTRIES);
+    assert(policy_node_cache_find_locked("/node-0",
+                                         policy_path_hash("/node-0"),
+                                         generation) < 0);
+    assert(policy_node_cache_find_locked("/node-512",
+                                         policy_path_hash("/node-512"),
+                                         generation) >= 0);
+    assert(atomic_load(&policy_cache_counters.evictions) == 1);
+
+    reset_cache_boundary_state();
+    struct policy_route_snapshot route = {0};
+    generation = atomic_load(&policy_generation);
+    for (size_t i = 0; i < POLICY_ROUTE_CACHE_MAX_ENTRIES + 1; i++) {
+        snprintf(path, sizeof(path), "/route-%zu", i);
+        policy_route_cache_insert(path, policy_path_hash(path), generation, &route);
+    }
+    assert(occupied_route_slots() == POLICY_ROUTE_CACHE_MAX_ENTRIES);
+    assert(policy_route_cache_find_locked("/route-0",
+                                          policy_path_hash("/route-0"),
+                                          generation) < 0);
+    assert(policy_route_cache_find_locked("/route-256",
+                                          policy_path_hash("/route-256"),
+                                          generation) >= 0);
+    assert(atomic_load(&policy_cache_counters.evictions) == 1);
+    reset_cache_boundary_state();
+    policy_cache_profile_enabled = 0;
+}
+
+static void test_policy_cache_parse_boundaries(void)
+{
+    const char *line = "r|X|X|deny\n";
+    size_t line_size = strlen(line);
+    char *rules = malloc(line_size * 65);
+    assert(rules != NULL);
+    for (size_t i = 0; i < 65; i++) {
+        memcpy(rules + i * line_size, line, line_size);
+    }
+
+    bool cacheable = false;
+    struct cached_policy_data *data =
+        cached_policy_data_build(rules, line_size * 64, &cacheable);
+    assert(data != NULL && data->parsed && data->rule_count == 64 && cacheable);
+    cached_policy_data_release(data);
+
+    data = cached_policy_data_build(rules, line_size * 65, &cacheable);
+    assert(data != NULL && !data->parsed && data->rule_count == 65 && !cacheable);
+    cached_policy_data_release(data);
+    free(rules);
+
+    char *blob = malloc(POLICY_CACHE_MAX_BLOB + 2);
+    assert(blob != NULL);
+    memset(blob, 'a', POLICY_CACHE_MAX_BLOB + 1);
+    data = cached_policy_data_build(blob, POLICY_CACHE_MAX_BLOB, &cacheable);
+    assert(data != NULL && cacheable);
+    cached_policy_data_release(data);
+    data = cached_policy_data_build(blob, POLICY_CACHE_MAX_BLOB + 1, &cacheable);
+    assert(data != NULL && !cacheable);
+    cached_policy_data_release(data);
+    free(blob);
+
+    char serialized[POLICY_SERIALIZED_LINE_MAX + 1];
+    ParsedPolicyLine parsed;
+    memset(serialized, 'a', POLICY_SERIALIZED_LINE_MAX);
+    serialized[POLICY_SERIALIZED_LINE_MAX] = '\0';
+    serialized[POLICY_SERIALIZED_LINE_MAX - 1] = '\0';
+    assert(policy_parse_line(serialized, &parsed) == 0);
+    serialized[POLICY_SERIALIZED_LINE_MAX - 1] = 'a';
+    assert(policy_parse_line(serialized, &parsed) == -1);
+
+    assert(policy_parse_line("a|b|c|d|e|f|g|h|i|j|k|l", &parsed) == 0);
+    assert(policy_parse_line("a|b|c|d|e|f|g|h|i|j|k|l|m", &parsed) == -1);
+}
+
+static void test_path_max_is_fail_closed(void)
+{
+    char overlong[PATH_MAX + 1];
+    overlong[0] = '/';
+    memset(overlong + 1, 'a', PATH_MAX - 1);
+    overlong[PATH_MAX] = '\0';
+    char action[64] = {0};
+    assert(resolve_policy(overlong, action, NULL) == POLICY_DENY);
+    assert(strcmp(action, "DENY_ACCESS") == 0);
+}
+
+static void test_backing_path_max_boundary(void)
+{
+    size_t root_length = strlen(rootdir);
+    size_t boundary_length = PATH_MAX - root_length - 1;
+    assert(boundary_length + 1 < PATH_MAX);
+
+    char path[PATH_MAX];
+    path[0] = '/';
+    memset(path + 1, 'a', boundary_length - 1);
+    path[boundary_length] = '\0';
+
+    char fullpath[PATH_MAX];
+    assert(make_fullpath(fullpath, path) == 0);
+    assert(strlen(fullpath) == PATH_MAX - 1);
+
+    path[boundary_length] = 'a';
+    path[boundary_length + 1] = '\0';
+    assert(make_fullpath(fullpath, path) == -ENAMETOOLONG);
+    assert(fullpath[0] == '\0');
+
+    char action[64] = {0};
+    assert(resolve_policy(path, action, NULL) == POLICY_DENY);
+    assert(strcmp(action, "DENY_ACCESS") == 0);
 }
 
 static void test_route_deeper_than_1024_reaches_root_policy(void)
@@ -649,7 +842,12 @@ int main(void)
     test_policy_invalidation_changes_next_cached_decision();
     test_successful_rename_invalidates_inherited_route();
     test_external_generation_invalidates_next_access();
+    test_generation_read_failure_retries_uncached();
     test_cache_hit_and_disabled_results_are_identical();
+    test_cache_capacity_boundaries();
+    test_policy_cache_parse_boundaries();
+    test_backing_path_max_boundary();
+    test_path_max_is_fail_closed();
     test_route_deeper_than_1024_reaches_root_policy();
 
     assert(unlink(policy_generation_file) == 0);

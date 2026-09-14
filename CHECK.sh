@@ -115,10 +115,19 @@ fi
 # ---------------------------------------------------------------------------
 sec "6. Bluetooth"
 if command -v bluetoothctl >/dev/null; then
-    ADAPTERS=$(bluetoothctl list 2>/dev/null | wc -l)
-    [[ "$ADAPTERS" -gt 0 ]] \
-        && { ok "BT 어댑터 ${ADAPTERS}개"; bluetoothctl list 2>/dev/null | sed 's/^/         /'; } \
-        || bad "BT 어댑터 없음 — VMware passthrough 확인"
+    BT_LIST=$(timeout 5s bluetoothctl list 2>/dev/null)
+    BT_RC=$?
+    if [[ "$BT_RC" -eq 124 ]]; then
+        warn "bluetoothctl list 시간 초과(5초) — Bluetooth 판정 건너뜀"
+    else
+        ADAPTERS=$(printf '%s\n' "$BT_LIST" | grep -c .)
+        if [[ "$ADAPTERS" -gt 0 ]]; then
+            ok "BT 어댑터 ${ADAPTERS}개"
+            printf '%s\n' "$BT_LIST" | sed 's/^/         /'
+        else
+            bad "BT 어댑터 없음 — VMware passthrough 확인"
+        fi
+    fi
     systemctl is-active --quiet bluetooth \
         && ok "bluetooth.service active (org.bluez 사용 가능)" \
         || bad "bluetooth.service 비활성 → sudo systemctl start bluetooth"

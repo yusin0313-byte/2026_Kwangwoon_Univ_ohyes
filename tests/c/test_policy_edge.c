@@ -275,10 +275,13 @@ static void test_d11_unsupported_field_count_degrades(void)
                  POLICY_ALLOW,       /* action 이 "X" 가 되어 아무것도 안 한다 */
                  POLICY_DENY);
 
-    /* 11필드 — 정식(10)보다 많다. 초과분은 버려진다 */
-    expect("D11-3", "11필드는 10필드로 잘려 처리된다",
-           policy_eval_line("r|9|18|X|X|X|X|X|deny|true|extra", 12 * 60, NULL, NULL, 0),
+    /* 11필드 — 현재 정식 형식에서 마지막 필드는 ISO weekday다. */
+    expect("D11-3", "11번째 유효 요일 필드를 적용한다",
+           policy_eval_line("r|9|18|X|X|X|X|X|deny|true|1", 12 * 60, NULL, NULL, 0),
            POLICY_DENY_HIDE);
+    expect("D11-4", "11번째 잘못된 요일 필드는 매칭하지 않는다",
+           policy_eval_line("r|9|18|X|X|X|X|X|deny|true|extra", 12 * 60, NULL, NULL, 0),
+           POLICY_ALLOW);
 }
 
 /*===========================================================================
