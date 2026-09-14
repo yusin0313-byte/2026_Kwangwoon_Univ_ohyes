@@ -1,0 +1,6 @@
+[New LWP 798448]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+__libc_read (nbytes=1052672, buf=0x7fa34b200010, fd=3) at ../sysdeps/unix/sysv/linux/read.c:26
+26	../sysdeps/unix/sysv/linux/read.c: No such file or directory.
+[POLICY_CACHE_PROFILE_ATTACH] node_hits=6422 node_misses=49 route_hits=979 route_misses=49 invalidations=0 evictions=0 xattr_size=49 xattr_read=36 parsed_lines=36 memory_limit=4194304 node_limit=512 route_limit=256\n[Inferior 1 (process 798442) detached]

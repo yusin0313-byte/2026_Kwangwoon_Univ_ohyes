@@ -1,0 +1,78 @@
+# 실행 환경
+
+실행 ID              perf_cache_on_20260913_222519_792836
+실행 시각          2026-09-13T22:25:19-07:00
+반복 횟수          15
+상속 깊이 예열   0
+정책 캐시          on (CAAFS_POLICY_CACHE=1)
+캐시 프로파일    1
+상속 깊이만 측정 1
+대용량 파일       64 MiB
+공식 평가 가능   no
+
+## 시스템
+
+```text
+Linux ubuntu 5.15.0-139-generic #149~20.04.1-Ubuntu SMP Wed Apr 16 08:29:56 UTC 2025 x86_64 x86_64 x86_64 GNU/Linux
+
+## CPU
+
+Architecture:                         x86_64
+CPU op-mode(s):                       32-bit, 64-bit
+Byte Order:                           Little Endian
+Address sizes:                        45 bits physical, 48 bits virtual
+CPU(s):                               8
+On-line CPU(s) list:                  0-7
+Thread(s) per core:                   1
+Core(s) per socket:                   2
+Socket(s):                            4
+NUMA node(s):                         1
+Vendor ID:                            GenuineIntel
+CPU family:                           6
+Model:                                151
+Model name:                           12th Gen Intel(R) Core(TM) i5-12600KF
+Stepping:                             2
+CPU MHz:                              3686.400
+BogoMIPS:                             7372.80
+Hypervisor vendor:                    VMware
+Virtualization type:                  full
+L1d cache:                            384 KiB
+L1i cache:                            256 KiB
+L2 cache:                             10 MiB
+L3 cache:                             80 MiB
+NUMA node0 CPU(s):                    0-7
+Vulnerability Gather data sampling:   Not affected
+Vulnerability Itlb multihit:          Not affected
+Vulnerability L1tf:                   Mitigation; PTE Inversion
+Vulnerability Mds:                    Mitigation; Clear CPU buffers; SMT Host state unknown
+Vulnerability Meltdown:               Mitigation; PTI
+Vulnerability Mmio stale data:        Not affected
+Vulnerability Reg file data sampling: Vulnerable: No microcode
+Vulnerability Retbleed:               Mitigation; IBRS
+Vulnerability Spec rstack overflow:   Not affected
+Vulnerability Spec store bypass:      Mitigation; Speculative Store Bypass disabled via prctl and seccomp
+Vulnerability Spectre v1:             Mitigation; usercopy/swapgs barriers and __user pointer sanitization
+Vulnerability Spectre v2:             Mitigation; IBRS; IBPB conditional; STIBP disabled; RSB filling; PBRSB-eIBRS Not affected; BHI SW loop, KVM SW loop
+Vulnerability Srbds:                  Not affected
+Vulnerability Tsx async abort:        Not affected
+Flags:                                fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch pti ssbd ibrs ibpb stibp fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves avx_vnni arat umip gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm md_clear serialize flush_l1d arch_capabilities
+
+## 메모리
+
+              total        used        free      shared  buff/cache   available
+Mem:          3.8Gi       2.3Gi       180Mi       149Mi       1.3Gi       1.1Gi
+Swap:         2.0Gi       756Mi       1.3Gi
+
+## 마운트
+
+TARGET SOURCE    FSTYPE OPTIONS
+/      /dev/sda5 ext4   rw,relatime,errors=remount-ro
+
+## 도구 버전
+
+Python 3.8.10
+fusermount3 version: 3.9.0
+FUSE daemon binary: -rwxrwxr-x 1 isum450 isum450 149328 Sep 13 20:00 /var/tmp/caafs-policy-cache-perf-WOr9OnjL/repo/caafs_daemon
+CPU governor: (unavailable)
+Page cache 정책: cold/warm cache를 강제로 초기화하지 않음. 실제 사용 환경의 혼합 캐시 결과.
+주의: 실행 중인 백그라운드 작업, CPU governor, 디스크 상태는 결과에 영향을 줌.

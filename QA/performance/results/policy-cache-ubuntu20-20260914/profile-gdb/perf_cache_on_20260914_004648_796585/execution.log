@@ -1,0 +1,6 @@
+[00:46:49] 결과 폴더: QA/performance/results/policy-cache-ubuntu20-20260914/profile-gdb/perf_cache_on_20260914_004648_796585
+[00:46:49] 공유 메모리 초기화
+[00:46:50] 성능용 파일·디렉터리 fixture를 생성합니다.
+[00:46:50] FUSE daemon 기동: /tmp/caafs_perf_mount_qQrs3S
+FUSE 마운트에 실패했습니다. QA/performance/results/policy-cache-ubuntu20-20260914/profile-gdb/perf_cache_on_20260914_004648_796585/execution.log 를 확인하세요.
+제거됨: /caafs_context, /caafs_sema
