@@ -132,6 +132,13 @@ static void test_minute_level_time_ranges(void)
 
     /* 시·분 범위를 벗어난 값은 조건으로 치지 않는다 */
     assert(policy_eval_line("r|9:70|10:00|deny", HM(9, 30), NULL, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line("r|9:5|10:00|deny", HM(9, 30), NULL, NULL, 0) == POLICY_ALLOW);
+
+    /* 1분 단위 경계 — 30분 슬롯이 아니어도 그 분부터·그 분까지다 */
+    assert(policy_eval_line("r|09:15|09:45|deny", HM(9, 14), NULL, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line("r|09:15|09:45|deny", HM(9, 15), NULL, NULL, 0) == POLICY_DENY);
+    assert(policy_eval_line("r|09:15|09:45|deny", HM(9, 45), NULL, NULL, 0) == POLICY_DENY);
+    assert(policy_eval_line("r|09:15|09:45|deny", HM(9, 46), NULL, NULL, 0) == POLICY_ALLOW);
 }
 
 static void test_minute_accurate_and_weekday_schedules(void)
@@ -158,7 +165,8 @@ static void test_minute_accurate_and_weekday_schedules(void)
 
 static void test_invalid_new_time_formats_never_activate(void)
 {
-    const char *invalid_times[] = {"09:15", "09:45", "9:00", "18:59"};
+    /* 분은 0~59 를 모두 받지만, 형식이 깨진 값은 조건으로 치지 않는다 */
+    const char *invalid_times[] = {"09:60", "24:00", "9:5", "09:", "0915", "09:15:00"};
     for (size_t index = 0; index < sizeof(invalid_times) / sizeof(invalid_times[0]); index++) {
         char policy[128];
         snprintf(policy, sizeof(policy), "r|%s|10:00|deny", invalid_times[index]);
@@ -184,8 +192,9 @@ static void test_weekday_csv_validation_matches_other_policy_evaluators(void)
 
 static void test_legacy_hour_and_unrestricted_weekdays_remain_compatible(void)
 {
-    assert(policy_eval_line_at("r|9|18|deny", 18, 59, 2, NULL, NULL, 0) == POLICY_DENY);
-    assert(policy_eval_line_at("r|9|18|deny", 19, 0, 2, NULL, NULL, 0) == POLICY_ALLOW);
+    /* 분을 안 적은 옛 값은 00분이다 — 끝이 18 이면 18:00 까지다 */
+    assert(policy_eval_line_at("r|9|18|deny", 18, 0, 2, NULL, NULL, 0) == POLICY_DENY);
+    assert(policy_eval_line_at("r|9|18|deny", 18, 1, 2, NULL, NULL, 0) == POLICY_ALLOW);
     assert(policy_eval_line_at("r|09:00|10:00|X|X|X|X|X|deny", 9, 30, 7,
                                NULL, NULL, 0) == POLICY_DENY);
 }
@@ -277,6 +286,7 @@ int main(void)
     test_latest_policy_matches_every_context_dimension();
     test_each_mismatched_dimension_allows_access();
     test_overnight_and_multiple_time_ranges();
+    test_minute_level_time_ranges();
     test_minute_accurate_and_weekday_schedules();
     test_invalid_new_time_formats_never_activate();
     test_weekday_csv_validation_matches_other_policy_evaluators();

@@ -345,26 +345,35 @@ class PriorityPreviewTests(unittest.TestCase):
         self.assertTrue(api_server.policy_matches_now(policy, {}, 6, 0, 6))
         self.assertFalse(api_server.policy_matches_now(policy, {}, 6, 1, 6))
 
-    def test_new_time_format_accepts_only_half_hour_slots(self):
-        for value in ("09:00", "09:30", "23:30", "00:00"):
-            self.assertIsNotNone(api_server._parse_time_token(value, False, allow_legacy=False))
-        for value in ("09:15", "09:45", "9:00", "18:59", "24:00", "12:60"):
-            self.assertIsNone(api_server._parse_time_token(value, False, allow_legacy=False))
+    def test_new_time_format_accepts_minute_level_values(self):
+        for value in ("09:00", "09:15", "09:30", "23:59", "00:00", "9:30"):
+            self.assertIsNotNone(api_server._parse_time_token(value, allow_legacy=False))
+        # 분은 두 자리를 요구한다 — "9:5" 같은 오타가 조용히 통과하지 않게
+        for value in ("09:60", "24:00", "9:5", "09:", "0915", "09:15:00"):
+            self.assertIsNone(api_server._parse_time_token(value, allow_legacy=False))
             with self.assertRaises(ValueError):
                 api_server.validate_time_ranges(value, "10:00")
 
     def test_invalid_stored_time_does_not_match_preview(self):
-        policy = self._policy("/f", "invalid", "deny", start="09:15", end="10:00")
+        policy = self._policy("/f", "invalid", "deny", start="09:60", end="10:00")
         self.assertFalse(api_server.policy_matches_now(policy, {}, 9, 30, 1))
         policy = self._policy("/f", "invalid-x", "deny", start="X", end="09:15")
         self.assertFalse(api_server.policy_matches_now(policy, {}, 9, 30, 1))
 
-    def test_legacy_hour_end_remains_valid_through_1859(self):
+    def test_legacy_hour_end_stops_at_the_top_of_the_hour(self):
+        # 분을 안 적은 옛 값은 00분이다 — 끝이 18 이면 18:00 까지다
         policy = self._policy("/f", "legacy", "deny", start="9", end="18")
-        self.assertTrue(api_server.policy_matches_now(policy, {}, 18, 59, 2))
-        self.assertFalse(api_server.policy_matches_now(policy, {}, 19, 0, 2))
+        self.assertTrue(api_server.policy_matches_now(policy, {}, 18, 0, 2))
+        self.assertFalse(api_server.policy_matches_now(policy, {}, 18, 1, 2))
 
-    def test_converted_legacy_end_matches_its_displayed_half_hour_boundary(self):
+    def test_minute_level_policy_matches_its_exact_boundary(self):
+        policy = self._policy("/f", "minute", "deny", start="09:15", end="09:45")
+        self.assertFalse(api_server.policy_matches_now(policy, {}, 9, 14, 2))
+        self.assertTrue(api_server.policy_matches_now(policy, {}, 9, 15, 2))
+        self.assertTrue(api_server.policy_matches_now(policy, {}, 9, 45, 2))
+        self.assertFalse(api_server.policy_matches_now(policy, {}, 9, 46, 2))
+
+    def test_explicit_end_time_matches_its_exact_boundary(self):
         policy = self._policy("/f", "converted", "deny", start="09:00", end="18:30")
         self.assertTrue(api_server.policy_matches_now(policy, {}, 18, 30, 2))
         self.assertFalse(api_server.policy_matches_now(policy, {}, 18, 31, 2))
@@ -582,11 +591,21 @@ class PolicyApiRouteTests(unittest.TestCase):
         self.assertEqual(400, response.status_code)
         self.assertEqual("invalid_action", response.get_json()["error"])
 
-    def test_post_policy_rejects_non_half_hour_new_times(self):
+    def test_post_policy_accepts_minute_level_times(self):
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / "file.txt"
             target.touch()
             payload = self._base_payload(str(target), root, start="09:15", end="10:00")
+            with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", create=True):
+                response = self.client.post("/api/policy", json=payload)
+        self.assertEqual(200, response.status_code)
+
+    def test_post_policy_rejects_malformed_times(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "file.txt"
+            target.touch()
+            payload = self._base_payload(str(target), root, start="09:60", end="10:00")
             response = self.client.post("/api/policy", json=payload)
         self.assertEqual(400, response.status_code)
         self.assertEqual("invalid_schedule", response.get_json()["error"])

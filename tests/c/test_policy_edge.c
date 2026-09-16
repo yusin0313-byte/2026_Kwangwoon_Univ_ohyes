@@ -275,9 +275,10 @@ static void test_d11_unsupported_field_count_degrades(void)
                  POLICY_ALLOW,       /* action 이 "X" 가 되어 아무것도 안 한다 */
                  POLICY_DENY);
 
-    /* 11필드 — 정식(10)보다 많다. 초과분은 버려진다 */
-    expect("D11-3", "11필드는 10필드로 잘려 처리된다",
-           policy_eval_line("r|9|18|X|X|X|X|X|deny|true|extra", 12 * 60, NULL, NULL, 0),
+    /* 11필드 — 11번째는 weekdays 다(2026-08-27 추가). 웹 UI 가 만드는 최대 형태이며,
+       policy_eval_line() 은 iso_weekday 를 1 로 고정해 넘기므로 요일 조건도 1 로 둔다. */
+    expect("D11-3", "11필드(option+weekdays)가 그대로 읽힌다",
+           policy_eval_line("r|9|18|X|X|X|X|X|deny|true|1", 12 * 60, NULL, NULL, 0),
            POLICY_DENY_HIDE);
 }
 
@@ -322,10 +323,12 @@ static void test_e6_time_lookup_failure_is_a_daemon_decision(void)
 {
     section("E6 — 시간 조회 실패 시 fail-open (F-9)");
 
-    /* 시간 조건이 X 면 시각이 무엇이든(음수라도) 매칭된다 */
-    expect("E6-1", "시간 무제약 정책은 시각=-1 이어도 판정된다",
+    /* 음수 시각은 조건 유무와 무관하게 불일치다.
+       데몬은 이 값을 넘기지 않는다 — fuse_passthrough.c:526 이 0시 0분·월요일(iso 1)로
+       초기화하고, 시각 조회가 실패해도 로그만 남긴 채 그 값으로 계속 평가한다. */
+    expect("E6-1", "시각=-1 은 시간 무제약 정책도 발동시키지 않는다",
            policy_eval_line("r|X|X|X|X|X|X|X|deny", -1, NULL, NULL, 0),
-           POLICY_DENY);
+           POLICY_ALLOW);
 
     /* 시간 조건이 있으면 음수 시각은 당연히 불일치 */
     expect("E6-2", "시간 조건이 있으면 시각=-1 은 불일치",

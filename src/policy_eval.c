@@ -58,31 +58,33 @@ static int value_in_csv(const char *csv, const char *value)
     }
     return 0;
 }
-static int parse_time_token(const char *token, int is_end, int *out_minutes)
+static int parse_time_token(const char *token, int *out_minutes)
 {
+    size_t length = strlen(token);
     int hour = 0, minute = 0;
 
-    /* New policy values are exactly HH:MM and may use only :00 or :30. */
-    if (strlen(token) == 5 && token[2] == ':' &&
-        token[0] >= '0' && token[0] <= '9' &&
-        token[1] >= '0' && token[1] <= '9' &&
-        token[3] >= '0' && token[3] <= '9' &&
-        token[4] >= '0' && token[4] <= '9') {
-        hour = (token[0] - '0') * 10 + (token[1] - '0');
-        minute = (token[3] - '0') * 10 + (token[4] - '0');
-        if (hour < 0 || hour > 23 || (minute != 0 && minute != 30)) return 0;
-        *out_minutes = hour * 60 + minute;
-        return 1;
-    }
-    /* Legacy integer hours remain readable: start=HH:00, end=HH:59. */
-    if ((strlen(token) == 1 || strlen(token) == 2) &&
-        strspn(token, "0123456789") == strlen(token)) {
+    /* 분을 안 적은 옛 값(H / HH)은 00분으로 읽는다 — 시작·끝이 같은 규칙이다. */
+    if ((length == 1 || length == 2) && strspn(token, "0123456789") == length) {
         hour = atoi(token);
         if (hour < 0 || hour > 23) return 0;
-        *out_minutes = hour * 60 + (is_end ? 59 : 0);
+        *out_minutes = hour * 60;
         return 1;
     }
-    return 0;
+
+    /* H:MM / HH:MM — 분은 1분 단위로 0~59 를 모두 받는다. */
+    const char *colon = strchr(token, ':');
+    if (colon == NULL) return 0;
+
+    size_t hour_length = (size_t)(colon - token);
+    if (hour_length < 1 || hour_length > 2) return 0;
+    if (strspn(token, "0123456789") != hour_length) return 0;   /* 시 자리가 전부 숫자인가 */
+    if (strlen(colon + 1) != 2 || strspn(colon + 1, "0123456789") != 2) return 0;
+
+    hour = atoi(token);                       /* atoi 는 콜론에서 멈춘다 */
+    minute = atoi(colon + 1);
+    if (hour > 23 || minute > 59) return 0;
+    *out_minutes = hour * 60 + minute;
+    return 1;
 }
 
 /* Context fields support only a positive CSV (A,B). */
@@ -183,8 +185,8 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
         end_token = trim_spaces(end_token);
 
         int start = 0, end = 0;
-        if (!parse_time_token(start_token, 0, &start) ||
-            !parse_time_token(end_token, 1, &end)) {
+        if (!parse_time_token(start_token, &start) ||
+            !parse_time_token(end_token, &end)) {
             return 0;
         }
         {
@@ -234,8 +236,8 @@ static int schedule_condition_is_valid(const char *start_list, const char *end_l
     char *end_token = strtok_r(end_buf, ",", &end_saveptr);
     while (start_token && end_token) {
         int start = 0, end = 0;
-        if (!parse_time_token(trim_spaces(start_token), 0, &start) ||
-            !parse_time_token(trim_spaces(end_token), 1, &end)) return 0;
+        if (!parse_time_token(trim_spaces(start_token), &start) ||
+            !parse_time_token(trim_spaces(end_token), &end)) return 0;
         start_token = strtok_r(NULL, ",", &start_saveptr);
         end_token = strtok_r(NULL, ",", &end_saveptr);
     }
@@ -490,11 +492,12 @@ int policy_eval_line_at(const char *policy_line, int current_hour,
     return POLICY_ALLOW;
 }
 
-int policy_eval_line(const char *policy_line, int current_hour,
+int policy_eval_line(const char *policy_line, int current_minute,
                      const Context *context, char *out_action,
                      size_t out_action_size)
 {
-    /* Kept for existing callers: legacy policies have no weekday condition. */
-    return policy_eval_line_at(policy_line, current_hour, 0, 1, context,
-                               out_action, out_action_size);
+    /* 테스트용 래퍼다. 하루 기준 분(0~1439)을 받아 시·분으로 나눠 넘긴다.
+       요일 조건이 없는 옛 정책을 검사할 때 쓰므로 iso_weekday 는 1 로 고정한다. */
+    return policy_eval_line_at(policy_line, current_minute / 60, current_minute % 60, 1,
+                               context, out_action, out_action_size);
 }

@@ -2,13 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  convertLegacyRange,
   normalizeScheduleWeekdays,
   normalizeScheduleForSave,
   parseScheduleWeekdays,
-  pickerTimeParts,
   serializeScheduleWeekdays,
-  serializePickerTime,
   timeInputValue
 } from "./policySchedule.js";
 
@@ -28,23 +25,31 @@ test("negated or malformed weekdays are not restored as valid schedules", () => 
 });
 
 test("unchanged legacy schedule preserves its serialized hour strings", () => {
-  assert.equal(timeInputValue("9", false), "09:00");
-  assert.equal(timeInputValue("18", true), "18:59");
+  // 분을 안 적은 옛 값은 00분이다 — 시작·끝이 같은 규칙이다
+  assert.equal(timeInputValue("9"), "09:00");
+  assert.equal(timeInputValue("18"), "18:00");
   assert.deepEqual(normalizeScheduleForSave("9", "18", false), {
     start: "9", end: "18"
   });
 });
 
-test("editing a legacy range converts it to a visible half-hour schedule", () => {
-  const converted = convertLegacyRange({ start: "9", end: "18" });
-  assert.deepEqual(converted, { start: "09:00", end: "18:30" });
-  assert.deepEqual(normalizeScheduleForSave(converted.start, converted.end, true), converted);
-  assert.equal(timeInputValue(converted.end, true), "18:30");
+test("editing a legacy range only normalizes its notation", () => {
+  // 18 과 18:00 은 같은 뜻이므로 범위가 줄어들지 않는다
+  assert.deepEqual(normalizeScheduleForSave("9", "18", true), {
+    start: "09:00", end: "18:00"
+  });
 });
 
-test("click picker serializes AM/PM values as 24-hour half-hour times", () => {
-  assert.deepEqual(pickerTimeParts("09:30", false), { period: "AM", hour: "9", minute: "30" });
-  assert.deepEqual(pickerTimeParts("18:00", true), { period: "PM", hour: "6", minute: "00" });
-  assert.equal(serializePickerTime({ period: "AM", hour: "9", minute: "30" }), "09:30");
-  assert.equal(serializePickerTime({ period: "PM", hour: "6", minute: "00" }), "18:00");
+test("minute level times pass through unchanged", () => {
+  assert.equal(timeInputValue("09:15"), "09:15");
+  assert.equal(timeInputValue("23:59"), "23:59");
+  assert.deepEqual(normalizeScheduleForSave("09:15,22:30", "09:45,06:15", true), {
+    start: "09:15,22:30", end: "09:45,06:15"
+  });
+});
+
+test("malformed times are not shown as a time value", () => {
+  for (const value of ["09:60", "24:00", "9:5", "09:", "0915", ""]) {
+    assert.equal(timeInputValue(value), "", value);
+  }
 });

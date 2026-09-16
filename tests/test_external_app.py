@@ -268,7 +268,7 @@ class ContextMatchingTests(unittest.TestCase):
 
     def test_invalid_stored_times_never_become_unrestricted_auto_run(self):
         registry = external_app.ContextRegistry("/tmp/not-used")
-        for start in ("09:15", "09:45", "9:00", "18:59"):
+        for start in ("09:60", "24:00", "9:5", "09:", "0915"):
             policy = {
                 "time_ranges": registry._parse_time_ranges(start, "10:00"),
                 "weekdays": [], "wifi": [], "bt": [], "process": [], "network": [], "device": [],
@@ -276,6 +276,13 @@ class ContextMatchingTests(unittest.TestCase):
             self.assertEqual([], policy["time_ranges"])
             self.assertFalse(external_app.policy_matches_context(policy, {}, 9, 30, 1))
         self.assertEqual([], registry._parse_time_ranges("X", "09:15"))
+
+    def test_minute_level_times_are_parsed_as_ranges(self):
+        registry = external_app.ContextRegistry("/tmp/not-used")
+        self.assertEqual([(9 * 60 + 15, 9 * 60 + 45)],
+                         registry._parse_time_ranges("09:15", "09:45"))
+        # 분을 안 적은 옛 값은 00분이다 — 시작·끝이 같은 규칙이다
+        self.assertEqual([(9 * 60, 18 * 60)], registry._parse_time_ranges("9", "18"))
 
     def test_parser_preserves_option_and_reads_weekdays(self):
         policy = external_app.ContextRegistry._parse_policy(

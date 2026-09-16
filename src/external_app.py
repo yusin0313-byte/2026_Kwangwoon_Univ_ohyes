@@ -217,23 +217,31 @@ class ContextRegistry:
             return []
         ranges = []
         for start, end in zip(starts, ends):
-            start_minutes = self._parse_time_token(start, is_end=False)
-            end_minutes = self._parse_time_token(end, is_end=True)
+            start_minutes = self._parse_time_token(start)
+            end_minutes = self._parse_time_token(end)
             if start_minutes is None or end_minutes is None:
                 return []
             ranges.append((start_minutes, end_minutes))
         return ranges
 
     @staticmethod
-    def _parse_time_token(raw_value, is_end, allow_legacy=True):
-        if allow_legacy and raw_value.isdigit():
-            hour = int(raw_value)
-            return hour * 60 + (59 if is_end else 0) if 0 <= hour <= 23 else None
-        parts = raw_value.split(":")
-        if len(parts) != 2 or not all(part.isdigit() and len(part) == 2 for part in parts):
+    def _parse_time_token(raw_value, allow_legacy=True):
+        text = str(raw_value).strip()
+        # 분을 안 적은 옛 값(H / HH)은 00분으로 읽는다 — 시작·끝이 같은 규칙이다.
+        if allow_legacy and text.isdigit() and len(text) <= 2:
+            hour = int(text)
+            return hour * 60 if 0 <= hour <= 23 else None
+        # H:MM / HH:MM — 분은 1분 단위로 0~59 를 모두 받는다.
+        parts = text.split(":")
+        if len(parts) != 2:
             return None
-        hour, minute = (int(part) for part in parts)
-        return hour * 60 + minute if 0 <= hour <= 23 and minute in (0, 30) else None
+        hour_text, minute_text = parts
+        if not (hour_text.isdigit() and 1 <= len(hour_text) <= 2):
+            return None
+        if not (minute_text.isdigit() and len(minute_text) == 2):
+            return None
+        hour, minute = int(hour_text), int(minute_text)
+        return hour * 60 + minute if 0 <= hour <= 23 and 0 <= minute <= 59 else None
 
     @staticmethod
     def _parse_weekdays(raw_value):
