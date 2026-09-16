@@ -4,6 +4,7 @@
 # QA-NEEDS: python3 만
 # QA-RUN:   make test-python
 # QA-COVERS: F1 F2 F3 F4 F5 F6
+import errno
 import importlib.util
 import os
 from pathlib import Path
@@ -662,6 +663,68 @@ class PolicyApiRouteTests(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         self.assertIn(str(folder), written)
         self.assertIn(b"deny", written[str(folder)])
+
+    # --- 정책 blob 크기 상한 (P2-7) ---------------------------------
+
+    def _long_process_payload(self, target, root, path_count):
+        """process 필드에 긴 경로를 여러 개 넣어 blob 을 부풀린다. 경로 하나가 약 70B."""
+        processes = ",".join(f"/usr/bin/{'a' * 60}{index}" for index in range(path_count))
+        return self._base_payload(target, root, process=processes)
+
+    def test_post_policy_under_size_limit_is_saved(self):
+        """한도 아래면 그대로 저장된다 -- 아래 초과 케이스의 대조군."""
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "a.txt"
+            target.touch()
+            payload = self._long_process_payload(str(target), root, 40)   # 약 2.8KB
+            written = {}
+
+            def fake_setxattr(path, _key, value, *_a, **_kw):
+                written[path] = value
+
+            with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", side_effect=fake_setxattr, create=True):
+                response = self.client.post("/api/policy", json=payload)
+
+        self.assertEqual(200, response.status_code)
+        self.assertLessEqual(len(written[str(target)]), api_server.MAX_POLICY_BLOB_BYTES)
+
+    def test_post_policy_over_size_limit_returns_400_without_writing(self):
+        """한도를 넘으면 setxattr 을 부르기 전에 400 으로 막는다."""
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "a.txt"
+            target.touch()
+            payload = self._long_process_payload(str(target), root, 80)   # 약 5.6KB
+            calls = []
+
+            def fake_setxattr(path, _key, _value, *_a, **_kw):
+                calls.append(path)
+
+            with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", side_effect=fake_setxattr, create=True):
+                response = self.client.post("/api/policy", json=payload)
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("policy_too_long", response.get_json()["error"])
+        self.assertEqual([], calls)        # 파일에 손대지 않았다
+
+    def test_post_policy_maps_enospc_to_policy_too_long(self):
+        """사전 검사를 통과해도 파일시스템이 거부하면 500 이 아니라 400 이다.
+        같은 파일에 다른 xattr 이 있으면 블록을 나눠 써 한도가 더 낮아진다."""
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "a.txt"
+            target.touch()
+            payload = self._base_payload(str(target), root)
+
+            def fake_setxattr(*_a, **_kw):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", side_effect=fake_setxattr, create=True):
+                response = self.client.post("/api/policy", json=payload)
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("policy_too_long", response.get_json()["error"])
 
     def test_post_policy_duplicate_rule_id_returns_409(self):
         with tempfile.TemporaryDirectory() as root:

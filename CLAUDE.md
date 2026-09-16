@@ -415,6 +415,11 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
 - **필드 수를 세는 기준이 두 가지다** — C 파서는 `mode:`를 떼어낸 뒤의 개수
   (`format_part_count`)로 분기하고, 저장된 문자열은 `mode:`를 포함한다.
   C 파서는 총 12필드를 넘으면 `POLICY_ALLOW`를 반환한다(`policy_eval.c:396-407`).
+- **한 파일의 정책 blob 전체는 3900B 를 넘을 수 없다**(2026-09-16 추가 —
+  `api_server.py`의 `MAX_POLICY_BLOB_BYTES`. ext4 xattr 한 블록(4096B)에서 헤더·엔트리·이름
+  몫과 C 고정 버퍼(`fuse_passthrough.c`의 `COPY_HINT_MAX` 4096) 여유를 뺀 값이다.
+  넘으면 `setxattr` 전에 `400 policy_too_long`이고, 통과해도 파일시스템이 거부하면
+  (`ENOSPC`/`E2BIG`/`ERANGE`) 역시 400이다. 규칙을 더 걸려면 기존 규칙을 지워야 한다)
 - 이 포맷은 **세 곳에서 각각 독립적으로 파싱된다** — C의 `src/policy_eval.c`
   (`policy_eval_line()`, FUSE 데몬과 C 테스트가 공유), Python의 `api_server.py`
   (`parse_policy_string()` / `format_policy_string()`), 그리고 `external_app.py`의
