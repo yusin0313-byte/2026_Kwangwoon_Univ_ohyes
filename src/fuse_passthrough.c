@@ -297,7 +297,7 @@ static int shm_snapshot(Context *out_context)
     return 0;
 }
 
-/* 문맥이 바뀔 때마다 ctx_watch() 가 1 올린다. read 판정 캐시의 유효성 판단용. */
+/* 문맥이 바뀔 때마다 ctx_watch() 가 1 올린다. 문맥 변경 로그의 세대 기록용. */
 static volatile unsigned long ctx_generation = 0;
 
 static int notify_external(const char *opcode, const char *path)
@@ -567,6 +567,19 @@ static int evaluate_policy_node(const char *path, char *out_action)
             int status = policy_eval_line_at(line, current_hour, current_minute,
                                              iso_weekday, context, local_action,
                                              sizeof(local_action));
+            /*
+             * 문맥 갱신시간 초과로 인한 차단은 SHOW/HIDE 등의
+             * 일반 정책 우선순위보다 먼저 적용한다.
+             */
+            if (status == POLICY_DENY &&
+                strcmp(local_action, POLICY_ACTION_CONTEXT_TIMEOUT) == 0) {
+                snprintf(out_action, 64, "%s", local_action);
+                write_log("[POLICY_NODE] context timeout path=%s", path);
+
+                free(policy_buf);
+                return POLICY_DENY;
+            }
+
             int rank = policy_severity(status);
 
             if (status != POLICY_ALLOW &&
@@ -1402,32 +1415,16 @@ static int caf_open(const char *path,
     return 0;
 }
 
-/* read 판정 캐시. 같은 경로를 문맥이 안 바뀐 동안 다시 읽을 때 재평가를 건너뛴다.
-   스레드마다 한 칸씩 둔다. FUSE 는 멀티스레드로 콜백을 부른다.
+/* read 판정. 문맥이 안 바뀌어도 갱신시간이 만료될 수 있으므로 매번 재평가한다.
+   기존 스레드별 판정 캐시는 사용하지 않는다. FUSE 는 멀티스레드로 콜백을 부른다.
    path: 마운트 기준 경로
    반환: PolicyStatus */
 static int read_policy_status(const char *path)
 {
-    static __thread unsigned long cached_generation = 0;
-    static __thread char cached_path[PATH_MAX] = {0};
-    static __thread int cached_status = POLICY_ALLOW;
-
-    unsigned long now_generation = ctx_generation;
-
-    if (cached_generation == now_generation &&
-        cached_path[0] != '\0' &&
-        strcmp(cached_path, path) == 0) {
-        return cached_status;
-    }
-
     char action[64];
     memset(action, 0, sizeof(action));
 
     int status = resolve_policy(path, action, NULL);
-
-    cached_generation = now_generation;
-    snprintf(cached_path, sizeof(cached_path), "%s", path);
-    cached_status = status;
 
     return status;
 }
