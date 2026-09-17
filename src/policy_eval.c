@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
 
 static int is_no_condition(const char *value)
 {
@@ -377,6 +378,88 @@ static void set_action(char *out_action, size_t size, const char *value)
     }
 }
 
+#define BT_TIMEOUT_SEC       30
+#define WIFI_TIMEOUT_SEC     90
+#define PROCESS_TIMEOUT_SEC   5
+#define GATEWAY_TIMEOUT_SEC  90
+#define DEVICE_TIMEOUT_SEC   30
+
+static int timestamp_expired(time_t now, time_t updated_at,
+                             double timeout_sec)
+{
+    return now == (time_t)-1 ||
+           updated_at <= 0 ||
+           updated_at > now ||
+           difftime(now, updated_at) > timeout_sec;
+}
+
+static int policy_context_timeout(
+    const char *wifi, const char *bt, const char *process,
+    const char *network, const char *device,
+    const Context *context, time_t now)
+{
+    const char *wifi_values = NULL;
+    const char *bt_values = NULL;
+    const char *process_values = NULL;
+    const char *network_values = NULL;
+    const char *device_values = NULL;
+
+    if (!parse_context_condition(wifi, &wifi_values) ||
+        !parse_context_condition(bt, &bt_values) ||
+        !parse_context_condition(process, &process_values) ||
+        !parse_context_condition(network, &network_values) ||
+        !parse_context_condition(device, &device_values)) {
+        return 1;
+    }
+
+    /* 정책에서 실제로 사용하는 문맥만 갱신시간을 검사한다. */
+    if (!wifi_values && !bt_values && !process_values &&
+        !network_values && !device_values) {
+        return 0;
+    }
+    if (context == NULL) return 1;
+
+    if (wifi_values &&
+        timestamp_expired(now, context->wifi_updated_at, WIFI_TIMEOUT_SEC))
+        return 1;
+    if (bt_values &&
+        timestamp_expired(now, context->bt_updated_at, BT_TIMEOUT_SEC))
+        return 1;
+    if (process_values &&
+        timestamp_expired(now, context->process_updated_at, PROCESS_TIMEOUT_SEC))
+        return 1;
+    if (device_values &&
+        timestamp_expired(now, context->device_updated_at, DEVICE_TIMEOUT_SEC))
+        return 1;
+
+    if (network_values) {
+        char buf[4096];
+        snprintf(buf, sizeof(buf), "%s", network_values);
+        char *saveptr = NULL;
+        for (char *token = strtok_r(buf, ",", &saveptr);
+             token != NULL;
+             token = strtok_r(NULL, ",", &saveptr)) {
+            token = trim_spaces(token);
+            if (strncmp(token, "gw:", 3) == 0 ||
+                strncmp(token, "subnet:", 7) == 0 ||
+                strncmp(token, "vpn:", 4) == 0) {
+                if (timestamp_expired(now, context->gateway_updated_at,
+                                      GATEWAY_TIMEOUT_SEC))
+                    return 1;
+            } else if (strncmp(token, "connected_wifi:", 15) == 0) {
+                if (timestamp_expired(now, context->connected_wifi_updated_at,
+                                      WIFI_TIMEOUT_SEC))
+                    return 1;
+            } else if (strncmp(token, "connected_bt:", 13) == 0) {
+                if (timestamp_expired(now, context->connected_bt_updated_at,
+                                      BT_TIMEOUT_SEC))
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int policy_eval_line_at(const char *policy_line, int current_hour,
                         int current_minute, int iso_weekday,
                      const Context *context, char *out_action,
@@ -451,6 +534,13 @@ int policy_eval_line_at(const char *policy_line, int current_hour,
     }
     if (equals_ignore_case(mode, "mismatch") &&
         !schedule_condition_is_valid(start, end, weekdays)) return POLICY_ALLOW;
+
+    /* 조건 비교와 match/mismatch 적용 전에 문맥 갱신시간을 검사한다. */
+    time_t now = time(NULL);
+    if (policy_context_timeout(wifi, bt, process, network, device, context, now)) {
+        set_action(out_action, out_action_size, POLICY_ACTION_CONTEXT_TIMEOUT);
+        return POLICY_DENY;
+    }
 
     int all_conditions_match = schedule_matches_ranges(start, end, weekdays, current_hour,
                                                         current_minute, iso_weekday) &&
