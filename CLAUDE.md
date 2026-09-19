@@ -180,7 +180,7 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
 
 | 파일 | 역할 |
 |---|---|
-| `QA/테스트_매트릭스.md` | 모듈·기능 111개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/테스트_매트릭스.md` | 모듈·기능 123개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
 | `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
 | `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다 |
@@ -251,7 +251,15 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
 - **`detector/*.c`** → `bt_detector_dbus`, `wifi_detector`, `gateway_detector`, `dev_detector`,
   `process_detector`. 각각 독립적으로 동작하며 신호 소스 하나씩을 폴링한다(D-Bus를 통한 BlueZ,
   `wpa_cli`, 기본 라우트/VPN 인터페이스, `libudev`, `/proc`). 결과를 `DetectorType`으로 태그된
-  `DGRAM_Event`로 만들어 aggregator 소켓에 `sendto()`한다. `process_detector`는 의도적으로 권한 없이
+  `DGRAM_Event`로 만들어 aggregator 소켓에 `sendto()`한다.
+
+  **값이 안 변해도 주기적으로 보내야 한다**(2026-09-20 확인 — `gateway_detector.c:272`는 30초
+  주기마다 변화 여부와 무관하게 보내고, `dev_detector.c:327`은 udev 이벤트가 없어도 10초마다
+  현재 목록을 재전송한다). 위 "문맥 갱신시간 초과 차단"이 `*_updated_at`만 보기 때문이다 —
+  변할 때만 보내면 **조용한 축(장치를 안 꽂거나 게이트웨이가 그대로인 상태)이 살아 있는데도
+  stale로 판정돼 잠긴다.** 감지기를 새로 만들거나 전송 조건을 바꿀 때는 이 계약을 먼저 볼 것.
+
+  `process_detector`는 의도적으로 권한 없이
   실행된다 — `/proc/PID/exe`를 읽기 때문에 현재 사용자가 소유한 프로세스만 볼 수 있으며, root 데몬을
   보려면 sudo로 실행하도록 바꿔야 한다.
 
@@ -296,6 +304,41 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   결과 코드는 `include/policy_eval.h`의 `enum PolicyStatus`다: `POLICY_ALLOW`(0), `POLICY_HIDE`(1),
   `POLICY_DENY`(2), `POLICY_READ_ONLY`(3), `POLICY_DENY_HIDE`(4), `POLICY_SHOW`(5),
   `POLICY_AUTO_RUN`(6).
+
+  **문맥 갱신시간 초과 차단**(2026-09-20 확인 — 구현돼 있다. 문서 네 곳이 "미구현"으로
+  남아 있던 것을 같은 날 정정했다) — 줄 하나를 평가할 때 조건 비교와 `mode` 적용보다
+  **먼저** `policy_context_timeout()`이 돈다. 그 줄이 **실제로 참조하는 축**의
+  `*_updated_at`이 임계를 넘었으면 조건과 무관하게 `POLICY_DENY`이고, 액션 문자열은
+  `CONTEXT_TIMEOUT_DENY`(`POLICY_ACTION_CONTEXT_TIMEOUT`, `policy_eval.h:8`)다
+  (`policy_eval.c:538`). **감지기를 죽여 문맥을 얼리는 우회를 막는 fail-close**다 —
+  정책을 건드리지 않고 판정을 고정하는 것이 원래 가능했다.
+
+  | 축 | 임계 | 보는 필드 |
+  |---|---|---|
+  | `bt` | 30초 | `bt_updated_at` |
+  | `wifi` | 90초 | `wifi_updated_at` |
+  | `process` | 5초 | `process_updated_at` |
+  | `device` | 30초 | `device_updated_at` |
+  | `network` 의 `gw:`/`subnet:`/`vpn:` | 90초 | `gateway_updated_at` |
+  | `network` 의 `connected_wifi:` | 90초 | `connected_wifi_updated_at` |
+  | `network` 의 `connected_bt:` | 30초 | `connected_bt_updated_at` |
+
+  상수는 `policy_eval.c:381-385`에 있다. `network` 필드는 **토큰별로 갈라서** 각기 다른
+  타임스탬프를 본다(`:433-458`).
+  - **조건이 `X`(무제약)인 축은 검사하지 않는다.** 안 그러면 감지기 없이 도는
+    `./test.sh webui` 구성과 시간 조건만 쓰는 정책까지 전부 잠긴다.
+  - 갱신시각이 `0`(감지기가 한 번도 안 뜸)이거나 **미래**인 것도 stale로 친다.
+  - 그래서 `gateway_detector`(30초)와 `dev_detector`(10초)의 **주기 재전송이 전제 조건**이다.
+    값이 안 변해도 보내야 조용한 축이 오판으로 잠기지 않는다.
+  - **막힌 이유가 사용자에게 안 보인다** — 팝업 경로는 전부 `notify_external("DENY_ACCESS")`
+    하나뿐이라 문맥이 낡아서 막힌 것인지 정책 때문인지 구분되지 않는다. 데몬 로그의
+    액션 문자열로만 갈린다.
+  - **`read` 캐시는 stale을 스스로 감지하지 않는다.** `ctx_watch()`는 `memcmp(Context)`만
+    보므로, 감지기가 멎으면 `*_updated_at`도 안 변해 `ctx_generation`이 안 올라간다.
+    다른 감지기가 살아 있으면 세대가 올라가 가려지지만, **aggregator가 멎으면 이미 열어 둔
+    파일은 계속 읽힌다**(`plans/PLAN_문맥신선도_2026-09-06.md` 2단계 미구현, 매트릭스 `E25`).
+  - **`api_server.py`의 미리보기와 `external_app.py`의 `auto_run`은 신선도를 보지 않는다** —
+    웹 UI 표시·자동 실행이 데몬 판정과 갈린다(매트릭스 `F10`·`H19`).
 
   정책 검사가 걸린 콜백은 `open`/`read`/`write`/`truncate`/`create`/`unlink`/`rename`/`mkdir`/
   `rmdir`/`chmod`/`readdir`(hide)/`getattr`·`opendir`(hide 계열만 `-ENOENT`)/`setxattr`·
@@ -366,13 +409,17 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   하나하나를 그대로 미러링하고 있으므로, 한쪽을 바꾸면 다른 쪽도 같이 바꿔야 한다 — 그렇지 않으면
   읽기 결과가 소리 없이 어긋난다(필드가 밀리면서 바뀐 필드 이후 모든 값이 쓰레기 값이 됨). 같은
   헤더에 있는 `DGRAM_Event`는 감지기 → aggregator 소켓 메시지의 와이어 포맷이며 `DetectorType` enum으로
-  태그된다.
+  태그된다. `Context` 끝의 `*_updated_at` 7필드(`caafs_struct.h:154-160`)는 aggregator가 해당
+  섹션을 갱신할 때만 쓰며, **정책 판정이 이 값으로 신선도를 본다** — 필드를 지우거나 갱신을
+  빠뜨리면 그 축을 쓰는 정책이 전부 차단된다.
 - **`include/caafs_socket.h`**는 aggregator와 모든 감지기가 공유하는 Unix 소켓 경로(`AGGREGATOR_SOCKET`)와
   FUSE 데몬의 외부 팝업용 소켓(`EXT_SOCK_PATH`)을 정의한다.
 - **`include/shm_context.h`**는 `SHM_NAME`/`SEM_NAME`을 정의하며, aggregator(writer),
   `caafs_daemon`(reader), `api_server.py`(reader), `cli_configurator.py`(reader)가 동일하게 사용한다.
-- **`include/policy_eval.h`**는 `enum PolicyStatus`와 `policy_eval_line()`을 선언한다. 구현은
-  `src/policy_eval.c`에 있고 `caafs_daemon`과 `tests/c/test_fuse_policy.c`가 함께 사용한다.
+- **`include/policy_eval.h`**는 `enum PolicyStatus`, 액션 문자열 상수
+  `POLICY_ACTION_CONTEXT_TIMEOUT`(`"CONTEXT_TIMEOUT_DENY"`), `policy_eval_line()`과
+  `policy_eval_line_at()`을 선언한다. 구현은 `src/policy_eval.c`에 있고 `caafs_daemon`과
+  `tests/c/test_fuse_policy.c`가 함께 사용한다.
 - **`include/action_event.h`**는 `ActionEvent`/`ActionType`을 정의하지만 **현재 어느 소스에서도
   include하지 않는다**(미사용 헤더).
 
