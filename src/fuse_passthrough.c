@@ -344,31 +344,59 @@ static void *ctx_watch(void *arg)
     Context prev;
     memset(&prev, 0, sizeof(prev));
 
+    /* 판정은 문맥 '값' 만이 아니라 '신선도' 와 '현재 시각' 에도 달려 있다.
+       값만 비교하면 aggregator 가 멎었을 때 메모리 내용이 그대로라 세대가 안 올라가고,
+       read 판정 캐시가 살아 이미 열어 둔 파일이 계속 읽힌다. 셋 다 무효화 조건으로 본다. */
+    unsigned int prev_stale = CTX_STALE_ALL;  /* 아직 아무것도 못 읽은 상태 */
+    long prev_minute = -1;                    /* 시간 조건용. 정책의 해상도가 1분이다 */
+
     int pending = 0;        /* 보낼 새로고침이 밀려 있는가 */
     time_t last_sent = 0;   /* 마지막으로 보낸 시각 */
 
     while (1) {
         Context current;
 
-        if (shm_snapshot(&current) == 0) {
-            if (memcmp(&current, &prev, sizeof(Context)) != 0) {
+        time_t now = time(NULL);
+
+        int snapshot_ok = (shm_snapshot(&current) == 0);
+
+        /* 스냅샷이 실패하면 current 는 안 채워져 있다 — 값 비교와 prev 갱신을 건너뛰고,
+           전 축 낡음으로 보아 캐시만 무효화한다. 다음 read 가 정책을 다시 평가하면
+           거기서도 문맥을 못 읽어 관문이 차단으로 떨어진다(fail-close). */
+        unsigned int stale = snapshot_ok
+                                 ? policy_context_stale_mask(&current, now)
+                                 : CTX_STALE_ALL;
+
+        long minute = (now == (time_t)-1) ? prev_minute : (long)(now / 60);
+
+        int value_changed = snapshot_ok &&
+                            memcmp(&current, &prev, sizeof(Context)) != 0;
+
+        if (value_changed ||
+            stale != prev_stale ||
+            minute != prev_minute) {
+
+            if (value_changed) {
                 prev = current;
-
-                /* 세대는 즉시 올린다. 새로고침 신호만 아래에서 몰아 보낸다. */
-                ctx_generation++;
-
-                /* 변화 자체는 빠짐없이 남긴다 */
-                write_log("[FUSE] Context changed. generation=%lu",
-                          ctx_generation);
-
-                pending = 1;
             }
+
+            prev_stale = stale;
+            prev_minute = minute;
+
+            /* 세대는 즉시 올린다. 새로고침 신호만 아래에서 몰아 보낸다. */
+            ctx_generation++;
+
+            /* 변화 자체는 빠짐없이 남긴다 */
+            write_log("[FUSE] Context changed. generation=%lu stale=0x%02x%s",
+                      ctx_generation,
+                      stale,
+                      snapshot_ok ? "" : " (snapshot failed)");
+
+            pending = 1;
         }
 
         /* 밀린 변화가 있고 간격이 지났으면 한 번만 보낸다.
            3초 안에 열 번 바뀌어도 pending 이 남아 있어 놓치지 않는다. */
-        time_t now = time(NULL);
-
         if (pending && (now - last_sent) >= REFRESH_MIN_INTERVAL_SEC) {
             write_log("[FUSE] Sending refresh signal.");
 
@@ -1405,18 +1433,27 @@ static int caf_open(const char *path,
 /* read 판정 캐시. 같은 경로를 문맥이 안 바뀐 동안 다시 읽을 때 재평가를 건너뛴다.
    스레드마다 한 칸씩 둔다. FUSE 는 멀티스레드로 콜백을 부른다.
    path: 마운트 기준 경로
+   out_action: 판정 액션 문자열을 받을 버퍼(NULL 가능). 문맥 갱신시간 초과로 막힌 것과
+               정책에 걸린 것을 로그·팝업에서 갈라 보이기 위해 같이 캐시한다.
    반환: PolicyStatus */
-static int read_policy_status(const char *path)
+static int read_policy_status(const char *path,
+                              char *out_action,
+                              size_t out_action_size)
 {
     static __thread unsigned long cached_generation = 0;
     static __thread char cached_path[PATH_MAX] = {0};
     static __thread int cached_status = POLICY_ALLOW;
+    static __thread char cached_action[64] = {0};
 
     unsigned long now_generation = ctx_generation;
 
     if (cached_generation == now_generation &&
         cached_path[0] != '\0' &&
         strcmp(cached_path, path) == 0) {
+        if (out_action != NULL && out_action_size > 0) {
+            snprintf(out_action, out_action_size, "%s", cached_action);
+        }
+
         return cached_status;
     }
 
@@ -1428,6 +1465,11 @@ static int read_policy_status(const char *path)
     cached_generation = now_generation;
     snprintf(cached_path, sizeof(cached_path), "%s", path);
     cached_status = status;
+    snprintf(cached_action, sizeof(cached_action), "%s", action);
+
+    if (out_action != NULL && out_action_size > 0) {
+        snprintf(out_action, out_action_size, "%s", action);
+    }
 
     return status;
 }
@@ -1439,12 +1481,23 @@ static int caf_read(const char *path,
                     struct fuse_file_info *fi)
 {
     /* 문맥이 바뀌면 이미 열어 둔 파일이라도 여기서 막힌다. */
-    int policy_status = read_policy_status(path);
+    char policy_action[64];
+    memset(policy_action, 0, sizeof(policy_action));
+
+    int policy_status = read_policy_status(path,
+                                           policy_action,
+                                           sizeof(policy_action));
 
     if (policy_status == POLICY_DENY ||
         policy_status == POLICY_DENY_HIDE) {
-        write_log("[BLOCK] op=read path=%s status=%d", path, policy_status);
-        notify_external("DENY_ACCESS", path);
+        /* 액션을 같이 남긴다 — 상태 코드만으로는 정책 차단과
+           문맥 갱신시간 초과(CONTEXT_TIMEOUT)가 구분되지 않는다. */
+        write_log("[BLOCK] op=read path=%s status=%d action=%s",
+                  path,
+                  policy_status,
+                  policy_action);
+        notify_external(policy_action[0] != '\0' ? policy_action : "DENY_ACCESS",
+                        path);
         return -EACCES;
     }
 

@@ -393,6 +393,37 @@ static int timestamp_expired(time_t now, time_t updated_at,
            difftime(now, updated_at) > timeout_sec;
 }
 
+/* 7축의 낡음 여부를 비트로 모은다.
+   판정(아래 policy_context_timeout)은 정책이 참조하는 축만 보지만, 이쪽은
+   호출자가 "신선도 상태가 바뀌었나" 만 알면 되므로 전부 계산한다.
+   임계와 낡음의 정의는 위 timestamp_expired() 를 그대로 쓴다 — 값을 복사하면
+   판정과 어긋나고, 그 어긋남은 로그에도 안 남는다. */
+unsigned int policy_context_stale_mask(const Context *context, time_t now)
+{
+    if (context == NULL) {
+        return CTX_STALE_ALL;
+    }
+
+    unsigned int mask = 0;
+
+    if (timestamp_expired(now, context->wifi_updated_at, WIFI_TIMEOUT_SEC))
+        mask |= CTX_STALE_WIFI;
+    if (timestamp_expired(now, context->bt_updated_at, BT_TIMEOUT_SEC))
+        mask |= CTX_STALE_BT;
+    if (timestamp_expired(now, context->process_updated_at, PROCESS_TIMEOUT_SEC))
+        mask |= CTX_STALE_PROCESS;
+    if (timestamp_expired(now, context->device_updated_at, DEVICE_TIMEOUT_SEC))
+        mask |= CTX_STALE_DEVICE;
+    if (timestamp_expired(now, context->gateway_updated_at, GATEWAY_TIMEOUT_SEC))
+        mask |= CTX_STALE_GATEWAY;
+    if (timestamp_expired(now, context->connected_wifi_updated_at, WIFI_TIMEOUT_SEC))
+        mask |= CTX_STALE_CONNECTED_WIFI;
+    if (timestamp_expired(now, context->connected_bt_updated_at, BT_TIMEOUT_SEC))
+        mask |= CTX_STALE_CONNECTED_BT;
+
+    return mask;
+}
+
 static int policy_context_timeout(
     const char *wifi, const char *bt, const char *process,
     const char *network, const char *device,

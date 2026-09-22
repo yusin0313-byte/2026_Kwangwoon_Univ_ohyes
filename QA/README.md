@@ -90,15 +90,30 @@ python3 QA/tools/fake_context.py --show       # 현재 값 확인
 `테스트_매트릭스.md` 기준.
 
 ```
-전체 116 항목                             (2026-09-14 기준)
-  ✅ 자동 검증됨      63  (54%)
+전체 124 항목                             (2026-09-20 기준)
+  ✅ 자동 검증됨      70  (56%)
   🟥 고쳐야 할 결함    1  ← H13(저장 대화상자)
-  🔒 범위 밖·안 고침   5  ← D9 · D10 · D11 · D12 · J1(CLI legacy)
+  🔒 범위 밖·안 고침   6  ← D9 · D10 · D11 · D12 · J1(CLI legacy) · E24(도달 불가)
   🟡 부분·간접 검증    5
-  🔶 반자동            8
-  🔴 수동             21
-  ⬜ 아무도 안 봄     13  ← 사각지대. `사각지대.md` 참조
+  🔶 반자동            9
+  🔴 수동             23
+  ⬜ 아무도 안 봄     10  ← 사각지대
 ```
+
+- (2026-09-20 — **문맥 갱신시간 초과 차단 7항목 등록(116 → 123) 후 같은 날 `C2-1` 을
+  더해 124.** `D16`·`D17` 은 `test_fuse_policy.c` 에 어서션이 붙어 ✅ 로 올라갔고,
+  `사각지대.md` 는 `E26`·`F10`·`H19` 를 받아 **7 → 10** 으로 맞춰 두었다.
+  `C2-1` 은 `wifi_detector` 의 스캔 실패 재시도이며 `QA/tools/fake_wpa_cli.sh` 로 확인한다)
+
+- (2026-09-20 실측 — **`make qa` 전 항목 통과.** 빌드 PASS / 단위 PASS(C 4파일 ·
+  Python 95) / e2e **PASS 69 · FAIL 0**. 신선도 관문이 들어온 뒤 픽스처 셋
+  (`test_fuse_policy.c` · `test_policy_edge.c` · `fake_context.py`)을 고쳐 복구한 결과다)
+
+- (2026-09-20 재실행 — **`read` 캐시가 신선도를 보도록 고친 뒤 `make qa` PASS 69 / FAIL 0.**
+  열어 둔 fd 차단도 손으로 확인했다(`Doc/claude/read_판정_캐시.md` §5).
+  **이 네 파일을 고칠 때는 `make clean` 과 `make -C tests/c clean` 을 먼저 할 것** —
+  두 Makefile 다 헤더 의존성이 없어 그냥 돌리면 옛 오브젝트로 통과한다.
+  같은 실측에서 `E27`(페이지 캐시가 `read` 판정을 우회)이 드러났다)
 
 - (2026-08-27 실측 — **`make qa` 전 항목 통과.** 빌드 PASS / 단위 PASS(C 4파일 · Python 59) /
   e2e **PASS 69 · FAIL 0 · KNOWN-FAIL 0**. 2026-08-14 이후 처음으로 초록불이며, 그 사이
@@ -117,8 +132,9 @@ python3 QA/tools/fake_context.py --show       # 현재 값 확인
 - (2026-08-25 확인 — `E12`·`E13`·`E15`·`E21`~`E23` 은 코드가 이미 고쳐졌지만 상태 기호는
   ⬜·🟥 그대로다. 고쳐진 것과 **누가 보는 것**은 다르다. **어서션을 붙이는 데 2~3시간이면
   되고, 지금 가장 먼저 할 일이다.**)
-- (2026-09-14 — `E12` 는 어서션이 있어 ✅ 로 올라갔고(`tests/c/test_fuse_integration.c:171`),
-  `E13` 도 어서션을 붙였다. **아직 실행 전이라 기호는 ⬜ 다** — `make test-c` 가 통과하면 ✅ 로 올린다.)
+- ~~(2026-09-14 — `E12` 는 어서션이 있어 ✅ 로 올라갔고, `E13` 도 어서션을 붙였다.
+  **아직 실행 전이라 기호는 ⬜ 다.**)~~ (2026-09-17 — 실행했다. `E13`·`E15`·`E21`~`E23` 이
+  ⬜ → ✅, `make test-c` 전부 PASS. 원문 `테스트결과/09170008/`)
 
 `⬜` 중 위험도가 높은 것은 없다(2026-08-25 확인). 자세한 결함 내역은
 `QA/autorun/결과_및_다음단계.md`(auto_close)와 `QA/사각지대.md`.
@@ -129,6 +145,46 @@ python3 QA/tools/fake_context.py --show       # 현재 값 확인
 
 여기부터는 필요할 때만 본다.
 
+## 어떻게 짜여 있나
+
+`run_qa.sh` 하나가 진입점이고, 단위 테스트는 **직접 구현하지 않고 `make test` 를 부른다.**
+
+```
+  make qa
+     │
+     ▼
+  QA/run_qa.sh ─── 사전 점검 ── aggregator 와 fake_context 동시 기동 금지
+     │                          (둘 다 공유 메모리 writer 라 서로 덮어쓴다)
+     ├─→ 빌드            make · make -C detector
+     ├─→ 단위            make test            → tests/ 에 위임
+     └─→ e2e             QA/e2e/01~07_*.sh
+              │
+              ├── qa_lib.sh        마운트·정리·assert·집계 (공통 함수)
+              └── fake_context.py  하드웨어 없이 문맥 주입
+              │
+              ▼
+        QA/.last_report.md      실패 시 재현 명령과 소스 위치까지
+
+  make qa-autorun ─→ QA/autorun/run.sh  15회차          → QA/.last_autorun.md  (X11)
+  make qa-manual  ─→ QA/manual_qa.sh    사람이 p/f/h/s  → QA/.last_manual_report.md
+```
+
+e2e 한 편의 뼈대는 전부 같다. `qa_lib.sh` 가 그 뼈대를 쥐고 있다.
+
+```
+qa_init      이름·제목 등록, --only 처리
+qa_setup     mktemp -d 로 마운트 지점, /tmp/fuse_root/.qa_<PID>/ 에 백킹,
+             데몬 기동 (sudo 없이 — 사용자 권한이면 allow_other 가 불필요)
+qa_context   fake_context.py 로 문맥 주입
+qa_mkfile / qa_set_policy      시험 파일과 정책
+qa_assert_visible / _hidden / _readable / _denied / _write_denied / …
+qa_known_fail                  알려진 결함은 KNOWN-FAIL 로 집계
+qa_report    PASS/FAIL/KNOWN-FAIL 합산
+qa_teardown  trap 으로 항상 정리 (언마운트·임시 디렉터리 삭제)
+```
+
+**정리는 `trap` 이 보장한다** — 중간에 실패해도 마운트가 남지 않는다.
+
 ## 파일 구성
 
 ```
@@ -136,12 +192,14 @@ QA/
 ├── README.md               ← 지금 이 파일. 진입점
 ├── 명령어_설명.md          ← **make 타겟이 각각 뭘 하는지**
 ├── 확인하는_법.md          ← **명령만 알면 될 때. 96개 + 손으로 보는 15개**
-├── 테스트_매트릭스.md       무엇을 테스트해야 하는가 (111개 항목 전수 목록)
+├── 테스트_매트릭스.md       무엇을 테스트해야 하는가 (124개 항목 전수 목록)
 ├── 수동_체크리스트.md       사람이 직접 확인해야 하는 것 (정본)
-├── 사각지대.md              아무도 안 보는 15개만 모은 것 + 닫는 순서
+├── 사각지대.md              아무도 안 보는 것만 모은 것 + 닫는 순서
+├── .gitignore               실행 산출물(.last_*.md · .artifacts/)은 커밋 안 한다
 ├── tools/
 │   ├── README.md             도구 사용법
 │   ├── fake_context.py     ✅ 하드웨어 없이 문맥 주입
+│   ├── fake_wpa_cli.sh     ✅ WiFi 스캔 실패 주입 (PATH 가로채기)
 │   └── qa_lib.sh           ✅ e2e 공통 함수 (assert, 마운트, 집계)
 ├── e2e/
 │   ├── README.md             시나리오 목록·결과 읽는 법

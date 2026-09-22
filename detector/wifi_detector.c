@@ -84,7 +84,19 @@ static int scan_wifi(Wifi *wifis)
     /* Wi-Fi 스캔 완료 대기 */
     sleep(5);
 
-    FILE *fp = popen("wpa_cli scan_results", "r");
+    /*
+     * stderr 를 버리는 이유 — curses 로 화면을 그리는 중이기 때문이다.
+     * popen 은 자식의 stdout 만 파이프로 가져오고 stderr 는 부모의 것을
+     * 그대로 물려주므로, wpa_cli 의 오류 메시지("Failed to connect to
+     * non-global ctrl_ifname" 등)가 파이프를 거치지 않고 터미널에 직접
+     * 찍혀 화면을 덮는다. curses 는 그 글자를 자기 버퍼에 없는 것으로
+     * 알아 지우지도 못한다.
+     *
+     * 판정에는 영향이 없다. 아래 fgets 는 stdout 만 읽으므로 결과가 같고,
+     * 오류가 stderr 로만 나가면 stdout 이 0줄이 되어 첫 fgets 가 NULL —
+     * 즉 -1(스캔 실패)로 이어진다. 그 경로가 실패 감지의 근거다.
+     */
+    FILE *fp = popen("wpa_cli scan_results 2>/dev/null", "r");
 
     if (fp == NULL) {
         fprintf(stderr, "popen failed: %s\n", strerror(errno));
@@ -499,7 +511,13 @@ int main(void)
              */
             consecutive_scan_failures++;
 
-            mvprintw(1,
+            /*
+             * 12행에 찍는 이유 — 1행은 scan_wifi() 가 성공할 때마다 그리는
+             * 구분선 자리이고(:145 부근), 2~7행은 AP 목록, 9·10행은 전송
+             * 상태가 쓴다. 겹치면 복구 직후 한 주기 동안 구분선이 지워진 채
+             * 남는다.
+             */
+            mvprintw(12,
                      0,
                      "[WIFI] scan failed (%d) - retry next cycle",
                      consecutive_scan_failures);
@@ -511,7 +529,7 @@ int main(void)
             if (consecutive_scan_failures > 0) {
                 consecutive_scan_failures = 0;
 
-                move(1, 0);
+                move(12, 0);
                 clrtoeol();
                 refresh();
             }

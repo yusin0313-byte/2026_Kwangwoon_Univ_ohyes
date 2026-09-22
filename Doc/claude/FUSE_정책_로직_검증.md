@@ -65,9 +65,10 @@ fail-close 로 뒤집혔다 — xattr 을 못 읽으면 `POLICY_DENY` 다. **파
 | F-10 | 🟡 | `strtok_r`가 빈 필드를 삼켜 필드 위치가 밀림 | `policy_eval.c:183-187` |
 | F-11 | ⚪ | **부분 해결.** hide 정책 검사는 추가됨 → 숨긴 파일의 존재·크기는 막힘. **`deny`(hide 아님) 폴더의 `opendir` 통과는 그대로** | `fuse_passthrough.c` `caf_getattr` `caf_opendir` |
 | F-12 | ⚪ | `start=9, end=X` 형태는 영구히 매칭되지 않음 | `policy_eval.c:53-57` |
-| F-14 | 🟠 | **문맥이 멈춰도 이미 열어 둔 파일은 계속 읽힌다.** `ctx_watch()` 가 문맥 덩어리의 변화만 보므로 aggregator 가 멎으면 `ctx_generation` 이 안 올라가고 `read_policy_status()` 캐시가 산다. 다른 감지기가 살아 있으면 가려진다 | `fuse_passthrough.c` `ctx_watch()`·`read_policy_status()` (매트릭스 `E26`) |
+| F-14 | ✅ | ~~**문맥이 멈춰도 이미 열어 둔 파일은 계속 읽힌다.**~~ → **2026-09-20 수정·실측 확인.** 캐시 무효화 조건이 값 변화 하나에서 **낡음 전이·스냅샷 실패·분 경계** 넷으로 넓어졌다. 열어 둔 fd 가 1초 안에 `EACCES`. 회귀 감시(자동)는 아직 없다 | `fuse_passthrough.c:340`, `policy_eval.c:401` (매트릭스 `E26`) |
+| F-17 | 🟠 | **커널 페이지 캐시가 `read` 판정을 우회한다.** FUSE 기본 설정이라 같은 fd 로 같은 오프셋을 다시 읽으면 `caf_read` 가 **호출되지 않는다** — 캐시를 버리면 막히고 안 버리면 계속 읽힌다(2026-09-20 대조 실측). **F-6·F-14 가 둘 다 이 전제 위에 있었다.** `caf_open` 의 `fi->direct_io = 1` 로 닫히나 성능·`mmap` 영향 확인이 필요 | `fuse_passthrough.c` `caf_open` (매트릭스 `E27`, P0-38) |
 | F-15 | 🟠 | **미리보기와 `auto_run` 이 신선도를 안 본다.** 관문이 C 파서에만 들어가 있어, 문맥이 낡으면 데몬은 차단하는데 웹 UI 는 통과로 표시하고 `auto_run` 은 파일을 계속 연다 | `api_server.py` `_policy_severity()`, `external_app.py` `_parse_policy()` (매트릭스 `F10`·`H19`) |
-| F-16 | ⚪ | **stale 차단이 팝업에서 구분되지 않는다.** 전 경로가 `notify_external("DENY_ACCESS")` 하나라 사용자는 정책 때문인지 감지기 고장인지 알 수 없다. 데몬이 만든 `CONTEXT_TIMEOUT_DENY` 는 로그에만 남는다 | `fuse_passthrough.c` `notify_external()` |
+| F-16 | ⚪ | **부분 해결.** `read` 차단은 판정 액션을 그대로 보내 `CONTEXT_TIMEOUT` 이 갈리고 `show_popup()` 이 제목·문구를 구분한다(2026-09-20). **`caf_open` 과 `check_modification_policy` 는 아직 `notify_external("DENY_ACCESS")` 고정** — 파일을 *열* 때 막히는 쪽이 주 경로라 여기가 남으면 절반이다. 둘 다 `action` 버퍼를 이미 갖고 있다 | `fuse_passthrough.c` `caf_open`·`check_modification_policy` |
 
 ---
 

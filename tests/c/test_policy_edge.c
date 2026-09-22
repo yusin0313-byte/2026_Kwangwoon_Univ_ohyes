@@ -53,6 +53,29 @@
 #include "../../src/fuse_passthrough.c"
 #undef main
 
+/* 신선도 관문을 통과하는 문맥을 만든다.
+ *
+ * 이 파일의 검사는 대부분 조건이 전부 X 라 문맥이 필요 없다(관문은 정책이
+ * **실제로 참조하는 축**만 본다). 그런데 D9-3 은 빈 필드로 자리가 밀리면서
+ * device 조건이 생기는 경우라 관문을 탄다. 그때 문맥을 NULL 로 넘기면
+ * 파서 결함이 아니라 관문에 먼저 걸려(CONTEXT_TIMEOUT) 결함의 실제 증상을
+ * 못 본다. 데몬은 신선한 문맥을 주므로 이쪽이 실환경과 같다. */
+static Context fresh_context(void)
+{
+    Context context = {0};
+    time_t now = time(NULL);
+
+    context.bt_updated_at = now;
+    context.connected_bt_updated_at = now;
+    context.wifi_updated_at = now;
+    context.connected_wifi_updated_at = now;
+    context.process_updated_at = now;
+    context.gateway_updated_at = now;
+    context.device_updated_at = now;
+
+    return context;
+}
+
 /*===========================================================================
  * 집계
  *===========================================================================*/
@@ -230,8 +253,10 @@ static void test_d9_empty_field_shifts_parsing(void)
      * action 이 "true" 라 아무 액션에도 안 걸리고, 게다가 device 조건이
      * 붙어버려 어차피 불일치한다. **정책이 조용히 사라진다.**
      */
+    /* 밀린 결과 device 조건이 생기므로 신선한 문맥이 필요하다 — 위 fresh_context() 주석 참조 */
+    Context context = fresh_context();
     known_defect("D9-3", "10필드에서 하나 비면 action·device 가 밀린다",
-                 policy_eval_line("r|X|X||X|X|X|X|read_only|true", 12, NULL, NULL, 0),
+                 policy_eval_line("r|X|X||X|X|X|X|read_only|true", 12, &context, NULL, 0),
                  POLICY_ALLOW,
                  POLICY_READ_ONLY);
 }
