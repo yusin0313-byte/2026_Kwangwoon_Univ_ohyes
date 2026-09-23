@@ -3,7 +3,7 @@
  * QA-WHAT:  실제 xattr 로 폴더 상속·우선순위·변경 콜백 차단
  * QA-NEEDS: 리눅스(xattr). 마운트는 불필요
  * QA-RUN:   make test-c
- * QA-COVERS: E1 E2 E3 E8~E11 E12 E13 E14 E15 E21 E22 E23
+ * QA-COVERS: E1 E2 E3 E8~E11 E12 E13 E14 E15 E21 E22 E23 E28 E29
  */
 #include <assert.h>
 #include <errno.h>
@@ -225,6 +225,42 @@ static void test_read_is_blocked_when_context_changes(void)
     assert(caf_release("/read_check/file.txt", &fi) == 0);
 }
 
+/*
+ * E28·E29 — read 판정 캐시의 TTL(1초).
+ *
+ * 세대를 올리지 않은 채 정책만 바꾼다. 이것이 두 상황을 같이 흉내 낸다 —
+ * 웹 UI 가 백킹 파일에 정책을 써서 데몬이 모르는 경우(E28)와
+ * ctx_watch 가 멈춰 세대가 안 오르는 경우(E29). 둘 다 캐시가 1초를
+ * 넘기면 다시 판정해 막혀야 한다.
+ */
+static void test_read_cache_expires_without_generation_change(void)
+{
+    make_directory("/read_ttl");
+    make_file("/read_ttl/file.txt");
+
+    struct fuse_file_info fi = {0};
+    fi.flags = O_RDONLY;
+    assert(caf_open("/read_ttl/file.txt", &fi) == 0);
+
+    char buf[8] = {0};
+    assert(caf_read("/read_ttl/file.txt", buf, 4, 0, &fi) == 4);  /* 여기서 캐시가 찬다 */
+
+    /* 정책만 바꾸고 ctx_generation 은 건드리지 않는다 */
+    set_policy("/read_ttl/file.txt", "readttl|X|X|deny");
+
+    /* 같은 초 안이면 캐시가 살아 있을 수 있으므로 다음 초까지 기다린다.
+       sleep(1) 대신 초가 바뀌는 순간까지만 기다려 테스트 시간을 줄인다. */
+    time_t start = time(NULL);
+    for (int i = 0; i < 150 && time(NULL) == start; i++) {
+        usleep(10000);   /* 10ms × 최대 150 = 1.5초 */
+    }
+    assert(time(NULL) != start);
+
+    assert(caf_read("/read_ttl/file.txt", buf, 4, 0, &fi) == -EACCES);
+
+    assert(caf_release("/read_ttl/file.txt", &fi) == 0);
+}
+
 /* 공유 메모리 대신 지역 버퍼를 문맥으로 붙인다 — aggregator 없이 돌리기 위한 것 */
 static Context fake_context;
 static sem_t fake_sema;
@@ -318,6 +354,7 @@ static void cleanup(void)
         "/hidden_folder/secret.txt",
         "/readonly_parent/file.txt",
         "/read_check/file.txt",
+        "/read_ttl/file.txt",
         "/hidden_probe/secret.txt",
         "/rank_order.txt",
         "/rank_reverse.txt",
@@ -330,6 +367,7 @@ static void cleanup(void)
         "/hidden_folder",
         "/readonly_parent",
         "/read_check",
+        "/read_ttl",
         "/hidden_probe",
     };
 
@@ -362,6 +400,7 @@ int main(void)
     test_deny_hide_directory_listing_rules();
     test_read_only_parent_blocks_modifying_callbacks();
     test_read_is_blocked_when_context_changes();
+    test_read_cache_expires_without_generation_change();
     test_hide_blocks_getattr_and_opendir();
     test_deny_hide_wins_regardless_of_order();
     test_context_snapshot_is_atomic();

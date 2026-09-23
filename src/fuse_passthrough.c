@@ -1467,6 +1467,9 @@ static int caf_open(const char *path,
 
 /* read 판정 캐시. 같은 경로를 문맥이 안 바뀐 동안 다시 읽을 때 재평가를 건너뛴다.
    스레드마다 한 칸씩 둔다. FUSE 는 멀티스레드로 콜백을 부른다.
+   캐시는 같은 초 안에서만 쓴다(TTL 1초). 세대만으로는 부족한 경우가 둘 있다 —
+   정책은 api_server.py 가 백킹 파일에 직접 써서 데몬이 바뀐 줄 모르고,
+   ctx_watch 가 멈추면 세대가 영영 안 올라 첫 판정이 굳는다(fail-open).
    path: 마운트 기준 경로
    out_action: 판정 액션 문자열을 받을 버퍼(NULL 가능). 문맥 갱신시간 초과로 막힌 것과
                정책에 걸린 것을 로그·팝업에서 갈라 보이기 위해 같이 캐시한다.
@@ -1476,13 +1479,18 @@ static int read_policy_status(const char *path,
                               size_t out_action_size)
 {
     static __thread unsigned long cached_generation = 0;
+    static __thread time_t cached_at = 0;          /* 캐시한 시각(초) */
     static __thread char cached_path[PATH_MAX] = {0};
     static __thread int cached_status = POLICY_ALLOW;
     static __thread char cached_action[64] = {0};
 
     unsigned long now_generation = ctx_generation;
+    time_t now = time(NULL);
 
-    if (cached_generation == now_generation &&
+    /* 시각을 못 읽으면(-1) 캐시를 안 쓰고 다시 판정한다 */
+    if (now != (time_t)-1 &&
+        now == cached_at &&
+        cached_generation == now_generation &&
         cached_path[0] != '\0' &&
         strcmp(cached_path, path) == 0) {
         if (out_action != NULL && out_action_size > 0) {
@@ -1498,6 +1506,7 @@ static int read_policy_status(const char *path,
     int status = resolve_policy(path, action, NULL);
 
     cached_generation = now_generation;
+    cached_at = now;
     snprintf(cached_path, sizeof(cached_path), "%s", path);
     cached_status = status;
     snprintf(cached_action, sizeof(cached_action), "%s", action);

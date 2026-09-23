@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
 # QA-LEVEL: L2
-# QA-WHAT:  문맥이 낡으면 이미 열어 둔 파일도 막히는가 (read 판정 캐시 + 신선도)
+# QA-WHAT:  문맥이 낡거나 정책이 바뀌면 이미 열어 둔 파일도 막히는가 (read 판정 캐시)
 # QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
 # QA-RUN:   bash QA/e2e/08_stale_read.sh   (전체는 make qa-e2e)
-# QA-COVERS: E26(read 캐시와 stale) D16(초과 시 차단) D17(무제약 축 제외)
+# QA-COVERS: E26(read 캐시와 stale) D16(초과 시 차단) D17(무제약 축 제외) E28(정책 변경과 열린 fd)
 #
 # 08 — 문맥 갱신시간 초과와 read 판정 캐시
 #
@@ -33,6 +33,9 @@ qa_info "정책 r_stale|X|X|${TARGET_BSSID}|X|X|X|X|deny  (wifi 축만 참조)"
 # 정책 없는 파일. 낡음은 **정책이 참조하는 축**만 보므로 이쪽은 영향이 없어야 한다.
 qa_mkfile "no_policy.txt" "always-readable"
 
+# 케이스 6 용. 처음엔 정책이 없고, 열어 둔 뒤에 정책을 건다.
+qa_mkfile "policy_change.txt" "before-policy"
+
 # ---------------------------------------------------------------------------
 # 열어 둔 fd 가 막히는지 본다.
 #
@@ -58,6 +61,33 @@ assert_open_fd_blocks_when_stale() {
                    "문맥이 낡으면 EACCES" \
                    "$output" \
                    "src/fuse_passthrough.c:340 ctx_watch / :1439 read_policy_status" ;;
+    esac
+}
+
+# 열어 둔 fd 에 대해 **정책만** 바꿨을 때 막히는지 본다(E28).
+# 정책은 백킹 파일에 직접 쓴다 — 웹 UI 와 같은 경로라 데몬은 변화를 모르고,
+# read 판정 캐시의 TTL(1초)로만 막힌다. 대기 창을 2초로 좁혀 둔 이유는 probe 머리 주석.
+assert_open_fd_blocks_when_policy_changes() {
+    local relative_path="$1" policy="$2" label="$3"
+    local probe output status
+
+    probe="$QA_LIB_DIR/stale_read_probe.py"
+    output="$(python3 "$probe" --policy \
+                  "$(qa_view_path "$relative_path")" \
+                  "$QA_LIB_DIR/fake_context.py" "$OTHER_BSSID" \
+                  "$(qa_backing_path "$relative_path")" "$policy" 2>&1)"
+    status=$?
+
+    case "$status" in
+        0) qa_pass "$label (${output})" ;;
+        2) qa_fail "$label" \
+                   "정책을 걸기 전에는 읽혀야 함" \
+                   "$output" \
+                   "정책 없는 파일이 처음부터 막혔다 — 상위 폴더 정책이나 문맥 주입 확인" ;;
+        *) qa_fail "$label" \
+                   "정책을 걸면 2초 안에 EACCES" \
+                   "$output" \
+                   "src/fuse_passthrough.c read_policy_status — 캐시 TTL(cached_at)" ;;
     esac
 }
 # ---------------------------------------------------------------------------
@@ -107,6 +137,17 @@ qa_case "5. 문맥이 다시 신선해지면 복귀한다"
 
     qa_assert_visible  "stale_target.txt"
     qa_assert_readable "stale_target.txt" "fresh-content"
+fi
+
+# ---------------------------------------------------------------------------
+if qa_should_run 6; then
+qa_case "6. 열어 둔 fd — 문맥은 그대로, 정책만 걸면 막힌다 (E28)"
+
+    # 조건이 전부 X 인 deny — 신선도와 무관하게 "정책이 바뀌었다" 만 본다
+    assert_open_fd_blocks_when_policy_changes \
+        "policy_change.txt" \
+        "r_change|X|X|X|X|X|X|X|deny" \
+        "열어 둔 fd 가 새 정책에 차단됨"
 fi
 
 qa_report

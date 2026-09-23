@@ -67,16 +67,20 @@ if (shm_snapshot(&current) == 0) {
 ### 2-2. 스레드별 1칸 캐시
 
 ```c
-/* :1409 */
+/* :1477 (액션 문자열 캐시는 생략) */
 static int read_policy_status(const char *path)
 {
     static __thread unsigned long cached_generation = 0;
+    static __thread time_t cached_at = 0;          /* 캐시한 시각(초) */
     static __thread char cached_path[PATH_MAX] = {0};
     static __thread int cached_status = POLICY_ALLOW;
 
     unsigned long now_generation = ctx_generation;
+    time_t now = time(NULL);
 
-    if (cached_generation == now_generation &&
+    if (now != (time_t)-1 &&
+        now == cached_at &&                        /* 같은 초 안에서만 */
+        cached_generation == now_generation &&
         cached_path[0] != '\0' &&
         strcmp(cached_path, path) == 0) {
         return cached_status;          /* 재평가 없이 반환 */
@@ -85,6 +89,7 @@ static int read_policy_status(const char *path)
     int status = resolve_policy(path, action, NULL);
 
     cached_generation = now_generation;
+    cached_at = now;
     snprintf(cached_path, sizeof(cached_path), "%s", path);
     cached_status = status;
 
@@ -96,9 +101,13 @@ static int read_policy_status(const char *path)
 스레드마다 한 칸씩 나눠 가지면 락 없이 된다. 칸이 하나뿐이라 경로가 바뀌면 그냥 덮어쓴다 —
 `read` 는 같은 파일을 연달아 읽는 패턴이라 이것으로 충분하다.
 
-**무효화가 시간 기반이 아니라 세대 기반이다.** "몇 초 지났으니 다시 보자"가 아니라
+~~**무효화가 시간 기반이 아니라 세대 기반이다.** "몇 초 지났으니 다시 보자"가 아니라
 "문맥이 바뀌었으니 다시 보자"다. 그래서 문맥이 안 바뀌면 캐시가 계속 유효하고,
-바뀌면 다음 `read` 에서 즉시 재평가된다. 감시 주기가 0.2초이므로 **반영 지연은 최대 0.2초.**
+바뀌면 다음 `read` 에서 즉시 재평가된다. 감시 주기가 0.2초이므로 **반영 지연은 최대 0.2초.**~~
+(2026-09-23 — 세대만으로는 모르는 변화가 있어 TTL 1초를 더했다. §4-1)
+
+**무효화는 세대 기반이고, TTL 1초가 받친다.** 문맥이 바뀌면 세대가 올라 다음 `read` 에서
+바로 재평가한다(최대 0.2초). 세대가 그대로여도 캐시는 **같은 초 안에서만** 쓴다(최대 1초).
 
 ## 3. 왜 값 비교만으로는 모자란가
 
@@ -257,9 +266,43 @@ if (value_changed || stale != prev_stale || minute != prev_minute) {
 참조한 축" 을 같이 저장해 풀 수는 있으나 `read_policy_status()` 와 `resolve_policy()`
 양쪽의 반환 형태를 바꿔야 한다. 얻는 정확도 차이는 최대 0.2초라 값어치가 없다.
 
-**캐시에 만료 시간** — 몇 초 지나면 무조건 버린다. 단순하지만 문맥이 멀쩡할 때도 주기적으로
+~~**캐시에 만료 시간** — 몇 초 지나면 무조건 버린다. 단순하지만 문맥이 멀쩡할 때도 주기적으로
 재평가해 비용을 늘리고, 그러면서도 만료 주기보다 짧은 창에서는 여전히 통과한다.
-세대 기반이 이미 정확한데 시간 기반으로 되돌릴 이유가 없다.
+세대 기반이 이미 정확한데 시간 기반으로 되돌릴 이유가 없다.~~
+(2026-09-23 — 채택했다. "세대 기반이 이미 정확하다" 는 전제가 틀렸다 — 정책 변경과
+`ctx_watch` 정지는 세대로 안 잡힌다. 세대를 대체한 것이 아니라 보조로 더했다. §4-1)
+
+### 4-1. 세대가 모르는 변화 — TTL 1초
+
+세대는 `ctx_watch()` 가 **문맥**을 보고 올린다. 그래서 문맥 밖의 변화는 세대로 안 잡힌다.
+
+| 변화 | 왜 세대가 안 오르나 | TTL 없을 때 | TTL 1초 |
+|---|---|---|---|
+| 웹 UI 로 **정책을 바꿈** (`E28`) | `api_server.py` 가 백킹 파일에 직접 써서 데몬이 모른다 | 분 경계까지 최대 1분 | 최대 1초 |
+| **`ctx_watch` 가 멈춤** (`E29`) | 세대를 올리는 주체가 없다(`pthread_create` 실패) | **첫 판정이 영구 유지 — fail-open** | 최대 1초 뒤 `resolve_policy()` 가 직접 신선도를 보고 차단 |
+
+```
+read 요청
+  ├ 세대 같음 && 경로 같음 && 같은 초  →  캐시 반환
+  └ 하나라도 다름                      →  resolve_policy()  (문맥·정책·시각 전부 새로 봄)
+```
+
+**비용은 사실상 그대로다.** 재판정은 `read` 가 들어올 때만 하므로 상한이 "초당 1회 ×
+읽는 중인 스레드 수" 다. 전체 스택(`./test.sh run`)에서는 `process_detector` 가 1초마다
+보내 세대가 이미 매초 오르고 있어 부하 차이가 없다 — §1 의 "초당 1회 무효화" 가 이것이다.
+달라지는 것은 감지기 없이 문맥이 조용한 구성(`./test.sh webui`, `fake_context.py`)뿐이다.
+
+**1초인 이유** — `ctx_watch` 폴링(0.2초)보다 짧게 잡을 이유가 없고, 가장 짧은 stale
+임계(process 5초)보다 충분히 짧다. `time()` 이 초 해상도라 실제 수명은 0~1초다.
+`time()` 이 `-1` 이면 캐시를 쓰지 않는다.
+
+**세마포어가 붙잡혀 `ctx_watch` 가 멈춘 경우는 여기서 못 닫는다** — `resolve_policy()` 의
+`shm_snapshot()` 도 같이 블록되므로 fail-open 이 아니라 `read` 가 멈춘다. §3-1 소관.
+
+확인: 단위 `tests/c/test_fuse_integration.c` 의
+`test_read_cache_expires_without_generation_change()`, e2e `QA/e2e/08_stale_read.sh` 케이스 6.
+2026-09-23 우분투 확인 — 둘 다 PASS. e2e 에서 정책을 건 뒤 0.4초 만에 막혔다.
+계획서 `plans/PLAN_read캐시_TTL_2026-09-23.md`.
 
 ## 5. 어떻게 확인하나
 
@@ -287,7 +330,7 @@ bit5 connected_wifi · bit6 connected_bt).
 **자동 검사도 있다**(2026-09-22 추가) — 단위는 `tests/c/test_policy_edge.c` 의 `E26-0~7`
 (낡음 마스크의 축 독립성·임계 경계·`0`·미래·`NULL`), e2e 는 `QA/e2e/08_stale_read.sh` 가
 열어 둔 fd 를 잡고 `QA/tools/stale_read_probe.py` 로 캐시를 버리며 읽는다.
-**아직 한 번도 안 돌렸다 — `make qa` 로 확인해야 한다.**
+(2026-09-23 확인 — 단위 `E26-0~7` 전부 PASS, `08_stale_read` 케이스 1~6 PASS)
 
 ### 5-1. 페이지 캐시를 버리지 않으면 이 시험이 통과해 버린다
 

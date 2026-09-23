@@ -120,15 +120,12 @@ static void expect_mask(const char *id, const char *what,
                         unsigned int actual, unsigned int expected)
 {
     if (actual == expected) {
-        printf("  [o] %-8s %s  → 0x%02x
-", id, what, actual);
+        printf("  [o] %-8s %s  → 0x%02x\n", id, what, actual);
         n_pass++;
         return;
     }
-    printf("  [X] %-8s %s
-", id, what);
-    printf("            지금: 0x%02x   기대: 0x%02x
-", actual, expected);
+    printf("  [X] %-8s %s\n", id, what);
+    printf("            지금: 0x%02x   기대: 0x%02x\n", actual, expected);
     n_fail++;
 }
 
