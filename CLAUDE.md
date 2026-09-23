@@ -124,7 +124,8 @@ make test-python   # python3 -m unittest discover -s tests -p 'test_*.py' -v
 - `tests/test_external_app.py` — `auto_run` 등록/갱신, 문맥 매칭, `auto_close`, 컨텍스트 API 오류 처리
 - `tests/c/test_fuse_policy.c` — `policy_eval_line()`의 정책 문자열·문맥 판정
 - `tests/c/test_fuse_integration.c` — 실제 xattr 기반 폴더 상속과 변경 콜백 차단 로직
-- `tests/c/test_policy_edge.c` — 정책 파서·판정의 **경계값과 실패 모드**(D9·D10·D11·E6·F-12).
+- `tests/c/test_policy_edge.c` — 정책 파서·판정의 **경계값과 실패 모드**(D9·D10·D11·E6·F-12)와
+  낡음 마스크(`E26-0~7` — 축 독립성·임계 경계·`0`·미래·`NULL`).
   알려진 결함은 KNOWN-FAIL 로 세고 넘어간다 — **고쳐지면 `* FIXED` 로 알려준다**
 - `tests/c/test_detectors.c` — 하드웨어 없이 검증 가능한 detector 순수 로직
 
@@ -180,14 +181,15 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
 
 | 파일 | 역할 |
 |---|---|
-| `QA/테스트_매트릭스.md` | 모듈·기능 124개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/테스트_매트릭스.md` | 모듈·기능 125개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
 | `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
 | `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다. **값과 신선도는 독립이다** — 값을 안 줘도 갱신시각은 찍히고(감지기는 "0개" 를 보고한다), 감지기 정지는 `--stale <축>` 으로 명시할 때만 만들어진다. `--show` 가 축별 신선도를 같이 보여준다 (2026-09-20 변경) |
 | `QA/tools/fake_wpa_cli.sh` | PATH 를 가로채 **WiFi 스캔 실패를 주입**한다 — `wifi_detector` 재시도(`C2-1`) 확인용. `sudo env "PATH=..."` 로 띄워야 먹는다 (2026-09-20 추가) |
 | `QA/tools/qa_lib.sh` | e2e 공통 함수(마운트·assert·집계) |
+| `QA/tools/stale_read_probe.py` | 열어 둔 fd 를 잡은 채 **페이지 캐시를 버리며** 읽는다 — 안 버리면 `caf_read` 가 호출되지 않아 낡아도 계속 읽힌다(`E27`). `08_stale_read` 가 쓴다 (2026-09-22 추가) |
 | `QA/autorun/` | `auto_run`/`auto_close` 를 **USB 없이** 15가지 조건으로 검증 → `QA/.last_autorun.md` |
-| `QA/e2e/01~07_*.sh` | 시나리오별 자동 검증 |
+| `QA/e2e/01~08_*.sh` | 시나리오별 자동 검증. `08` 은 **열어 둔 fd** 가 문맥이 낡으면 막히는지 본다(`E26`) |
 
 주의사항:
 
@@ -333,11 +335,11 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   - 갱신시각이 `0`(감지기가 한 번도 안 뜸)이거나 **미래**인 것도 stale로 친다.
   - 그래서 `gateway_detector`(30초)와 `dev_detector`(10초)의 **주기 재전송이 전제 조건**이다.
     값이 안 변해도 보내야 조용한 축이 오판으로 잠기지 않는다.
-  - **막힌 이유는 `read` 에서만 구분된다** (2026-09-20 — `caf_read` 가 판정 액션을 그대로
-    팝업에 실어 `CONTEXT_TIMEOUT` 이 뜨고, `external_app.py` 가 제목·문구를 갈라 보여준다.
-    **`caf_open` 과 `check_modification_policy` 는 아직 `notify_external("DENY_ACCESS")`
-    고정**이라 파일을 *열* 때 막히면 이유가 안 보인다 — 둘 다 `action` 버퍼를 이미 갖고
-    있으므로 넘기기만 하면 된다).
+  - **막힌 이유가 팝업에서 구분된다** (2026-09-22 — 차단 세 경로(`caf_read`·`caf_open`·
+    `check_modification_policy`)가 전부 판정 액션을 그대로 실어 보내고, `show_popup()` 이
+    `CONTEXT_TIMEOUT` 을 받으면 제목·문구를 갈라 보여준다. **수신 쪽 `valid_actions` 에
+    넣지 않으면 조용히 사라진다** — 필터가 `DENY`/`hide`/`read_only` 만 통과시킨다).
+    `read_only` 는 예전부터 `read_only_BLOCK` 으로 갈려 있었다.
   - **`read` 캐시도 stale 을 본다** (2026-09-20 구현·실측 — `ctx_watch()` 가 `memcmp` 외에
     `policy_context_stale_mask()` 의 낡음 전이·스냅샷 실패·분 경계에도 세대를 올린다.
     열어 둔 fd 가 문맥이 낡자 1초 안에 `EACCES` 로 막혔고 `make qa` PASS 69 / FAIL 0.
@@ -434,6 +436,18 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   FUSE 데몬의 외부 팝업용 소켓(`EXT_SOCK_PATH`)을 정의한다.
 - **`include/shm_context.h`**는 `SHM_NAME`/`SEM_NAME`을 정의하며, aggregator(writer),
   `caafs_daemon`(reader), `api_server.py`(reader), `cli_configurator.py`(reader)가 동일하게 사용한다.
+  **세그먼트 크기가 `sizeof(Context)`와 다르면 `caafs_daemon`은 마운트하지 않고 종료
+  코드 1로 끝난다**(`main()`의 `shm_check_size_before_mount()`) — 터미널에 원인과 조치를,
+  `fuse_log.txt`에 `shm size mismatch … refusing to start`를 남긴다. 그대로 읽으면
+  세그먼트가 작을 땐 `SIGBUS`로 죽고 클 땐 필드가 어긋난 값으로 판정하기 때문이다
+  (2026-09-23 추가·실측 — 100B·1MB 시작 거부, 세그먼트 없음 정상 마운트. `테스트결과/09231509/`).
+  **세그먼트가 없으면(수집기 미실행) 예전처럼 마운트한다.** 마운트 뒤 `shm_attach()`에서도
+  한 번 더 보고, 그때 다르면 종료 대신 매핑만 하지 않는다(정책 파일 거부).
+  크기가 다른 것은 **수집기와 데몬이 서로 다른 `caafs_struct.h`로 빌드됐다**는 뜻이다 —
+  루트 `Makefile`의 `%.o:%.c` 규칙에 헤더 의존성이 없어 헤더만 바꾸면 둘 다 재빌드되지 않고,
+  한쪽 `.c`만 고치면 그쪽만 새 헤더로 빌드된다. **헤더를 바꿨으면 `make clean && make`.**
+  `fake_context.py`는 `api_server.py`의 `ctypes` 사본으로 크기를 정하므로, 사본이 어긋나면
+  e2e 에서 데몬이 안 뜬다. 크기는 같고 필드 순서·타입만 다른 경우는 못 잡는다.
 - **`include/policy_eval.h`**는 `enum PolicyStatus`, 액션 문자열 상수
   `POLICY_ACTION_CONTEXT_TIMEOUT`(`"CONTEXT_TIMEOUT"`), `policy_eval_line()`과
   `policy_eval_line_at()`을 선언한다. 구현은 `src/policy_eval.c`에 있고 `caafs_daemon`과

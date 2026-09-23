@@ -247,6 +247,36 @@ static void shm_attach(void)
         return;
     }
 
+    /* 크기 불일치는 main() 의 shm_check_size_before_mount() 가 마운트 전에 걸러
+       데몬이 아예 시작하지 않는다. 여기서 다시 보는 것은 그 검사와 이 시점 사이에
+       세그먼트가 바뀐 경우(그 사이 수집기가 다시 뜬 경우 등)를 막는 안전장치다.
+       이때는 이미 마운트된 뒤라 종료하지 않고 매핑만 하지 않는다 —
+       shm_context 가 NULL 이면 shm_snapshot() 이 실패해 정책 걸린 파일은 거부된다. */
+    struct stat shm_stat;
+
+    if (fstat(fd_shm, &shm_stat) == -1) {
+        write_log("[ERROR] shm fstat failed errno=%d msg=%s",
+                  errno,
+                  strerror(errno));
+
+        close(fd_shm);
+        shm_context = NULL;
+        shm_sema = NULL;
+        return;
+    }
+
+    if ((size_t)shm_stat.st_size != sizeof(Context)) {
+        write_log("[ERROR] shm size mismatch: %lld != %zu "
+                  "(aggregator build mismatch or died before ftruncate)",
+                  (long long)shm_stat.st_size,
+                  sizeof(Context));
+
+        close(fd_shm);
+        shm_context = NULL;
+        shm_sema = NULL;
+        return;
+    }
+
     shm_context = mmap(NULL,
                        sizeof(Context),
                        PROT_READ,
@@ -735,7 +765,9 @@ static int check_modification_policy(const char *operation,
     if (status == POLICY_READ_ONLY) {
         notify_external("read_only_BLOCK", path);
     } else {
-        notify_external("DENY_ACCESS", path);
+        /* 판정 액션을 그대로 보낸다 — 문맥 갱신시간 초과(CONTEXT_TIMEOUT)와
+           정책 차단이 팝업에서 갈린다. */
+        notify_external(action[0] != '\0' ? action : "DENY_ACCESS", path);
     }
 
     return -EACCES;
@@ -1378,10 +1410,13 @@ static int caf_open(const char *path,
 
     if (policy_status == POLICY_DENY ||
         policy_status == POLICY_DENY_HIDE) {
-        write_log("[BLOCK] Access denied path=%s",
-                  path);
+        /* 로그 형식을 read·수정 계열과 맞춘다 — 사유를 한 번에 grep 할 수 있다. */
+        write_log("[BLOCK] op=open path=%s status=%d action=%s",
+                  path,
+                  policy_status,
+                  action);
 
-        notify_external("DENY_ACCESS", path);
+        notify_external(action[0] != '\0' ? action : "DENY_ACCESS", path);
 
         return -EACCES;
     }
@@ -1997,12 +2032,72 @@ static const struct fuse_operations caf_oper = {
     .copy_file_range = caf_copy_file_range
 };
 
+/* 마운트 전에 공유 메모리 크기가 이 데몬의 sizeof(Context) 와 같은지 확인한다.
+
+   수집기는 자기 빌드의 sizeof(Context) 로 세그먼트 크기를 맞춘다(ftruncate).
+   그래서 크기가 다르면 수집기와 데몬이 서로 다른 caafs_struct.h 로 빌드된 것이다
+   — 루트 Makefile 에 헤더 의존성이 없어 한쪽만 재빌드되면 생긴다.
+   그대로 읽으면
+     - 세그먼트가 작을 때: 파일 끝을 넘는 부분을 읽는 순간 SIGBUS 로 데몬이 죽고 마운트가 끊긴다
+     - 세그먼트가 클 때  : 죽지는 않지만 필드 위치가 어긋난 값으로 정책을 판정한다
+   빌드 오류이고 저절로 낫지 않으므로, 반쯤 돌리지 않고 시작을 거부한다.
+
+   세그먼트가 아예 없으면(수집기가 아직 안 뜸) 통과시킨다 — 기존 동작 그대로다.
+   크기는 같고 필드 순서·타입만 다른 경우는 이 검사로 못 잡는다.
+
+   반환: 0 = 시작해도 됨, -1 = 시작 거부 */
+static int shm_check_size_before_mount(void)
+{
+    int fd_shm = shm_open(SHM_NAME, O_RDONLY, 0600);
+
+    if (fd_shm < 0) {
+        return 0;
+    }
+
+    struct stat shm_stat;
+    int result = 0;
+
+    if (fstat(fd_shm, &shm_stat) == -1) {
+        /* 크기를 확인할 수 없으면 안전하다고 볼 수 없다 */
+        fprintf(stderr,
+                "[caafs_daemon] 공유 메모리 %s 크기 확인 실패: %s\n",
+                SHM_NAME,
+                strerror(errno));
+        write_log("[ERROR] shm fstat failed errno=%d msg=%s — refusing to start",
+                  errno,
+                  strerror(errno));
+        result = -1;
+    } else if ((size_t)shm_stat.st_size != sizeof(Context)) {
+        fprintf(stderr,
+                "[caafs_daemon] 공유 메모리 크기 불일치: %lld != %zu (sizeof(Context))\n"
+                "  수집기(context_aggregator)와 데몬이 서로 다른 caafs_struct.h 로 빌드됐습니다.\n"
+                "  make clean && make 후 수집기부터 다시 띄우세요.\n"
+                "  수집기가 떠 있지 않다면 남은 세그먼트를 지우세요: "
+                "rm /dev/shm/caafs_context /dev/shm/sem.caafs_sema\n",
+                (long long)shm_stat.st_size,
+                sizeof(Context));
+        write_log("[ERROR] shm size mismatch: %lld != %zu — refusing to start",
+                  (long long)shm_stat.st_size,
+                  sizeof(Context));
+        result = -1;
+    }
+
+    close(fd_shm);
+    return result;
+}
+
 int main(int argc, char *argv[])
 {
     umask(0);
 
     /* fuse_main 안에서 chdir("/") 이 일어나기 전에 로그 경로를 굳힌다 */
     init_log_path();
+
+    /* 공유 메모리 크기가 어긋났으면 마운트하지 않고 끝낸다.
+       fuse_main 이후(caf_init)에 끝내면 마운트가 반쯤 걸린 채 죽으므로 여기서 한다. */
+    if (shm_check_size_before_mount() != 0) {
+        return 1;
+    }
 
     return fuse_main(argc,
                      argv,

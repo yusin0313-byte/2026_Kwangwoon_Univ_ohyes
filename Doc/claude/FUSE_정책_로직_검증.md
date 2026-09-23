@@ -68,7 +68,7 @@ fail-close 로 뒤집혔다 — xattr 을 못 읽으면 `POLICY_DENY` 다. **파
 | F-14 | ✅ | ~~**문맥이 멈춰도 이미 열어 둔 파일은 계속 읽힌다.**~~ → **2026-09-20 수정·실측 확인.** 캐시 무효화 조건이 값 변화 하나에서 **낡음 전이·스냅샷 실패·분 경계** 넷으로 넓어졌다. 열어 둔 fd 가 1초 안에 `EACCES`. 회귀 감시(자동)는 아직 없다 | `fuse_passthrough.c:340`, `policy_eval.c:401` (매트릭스 `E26`) |
 | F-17 | 🟠 | **커널 페이지 캐시가 `read` 판정을 우회한다.** FUSE 기본 설정이라 같은 fd 로 같은 오프셋을 다시 읽으면 `caf_read` 가 **호출되지 않는다** — 캐시를 버리면 막히고 안 버리면 계속 읽힌다(2026-09-20 대조 실측). **F-6·F-14 가 둘 다 이 전제 위에 있었다.** `caf_open` 의 `fi->direct_io = 1` 로 닫히나 성능·`mmap` 영향 확인이 필요 | `fuse_passthrough.c` `caf_open` (매트릭스 `E27`, P0-38) |
 | F-15 | 🟠 | **미리보기와 `auto_run` 이 신선도를 안 본다.** 관문이 C 파서에만 들어가 있어, 문맥이 낡으면 데몬은 차단하는데 웹 UI 는 통과로 표시하고 `auto_run` 은 파일을 계속 연다 | `api_server.py` `_policy_severity()`, `external_app.py` `_parse_policy()` (매트릭스 `F10`·`H19`) |
-| F-16 | ⚪ | **부분 해결.** `read` 차단은 판정 액션을 그대로 보내 `CONTEXT_TIMEOUT` 이 갈리고 `show_popup()` 이 제목·문구를 구분한다(2026-09-20). **`caf_open` 과 `check_modification_policy` 는 아직 `notify_external("DENY_ACCESS")` 고정** — 파일을 *열* 때 막히는 쪽이 주 경로라 여기가 남으면 절반이다. 둘 다 `action` 버퍼를 이미 갖고 있다 | `fuse_passthrough.c` `caf_open`·`check_modification_policy` |
+| F-16 | ✅ | ~~**stale 차단이 팝업에서 구분되지 않는다.**~~ → **2026-09-22 수정됨.** 차단 세 경로(`caf_read`·`caf_open`·`check_modification_policy`)가 전부 판정 액션을 그대로 보내고 `show_popup()` 이 `CONTEXT_TIMEOUT` 을 받아 제목·문구를 가른다. 수신 쪽 `valid_actions` 필터에 넣지 않으면 조용히 사라지므로 같이 고쳤다. **빌드·실행 미실시** | `fuse_passthrough.c` `caf_open`·`check_modification_policy`, `external_app.py` `show_popup()` |
 
 ---
 

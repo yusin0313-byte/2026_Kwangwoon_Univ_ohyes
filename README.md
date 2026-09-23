@@ -204,6 +204,7 @@ make qa-autorun  # auto_run/auto_close 15조건 (X11 필요)
 | 백업 디렉터리(`/tmp/fuse_root`) 직접 접근 | FUSE passthrough 구조상 원본 경로가 남는다. 완전 차단은 커널 LSM 수준이 필요 |
 | 공유 메모리 문맥 위조 | aggregator 단독 writer 는 **규약**이며 강제 장치가 없다 (`fake_context.py` 가 그 증거) |
 | root 권한을 가진 능동적 공격자 | 데몬·공유 메모리·xattr 을 모두 우회할 수 있다 |
+| **이미 읽어간 데이터** | 앱 메모리에 올라갔거나 커널 페이지 캐시에 남은 내용은 회수할 수 없다. 열어 둔 작은 파일은 문맥을 벗어나도 그 내용이 계속 읽힌다 — 새로 열거나 캐시가 회수된 뒤에는 막힌다 |
 
 **막고 있는 것** — 마운트를 통한 정책 삭제는 차단된다. `user.cafs.policy` 에 대한
 `setxattr`/`removexattr` 은 문맥과 무관하게 `-EACCES` 다. 정책 변경은 API 서버가 백업 경로로

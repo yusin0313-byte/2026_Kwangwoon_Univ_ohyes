@@ -284,6 +284,11 @@ python3 QA/tools/fake_context.py --wifi AA:BB:CC:DD:EE:FF --stale wifi
 (bit0 wifi · bit1 bt · bit2 process · bit3 device · bit4 gateway ·
 bit5 connected_wifi · bit6 connected_bt).
 
+**자동 검사도 있다**(2026-09-22 추가) — 단위는 `tests/c/test_policy_edge.c` 의 `E26-0~7`
+(낡음 마스크의 축 독립성·임계 경계·`0`·미래·`NULL`), e2e 는 `QA/e2e/08_stale_read.sh` 가
+열어 둔 fd 를 잡고 `QA/tools/stale_read_probe.py` 로 캐시를 버리며 읽는다.
+**아직 한 번도 안 돌렸다 — `make qa` 로 확인해야 한다.**
+
 ### 5-1. 페이지 캐시를 버리지 않으면 이 시험이 통과해 버린다
 
 **`tail -f` 나 파이썬 파일 객체로 그냥 반복해서 읽으면 낡아도 계속 읽힌다.** 결함이

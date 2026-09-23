@@ -5,6 +5,7 @@
 | `fake_context.py` | 공유 메모리에 가짜 문맥 주입 — 하드웨어 없이 문맥 조건을 만든다 |
 | `qa_lib.sh` | e2e 공통 함수(마운트·assert·집계) |
 | `fake_wpa_cli.sh` | WiFi 스캔 실패를 스위치처럼 켜고 끈다 — `wifi_detector` 재시도 확인용 |
+| `stale_read_probe.py` | 열어 둔 fd 를 잡은 채 **페이지 캐시를 버리며** 읽는다 — `08_stale_read.sh` 가 쓴다 |
 
 > `auto_run`/`auto_close` 전용 도구는 **`QA/autorun/`** 에 따로 있다
 > (`fixtures.sh`, `run.sh`). 그쪽도 `fake_context.py` 를 쓴다.
