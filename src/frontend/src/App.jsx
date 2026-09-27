@@ -24,10 +24,15 @@ import {
   Wifi,
   X
 } from "lucide-react";
+import {
+  consumeAdminTokenFromFragment,
+  exchangeInitialAdminTokenOnce
+} from "./adminAuthBootstrap";
 
 // Keep the API host aligned with the page host so SameSite=Strict cookies work.
 const API_HOST = window.location.hostname === "localhost" ? "localhost" : "127.0.0.1";
 const API_BASE_URL = `http://${API_HOST}:5000/api`;
+const INITIAL_ADMIN_TOKEN = consumeAdminTokenFromFragment(window.location, window.history);
 const ACTIONS = ["deny", "read_only", "auto_run", "show"];
 const EMPTY_CONTEXT_VALUE = "X";
 
@@ -359,12 +364,7 @@ function App() {
   useEffect(() => {
     let active = true;
     const initializeAuthentication = async () => {
-      const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ""));
-      const adminToken = fragment.get("admin-token");
-      if (adminToken) {
-        // Remove the one-time secret from browser history immediately.
-        window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
-      }
+      const adminToken = INITIAL_ADMIN_TOKEN;
       try {
         const status = await fetchAuthStatus();
         if (!active) return;
@@ -383,17 +383,20 @@ function App() {
           });
           return;
         }
-        const response = await fetch(`${API_BASE_URL}/auth/exchange`, {
-          method: "POST",
-          cache: "no-store",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ token: adminToken })
+        const data = await exchangeInitialAdminTokenOnce(adminToken, async (token) => {
+          const response = await fetch(`${API_BASE_URL}/auth/exchange`, {
+            method: "POST",
+            cache: "no-store",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token })
+          });
+          const exchangeData = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            throw new Error(exchangeData.message || "관리자 승인 토큰을 교환하지 못했습니다.");
+          }
+          return exchangeData;
         });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) {
-          throw new Error(data.message || "관리자 승인 토큰을 교환하지 못했습니다.");
-        }
         if (active) applyAuthenticatedStatus({ ...data, manager_configured: true });
       } catch (error) {
         if (!active) return;
