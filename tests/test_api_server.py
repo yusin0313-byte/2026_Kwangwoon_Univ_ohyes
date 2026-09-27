@@ -4,6 +4,7 @@
 # QA-NEEDS: python3 만
 # QA-RUN:   make test-python
 # QA-COVERS: F1 F2 F3 F4 F5 F6
+import errno
 import importlib.util
 import base64
 import json
@@ -350,26 +351,35 @@ class PriorityPreviewTests(unittest.TestCase):
         self.assertTrue(api_server.policy_matches_now(policy, {}, 6, 0, 6))
         self.assertFalse(api_server.policy_matches_now(policy, {}, 6, 1, 6))
 
-    def test_new_time_format_accepts_only_half_hour_slots(self):
-        for value in ("09:00", "09:30", "23:30", "00:00"):
-            self.assertIsNotNone(api_server._parse_time_token(value, False, allow_legacy=False))
-        for value in ("09:15", "09:45", "9:00", "18:59", "24:00", "12:60"):
-            self.assertIsNone(api_server._parse_time_token(value, False, allow_legacy=False))
+    def test_new_time_format_accepts_minute_level_values(self):
+        for value in ("09:00", "09:15", "09:30", "23:59", "00:00", "9:30"):
+            self.assertIsNotNone(api_server._parse_time_token(value, allow_legacy=False))
+        # 분은 두 자리를 요구한다 — "9:5" 같은 오타가 조용히 통과하지 않게
+        for value in ("09:60", "24:00", "9:5", "09:", "0915", "09:15:00"):
+            self.assertIsNone(api_server._parse_time_token(value, allow_legacy=False))
             with self.assertRaises(ValueError):
                 api_server.validate_time_ranges(value, "10:00")
 
     def test_invalid_stored_time_does_not_match_preview(self):
-        policy = self._policy("/f", "invalid", "deny", start="09:15", end="10:00")
+        policy = self._policy("/f", "invalid", "deny", start="09:60", end="10:00")
         self.assertFalse(api_server.policy_matches_now(policy, {}, 9, 30, 1))
         policy = self._policy("/f", "invalid-x", "deny", start="X", end="09:15")
         self.assertFalse(api_server.policy_matches_now(policy, {}, 9, 30, 1))
 
-    def test_legacy_hour_end_remains_valid_through_1859(self):
+    def test_legacy_hour_end_stops_at_the_top_of_the_hour(self):
+        # 분을 안 적은 옛 값은 00분이다 — 끝이 18 이면 18:00 까지다
         policy = self._policy("/f", "legacy", "deny", start="9", end="18")
-        self.assertTrue(api_server.policy_matches_now(policy, {}, 18, 59, 2))
-        self.assertFalse(api_server.policy_matches_now(policy, {}, 19, 0, 2))
+        self.assertTrue(api_server.policy_matches_now(policy, {}, 18, 0, 2))
+        self.assertFalse(api_server.policy_matches_now(policy, {}, 18, 1, 2))
 
-    def test_converted_legacy_end_matches_its_displayed_half_hour_boundary(self):
+    def test_minute_level_policy_matches_its_exact_boundary(self):
+        policy = self._policy("/f", "minute", "deny", start="09:15", end="09:45")
+        self.assertFalse(api_server.policy_matches_now(policy, {}, 9, 14, 2))
+        self.assertTrue(api_server.policy_matches_now(policy, {}, 9, 15, 2))
+        self.assertTrue(api_server.policy_matches_now(policy, {}, 9, 45, 2))
+        self.assertFalse(api_server.policy_matches_now(policy, {}, 9, 46, 2))
+
+    def test_explicit_end_time_matches_its_exact_boundary(self):
         policy = self._policy("/f", "converted", "deny", start="09:00", end="18:30")
         self.assertTrue(api_server.policy_matches_now(policy, {}, 18, 30, 2))
         self.assertFalse(api_server.policy_matches_now(policy, {}, 18, 31, 2))
@@ -625,11 +635,21 @@ class PolicyApiRouteTests(unittest.TestCase):
         self.assertEqual(400, response.status_code)
         self.assertEqual("invalid_action", response.get_json()["error"])
 
-    def test_post_policy_rejects_non_half_hour_new_times(self):
+    def test_post_policy_accepts_minute_level_times(self):
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / "file.txt"
             target.touch()
             payload = self._base_payload(str(target), root, start="09:15", end="10:00")
+            with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", create=True):
+                response = self.client.post("/api/policy", json=payload)
+        self.assertEqual(200, response.status_code)
+
+    def test_post_policy_rejects_malformed_times(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "file.txt"
+            target.touch()
+            payload = self._base_payload(str(target), root, start="09:60", end="10:00")
             response = self.client.post("/api/policy", json=payload)
         self.assertEqual(400, response.status_code)
         self.assertEqual("invalid_schedule", response.get_json()["error"])
@@ -706,6 +726,68 @@ class PolicyApiRouteTests(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         self.assertIn(str(folder), written)
         self.assertIn(b"deny", written[str(folder)])
+
+    # --- 정책 blob 크기 상한 (P2-7) ---------------------------------
+
+    def _long_process_payload(self, target, root, path_count):
+        """process 필드에 긴 경로를 여러 개 넣어 blob 을 부풀린다. 경로 하나가 약 70B."""
+        processes = ",".join(f"/usr/bin/{'a' * 60}{index}" for index in range(path_count))
+        return self._base_payload(target, root, process=processes)
+
+    def test_post_policy_under_size_limit_is_saved(self):
+        """한도 아래면 그대로 저장된다 -- 아래 초과 케이스의 대조군."""
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "a.txt"
+            target.touch()
+            payload = self._long_process_payload(str(target), root, 40)   # 약 2.8KB
+            written = {}
+
+            def fake_setxattr(path, _key, value, *_a, **_kw):
+                written[path] = value
+
+            with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", side_effect=fake_setxattr, create=True):
+                response = self.client.post("/api/policy", json=payload)
+
+        self.assertEqual(200, response.status_code)
+        self.assertLessEqual(len(written[str(target)]), api_server.MAX_POLICY_BLOB_BYTES)
+
+    def test_post_policy_over_size_limit_returns_400_without_writing(self):
+        """한도를 넘으면 setxattr 을 부르기 전에 400 으로 막는다."""
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "a.txt"
+            target.touch()
+            payload = self._long_process_payload(str(target), root, 80)   # 약 5.6KB
+            calls = []
+
+            def fake_setxattr(path, _key, _value, *_a, **_kw):
+                calls.append(path)
+
+            with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", side_effect=fake_setxattr, create=True):
+                response = self.client.post("/api/policy", json=payload)
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("policy_too_long", response.get_json()["error"])
+        self.assertEqual([], calls)        # 파일에 손대지 않았다
+
+    def test_post_policy_maps_enospc_to_policy_too_long(self):
+        """사전 검사를 통과해도 파일시스템이 거부하면 500 이 아니라 400 이다.
+        같은 파일에 다른 xattr 이 있으면 블록을 나눠 써 한도가 더 낮아진다."""
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "a.txt"
+            target.touch()
+            payload = self._base_payload(str(target), root)
+
+            def fake_setxattr(*_a, **_kw):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", side_effect=fake_setxattr, create=True):
+                response = self.client.post("/api/policy", json=payload)
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("policy_too_long", response.get_json()["error"])
 
     def test_post_policy_duplicate_rule_id_returns_409(self):
         with tempfile.TemporaryDirectory() as root:

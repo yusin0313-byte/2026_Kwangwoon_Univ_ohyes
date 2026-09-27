@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
 
 static int is_no_condition(const char *value)
 {
@@ -58,31 +59,33 @@ static int value_in_csv(const char *csv, const char *value)
     }
     return 0;
 }
-static int parse_time_token(const char *token, int is_end, int *out_minutes)
+static int parse_time_token(const char *token, int *out_minutes)
 {
+    size_t length = strlen(token);
     int hour = 0, minute = 0;
 
-    /* New policy values are exactly HH:MM and may use only :00 or :30. */
-    if (strlen(token) == 5 && token[2] == ':' &&
-        token[0] >= '0' && token[0] <= '9' &&
-        token[1] >= '0' && token[1] <= '9' &&
-        token[3] >= '0' && token[3] <= '9' &&
-        token[4] >= '0' && token[4] <= '9') {
-        hour = (token[0] - '0') * 10 + (token[1] - '0');
-        minute = (token[3] - '0') * 10 + (token[4] - '0');
-        if (hour < 0 || hour > 23 || (minute != 0 && minute != 30)) return 0;
-        *out_minutes = hour * 60 + minute;
-        return 1;
-    }
-    /* Legacy integer hours remain readable: start=HH:00, end=HH:59. */
-    if ((strlen(token) == 1 || strlen(token) == 2) &&
-        strspn(token, "0123456789") == strlen(token)) {
+    /* 분을 안 적은 옛 값(H / HH)은 00분으로 읽는다 — 시작·끝이 같은 규칙이다. */
+    if ((length == 1 || length == 2) && strspn(token, "0123456789") == length) {
         hour = atoi(token);
         if (hour < 0 || hour > 23) return 0;
-        *out_minutes = hour * 60 + (is_end ? 59 : 0);
+        *out_minutes = hour * 60;
         return 1;
     }
-    return 0;
+
+    /* H:MM / HH:MM — 분은 1분 단위로 0~59 를 모두 받는다. */
+    const char *colon = strchr(token, ':');
+    if (colon == NULL) return 0;
+
+    size_t hour_length = (size_t)(colon - token);
+    if (hour_length < 1 || hour_length > 2) return 0;
+    if (strspn(token, "0123456789") != hour_length) return 0;   /* 시 자리가 전부 숫자인가 */
+    if (strlen(colon + 1) != 2 || strspn(colon + 1, "0123456789") != 2) return 0;
+
+    hour = atoi(token);                       /* atoi 는 콜론에서 멈춘다 */
+    minute = atoi(colon + 1);
+    if (hour > 23 || minute > 59) return 0;
+    *out_minutes = hour * 60 + minute;
+    return 1;
 }
 
 /* Context fields support only a positive CSV (A,B). */
@@ -183,8 +186,8 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
         end_token = trim_spaces(end_token);
 
         int start = 0, end = 0;
-        if (!parse_time_token(start_token, 0, &start) ||
-            !parse_time_token(end_token, 1, &end)) {
+        if (!parse_time_token(start_token, &start) ||
+            !parse_time_token(end_token, &end)) {
             return 0;
         }
         {
@@ -234,8 +237,8 @@ static int schedule_condition_is_valid(const char *start_list, const char *end_l
     char *end_token = strtok_r(end_buf, ",", &end_saveptr);
     while (start_token && end_token) {
         int start = 0, end = 0;
-        if (!parse_time_token(trim_spaces(start_token), 0, &start) ||
-            !parse_time_token(trim_spaces(end_token), 1, &end)) return 0;
+        if (!parse_time_token(trim_spaces(start_token), &start) ||
+            !parse_time_token(trim_spaces(end_token), &end)) return 0;
         start_token = strtok_r(NULL, ",", &start_saveptr);
         end_token = strtok_r(NULL, ",", &end_saveptr);
     }
@@ -375,6 +378,119 @@ static void set_action(char *out_action, size_t size, const char *value)
     }
 }
 
+#define BT_TIMEOUT_SEC       30
+#define WIFI_TIMEOUT_SEC     90
+#define PROCESS_TIMEOUT_SEC   5
+#define GATEWAY_TIMEOUT_SEC  90
+#define DEVICE_TIMEOUT_SEC   30
+
+static int timestamp_expired(time_t now, time_t updated_at,
+                             double timeout_sec)
+{
+    return now == (time_t)-1 ||
+           updated_at <= 0 ||
+           updated_at > now ||
+           difftime(now, updated_at) > timeout_sec;
+}
+
+/* 7축의 낡음 여부를 비트로 모은다.
+   판정(아래 policy_context_timeout)은 정책이 참조하는 축만 보지만, 이쪽은
+   호출자가 "신선도 상태가 바뀌었나" 만 알면 되므로 전부 계산한다.
+   임계와 낡음의 정의는 위 timestamp_expired() 를 그대로 쓴다 — 값을 복사하면
+   판정과 어긋나고, 그 어긋남은 로그에도 안 남는다. */
+unsigned int policy_context_stale_mask(const Context *context, time_t now)
+{
+    if (context == NULL) {
+        return CTX_STALE_ALL;
+    }
+
+    unsigned int mask = 0;
+
+    if (timestamp_expired(now, context->wifi_updated_at, WIFI_TIMEOUT_SEC))
+        mask |= CTX_STALE_WIFI;
+    if (timestamp_expired(now, context->bt_updated_at, BT_TIMEOUT_SEC))
+        mask |= CTX_STALE_BT;
+    if (timestamp_expired(now, context->process_updated_at, PROCESS_TIMEOUT_SEC))
+        mask |= CTX_STALE_PROCESS;
+    if (timestamp_expired(now, context->device_updated_at, DEVICE_TIMEOUT_SEC))
+        mask |= CTX_STALE_DEVICE;
+    if (timestamp_expired(now, context->gateway_updated_at, GATEWAY_TIMEOUT_SEC))
+        mask |= CTX_STALE_GATEWAY;
+    if (timestamp_expired(now, context->connected_wifi_updated_at, WIFI_TIMEOUT_SEC))
+        mask |= CTX_STALE_CONNECTED_WIFI;
+    if (timestamp_expired(now, context->connected_bt_updated_at, BT_TIMEOUT_SEC))
+        mask |= CTX_STALE_CONNECTED_BT;
+
+    return mask;
+}
+
+static int policy_context_timeout(
+    const char *wifi, const char *bt, const char *process,
+    const char *network, const char *device,
+    const Context *context, time_t now)
+{
+    const char *wifi_values = NULL;
+    const char *bt_values = NULL;
+    const char *process_values = NULL;
+    const char *network_values = NULL;
+    const char *device_values = NULL;
+
+    if (!parse_context_condition(wifi, &wifi_values) ||
+        !parse_context_condition(bt, &bt_values) ||
+        !parse_context_condition(process, &process_values) ||
+        !parse_context_condition(network, &network_values) ||
+        !parse_context_condition(device, &device_values)) {
+        return 1;
+    }
+
+    /* 정책에서 실제로 사용하는 문맥만 갱신시간을 검사한다. */
+    if (!wifi_values && !bt_values && !process_values &&
+        !network_values && !device_values) {
+        return 0;
+    }
+    if (context == NULL) return 1;
+
+    if (wifi_values &&
+        timestamp_expired(now, context->wifi_updated_at, WIFI_TIMEOUT_SEC))
+        return 1;
+    if (bt_values &&
+        timestamp_expired(now, context->bt_updated_at, BT_TIMEOUT_SEC))
+        return 1;
+    if (process_values &&
+        timestamp_expired(now, context->process_updated_at, PROCESS_TIMEOUT_SEC))
+        return 1;
+    if (device_values &&
+        timestamp_expired(now, context->device_updated_at, DEVICE_TIMEOUT_SEC))
+        return 1;
+
+    if (network_values) {
+        char buf[4096];
+        snprintf(buf, sizeof(buf), "%s", network_values);
+        char *saveptr = NULL;
+        for (char *token = strtok_r(buf, ",", &saveptr);
+             token != NULL;
+             token = strtok_r(NULL, ",", &saveptr)) {
+            token = trim_spaces(token);
+            if (strncmp(token, "gw:", 3) == 0 ||
+                strncmp(token, "subnet:", 7) == 0 ||
+                strncmp(token, "vpn:", 4) == 0) {
+                if (timestamp_expired(now, context->gateway_updated_at,
+                                      GATEWAY_TIMEOUT_SEC))
+                    return 1;
+            } else if (strncmp(token, "connected_wifi:", 15) == 0) {
+                if (timestamp_expired(now, context->connected_wifi_updated_at,
+                                      WIFI_TIMEOUT_SEC))
+                    return 1;
+            } else if (strncmp(token, "connected_bt:", 13) == 0) {
+                if (timestamp_expired(now, context->connected_bt_updated_at,
+                                      BT_TIMEOUT_SEC))
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int policy_eval_line_at(const char *policy_line, int current_hour,
                         int current_minute, int iso_weekday,
                      const Context *context, char *out_action,
@@ -450,6 +566,13 @@ int policy_eval_line_at(const char *policy_line, int current_hour,
     if (equals_ignore_case(mode, "mismatch") &&
         !schedule_condition_is_valid(start, end, weekdays)) return POLICY_ALLOW;
 
+    /* 조건 비교와 match/mismatch 적용 전에 문맥 갱신시간을 검사한다. */
+    time_t now = time(NULL);
+    if (policy_context_timeout(wifi, bt, process, network, device, context, now)) {
+        set_action(out_action, out_action_size, POLICY_ACTION_CONTEXT_TIMEOUT);
+        return POLICY_DENY;
+    }
+
     int all_conditions_match = schedule_matches_ranges(start, end, weekdays, current_hour,
                                                         current_minute, iso_weekday) &&
                                wifi_matches(wifi, context) && bt_matches(bt, context) &&
@@ -490,11 +613,12 @@ int policy_eval_line_at(const char *policy_line, int current_hour,
     return POLICY_ALLOW;
 }
 
-int policy_eval_line(const char *policy_line, int current_hour,
+int policy_eval_line(const char *policy_line, int current_minute,
                      const Context *context, char *out_action,
                      size_t out_action_size)
 {
-    /* Kept for existing callers: legacy policies have no weekday condition. */
-    return policy_eval_line_at(policy_line, current_hour, 0, 1, context,
-                               out_action, out_action_size);
+    /* 테스트용 래퍼다. 하루 기준 분(0~1439)을 받아 시·분으로 나눠 넘긴다.
+       요일 조건이 없는 옛 정책을 검사할 때 쓰므로 iso_weekday 는 1 로 고정한다. */
+    return policy_eval_line_at(policy_line, current_minute / 60, current_minute % 60, 1,
+                               context, out_action, out_action_size);
 }

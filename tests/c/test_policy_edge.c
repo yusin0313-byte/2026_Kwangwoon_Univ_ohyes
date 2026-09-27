@@ -5,7 +5,7 @@
  * QA-WHAT:  정책 파서·판정의 경계값과 실패 모드 (알려진 결함 감시)
  * QA-NEEDS: 리눅스(xattr). 마운트는 불필요
  * QA-RUN:   make test-c
- * QA-COVERS: D9 D10 D11 E6 F-12
+ * QA-COVERS: D9 D10 D11 E6 E26 F-12
  *
  * 무엇을 보나
  *   매트릭스 사각지대 중 `policy_eval.c` / `fuse_passthrough.c` 의 정책 판정
@@ -15,6 +15,7 @@
  *     D10  정책이 4096B 를 넘으면 전부 무시된다      (F-2, fail-open)
  *     D11  미지원 필드 수가 조용히 짧은 분기로 격하  (2026-08-14 발견)
  *     E6   시간 조회 실패 시 fail-open               (F-9)
+ *     E26  낡음 마스크 — read 판정 캐시 무효화의 근거   (2026-09-20 추가)
  *     +    F-12  `start=9, end=X` 는 영구히 매칭되지 않는다
  *
  * 왜 여기 모았나
@@ -53,6 +54,29 @@
 #include "../../src/fuse_passthrough.c"
 #undef main
 
+/* 신선도 관문을 통과하는 문맥을 만든다.
+ *
+ * 이 파일의 검사는 대부분 조건이 전부 X 라 문맥이 필요 없다(관문은 정책이
+ * **실제로 참조하는 축**만 본다). 그런데 D9-3 은 빈 필드로 자리가 밀리면서
+ * device 조건이 생기는 경우라 관문을 탄다. 그때 문맥을 NULL 로 넘기면
+ * 파서 결함이 아니라 관문에 먼저 걸려(CONTEXT_TIMEOUT) 결함의 실제 증상을
+ * 못 본다. 데몬은 신선한 문맥을 주므로 이쪽이 실환경과 같다. */
+static Context fresh_context(void)
+{
+    Context context = {0};
+    time_t now = time(NULL);
+
+    context.bt_updated_at = now;
+    context.connected_bt_updated_at = now;
+    context.wifi_updated_at = now;
+    context.connected_wifi_updated_at = now;
+    context.process_updated_at = now;
+    context.gateway_updated_at = now;
+    context.device_updated_at = now;
+
+    return context;
+}
+
 /*===========================================================================
  * 집계
  *===========================================================================*/
@@ -88,6 +112,20 @@ static void expect(const char *id, const char *what, int actual, int expected)
     printf("  [X] %-8s %s\n", id, what);
     printf("            지금: %s(%d)   기대: %s(%d)\n",
            status_name(actual), actual, status_name(expected), expected);
+    n_fail++;
+}
+
+/* 낡음 마스크 비교. expect() 는 PolicyStatus 이름으로 찍으므로 비트값에는 못 쓴다. */
+static void expect_mask(const char *id, const char *what,
+                        unsigned int actual, unsigned int expected)
+{
+    if (actual == expected) {
+        printf("  [o] %-8s %s  → 0x%02x\n", id, what, actual);
+        n_pass++;
+        return;
+    }
+    printf("  [X] %-8s %s\n", id, what);
+    printf("            지금: 0x%02x   기대: 0x%02x\n", actual, expected);
     n_fail++;
 }
 
@@ -230,8 +268,10 @@ static void test_d9_empty_field_shifts_parsing(void)
      * action 이 "true" 라 아무 액션에도 안 걸리고, 게다가 device 조건이
      * 붙어버려 어차피 불일치한다. **정책이 조용히 사라진다.**
      */
+    /* 밀린 결과 device 조건이 생기므로 신선한 문맥이 필요하다 — 위 fresh_context() 주석 참조 */
+    Context context = fresh_context();
     known_defect("D9-3", "10필드에서 하나 비면 action·device 가 밀린다",
-                 policy_eval_line("r|X|X||X|X|X|X|read_only|true", 12, NULL, NULL, 0),
+                 policy_eval_line("r|X|X||X|X|X|X|read_only|true", 12, &context, NULL, 0),
                  POLICY_ALLOW,
                  POLICY_READ_ONLY);
 }
@@ -275,9 +315,10 @@ static void test_d11_unsupported_field_count_degrades(void)
                  POLICY_ALLOW,       /* action 이 "X" 가 되어 아무것도 안 한다 */
                  POLICY_DENY);
 
-    /* 11필드 — 정식(10)보다 많다. 초과분은 버려진다 */
-    expect("D11-3", "11필드는 10필드로 잘려 처리된다",
-           policy_eval_line("r|9|18|X|X|X|X|X|deny|true|extra", 12 * 60, NULL, NULL, 0),
+    /* 11필드 — 11번째는 weekdays 다(2026-08-27 추가). 웹 UI 가 만드는 최대 형태이며,
+       policy_eval_line() 은 iso_weekday 를 1 로 고정해 넘기므로 요일 조건도 1 로 둔다. */
+    expect("D11-3", "11필드(option+weekdays)가 그대로 읽힌다",
+           policy_eval_line("r|9|18|X|X|X|X|X|deny|true|1", 12 * 60, NULL, NULL, 0),
            POLICY_DENY_HIDE);
 }
 
@@ -322,10 +363,12 @@ static void test_e6_time_lookup_failure_is_a_daemon_decision(void)
 {
     section("E6 — 시간 조회 실패 시 fail-open (F-9)");
 
-    /* 시간 조건이 X 면 시각이 무엇이든(음수라도) 매칭된다 */
-    expect("E6-1", "시간 무제약 정책은 시각=-1 이어도 판정된다",
+    /* 음수 시각은 조건 유무와 무관하게 불일치다.
+       데몬은 이 값을 넘기지 않는다 — fuse_passthrough.c:526 이 0시 0분·월요일(iso 1)로
+       초기화하고, 시각 조회가 실패해도 로그만 남긴 채 그 값으로 계속 평가한다. */
+    expect("E6-1", "시각=-1 은 시간 무제약 정책도 발동시키지 않는다",
            policy_eval_line("r|X|X|X|X|X|X|X|deny", -1, NULL, NULL, 0),
-           POLICY_DENY);
+           POLICY_ALLOW);
 
     /* 시간 조건이 있으면 음수 시각은 당연히 불일치 */
     expect("E6-2", "시간 조건이 있으면 시각=-1 은 불일치",
@@ -456,6 +499,73 @@ static void test_d10_oversized_policy_fails_open(void)
  * main
  *===========================================================================*/
 
+/*===========================================================================
+ * E26 — 낡음 마스크
+ *
+ * `read` 판정 캐시는 (문맥 세대, 경로) 로만 유효성을 따지는데, 판정은 문맥 값
+ * 외에 **신선도**에도 의존한다. ctx_watch() 가 매 주기 이 마스크를 계산해
+ * 직전과 다르면 세대를 올리는 것이 그 연결 고리다(fuse_passthrough.c:340).
+ *
+ * 여기서 보는 것은 마스크 자체의 정확성이다 — 축이 밀리거나 임계가 어긋나면
+ * 캐시가 엉뚱한 때 무효화되거나, 더 나쁘게는 낡았는데도 안 올라간다.
+ *===========================================================================*/
+static void test_e26_stale_mask(void)
+{
+    section("E26 — 낡음 마스크 (read 캐시 무효화의 근거)");
+
+    time_t now = time(NULL);
+    Context context;
+
+    /* 기준: 전부 방금 갱신됐으면 낡은 축이 없다 */
+    context = fresh_context();
+    expect_mask("E26-0", "전 축이 신선하면 0",
+                policy_context_stale_mask(&context, now), 0u);
+
+    /* 축이 독립적으로 잡히는가 — 밀리면 엉뚱한 비트가 선다 */
+    context = fresh_context();
+    context.wifi_updated_at = now - 91;          /* 임계 90초 */
+    expect_mask("E26-1", "wifi 만 91초 전",
+                policy_context_stale_mask(&context, now), CTX_STALE_WIFI);
+
+    context = fresh_context();
+    context.process_updated_at = now - 6;        /* 임계 5초 */
+    expect_mask("E26-2", "process 만 6초 전",
+                policy_context_stale_mask(&context, now), CTX_STALE_PROCESS);
+
+    /*
+     * 경계값. 판정은 `difftime(now, updated_at) > timeout` 이라 **임계와 같으면
+     * 아직 신선하다.** 이 경계가 밀리면 감지기가 정상인데도 주기마다 낡음으로
+     * 뒤집혀 캐시가 계속 무효화된다.
+     */
+    context = fresh_context();
+    context.process_updated_at = now - 5;
+    expect_mask("E26-3", "process 가 임계와 같으면(5초) 아직 신선",
+                policy_context_stale_mask(&context, now), 0u);
+
+    /* 감지기가 한 번도 안 뜬 상태 — 0 은 "오래됨" 이 아니라 "모름" 이고 막는 쪽이다 */
+    memset(&context, 0, sizeof(context));
+    expect_mask("E26-4", "갱신시각이 전부 0 이면 전 축 낡음",
+                policy_context_stale_mask(&context, now), CTX_STALE_ALL);
+
+    /* 미래 시각 — 시계가 틀어졌거나 값이 깨진 것이라 믿을 근거가 없다 */
+    context = fresh_context();
+    context.bt_updated_at = now + 10;
+    expect_mask("E26-5", "bt 가 미래면 낡음으로 친다",
+                policy_context_stale_mask(&context, now), CTX_STALE_BT);
+
+    /* connected_* 는 별도 축이다 — bt/wifi 와 같은 임계를 쓰되 비트가 다르다 */
+    context = fresh_context();
+    context.connected_bt_updated_at = now - 31;  /* BT 와 같은 30초 */
+    context.connected_wifi_updated_at = now - 91;
+    expect_mask("E26-6", "connected_bt·connected_wifi 는 독립 축",
+                policy_context_stale_mask(&context, now),
+                CTX_STALE_CONNECTED_BT | CTX_STALE_CONNECTED_WIFI);
+
+    /* 스냅샷 실패 경로. 데몬은 이때 캐시를 버리고 fail-close 로 간다 */
+    expect_mask("E26-7", "context 가 NULL 이면 전 축 낡음",
+                policy_context_stale_mask(NULL, now), CTX_STALE_ALL);
+}
+
 int main(void)
 {
     char root_template[] = "/tmp/caafs_edge_test_XXXXXX";
@@ -473,6 +583,7 @@ int main(void)
     test_f12_open_ended_time_range_never_matches();
     test_e6_time_lookup_failure_is_a_daemon_decision();
     test_d10_oversized_policy_fails_open();
+    test_e26_stale_mask();
 
     rmdir(test_root);
 

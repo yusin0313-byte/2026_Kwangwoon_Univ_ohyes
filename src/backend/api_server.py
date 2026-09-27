@@ -1,4 +1,5 @@
 import ctypes
+import errno
 import mmap
 import os
 import threading
@@ -50,6 +51,11 @@ PROCESS_PATH_SIZE = 256
 SHM_NAME = "/caafs_context"
 SEM_NAME = "/caafs_sema"
 XATTR_KEY = "user.cafs.policy"
+# 정책 blob 의 상한(바이트). ext4 는 xattr 값 하나가 한 블록(4096B)을 못 넘고,
+# 헤더·엔트리·이름 몫을 빼면 실제 최대는 4032 언저리다. 거기서 규칙 한 줄 남짓을
+# 더 뺀 값. C 쪽이 blob 을 고정 버퍼로 받는 경로가 있어(fuse_passthrough.c 의
+# COPY_HINT_MAX 4096) 그보다도 낮게 잡는다.
+MAX_POLICY_BLOB_BYTES = 3900
 POLICY_SEPARATOR = "\n"
 FILE_BROWSER_ROOT_ENV = "CAAFS_FILE_ROOT"
 DEFAULT_FILE_BROWSER_ROOT = "/tmp/fuse_mount"
@@ -745,9 +751,37 @@ def create_app(config=None):
                 ]
                 existing_policies.append(parse_policy_string(policy_string))
                 next_policy_blob = format_policy_blob(existing_policies)
-                os.setxattr(storage_target_file, XATTR_KEY, next_policy_blob.encode("utf-8"))
+                encoded_blob = next_policy_blob.encode("utf-8")
+                # 정책은 파일 하나에 blob 으로 모여 저장된다. 한도를 넘으면 setxattr 이
+                # 통째로 실패하므로(원자적이라 기존 값은 남는다) 먼저 이유를 알려준다.
+                if len(encoded_blob) > MAX_POLICY_BLOB_BYTES:
+                    return jsonify({
+                        "error": "policy_too_long",
+                        "message": (
+                            f"이 파일에 걸 수 있는 정책 용량을 넘었습니다 "
+                            f"({len(encoded_blob)}B / 한도 {MAX_POLICY_BLOB_BYTES}B, "
+                            f"현재 규칙 {len(existing_policies)}개). "
+                            f"쓰지 않는 규칙을 지우고 다시 시도하세요."
+                        )
+                    }), 400
+                os.setxattr(storage_target_file, XATTR_KEY, encoded_blob)
             except OSError as e:
-                return jsonify({"error": "setxattr_failed", "message": str(e)}), 500
+                # 사전 검사를 통과해도 같은 파일에 다른 xattr 이 있으면 블록을 나눠 쓰므로
+                # 한도가 더 낮아진다. 그 구간은 여기서 잡는다. errno 는 파일시스템마다 다르다.
+                if e.errno in (errno.ENOSPC, errno.E2BIG, errno.ERANGE):
+                    return jsonify({
+                        "error": "policy_too_long",
+                        "message": (
+                            f"파일시스템이 이 크기의 정책을 더 받지 못합니다 "
+                            f"({len(encoded_blob)}B). 쓰지 않는 규칙을 지우고 다시 시도하세요."
+                        ),
+                        "detail": str(e)
+                    }), 400
+                return jsonify({
+                    "error": "setxattr_failed",
+                    "message": "정책 저장에 실패했습니다.",
+                    "detail": str(e)
+                }), 500
 
         return jsonify({
             "message": "Policy applied successfully.",
@@ -1273,18 +1307,23 @@ def _context_condition_matches(raw_value, available_values):
     if not values:
         return True
     return bool(set(values) & set(available_values))
-
-
-def _parse_time_token(raw_value, is_end, allow_legacy=True):
+def _parse_time_token(raw_value, allow_legacy=True):
     text = str(raw_value).strip()
-    if allow_legacy and text.isdigit():
+    # 분을 안 적은 옛 값(H / HH)은 00분으로 읽는다 — 시작·끝이 같은 규칙이다.
+    if allow_legacy and text.isdigit() and len(text) <= 2:
         hour = int(text)
-        return hour * 60 + (59 if is_end else 0) if 0 <= hour <= 23 else None
+        return hour * 60 if 0 <= hour <= 23 else None
+    # H:MM / HH:MM — 분은 1분 단위로 0~59 를 모두 받는다.
     parts = text.split(":")
-    if len(parts) != 2 or not all(part.isdigit() and len(part) == 2 for part in parts):
+    if len(parts) != 2:
         return None
-    hour, minute = (int(part) for part in parts)
-    return hour * 60 + minute if 0 <= hour <= 23 and minute in (0, 30) else None
+    hour_text, minute_text = parts
+    if not (hour_text.isdigit() and 1 <= len(hour_text) <= 2):
+        return None
+    if not (minute_text.isdigit() and len(minute_text) == 2):
+        return None
+    hour, minute = int(hour_text), int(minute_text)
+    return hour * 60 + minute if 0 <= hour <= 23 and 0 <= minute <= 59 else None
 
 
 def validate_time_ranges(start_raw, end_raw, allow_legacy=False):
@@ -1294,13 +1333,15 @@ def validate_time_ranges(start_raw, end_raw, allow_legacy=False):
         return
     if starts is None or ends is None or len(starts) != len(ends):
         raise ValueError("Start and end times must be paired.")
-    if any(_parse_time_token(start, False, allow_legacy=allow_legacy) is None or
-           _parse_time_token(end, True, allow_legacy=allow_legacy) is None
+    if any(_parse_time_token(start, allow_legacy=allow_legacy) is None or
+           _parse_time_token(end, allow_legacy=allow_legacy) is None
            for start, end in zip(starts, ends)):
         raise ValueError("Times must use HH:MM with minutes 00 or 30.")
 
 
-def _time_matches(start_raw, end_raw, current_hour, current_minute=0):
+def _time_matches(start_raw, end_raw, current_minute):
+    """테스트용 헬퍼다. 하루 기준 분(0~1439)을 받는다 — 시(hour)가 아니다.
+    실제 판정은 요일까지 함께 보는 _schedule_matches() 가 한다."""
     starts = _condition_values(start_raw)
     ends = _condition_values(end_raw)
     if starts is None:
@@ -1311,11 +1352,11 @@ def _time_matches(start_raw, end_raw, current_hour, current_minute=0):
         return False
 
     for start_text, end_text in zip(starts, ends):
-        start = _parse_time_token(start_text, False)
-        end = _parse_time_token(end_text, True)
+        start = _parse_time_token(start_text)
+        end = _parse_time_token(end_text)
         if start is None or end is None:
             return False
-        now = current_hour * 60 + current_minute
+        now = current_minute
         if start <= end:
             if start <= now <= end:
                 return True
@@ -1349,8 +1390,8 @@ def _schedule_matches(policy, current_hour, current_minute=0, iso_weekday=None):
     now = current_hour * 60 + current_minute
     schedule_matches = False
     for start_text, end_text in zip(starts, ends):
-        start = _parse_time_token(start_text, False)
-        end = _parse_time_token(end_text, True)
+        start = _parse_time_token(start_text)
+        end = _parse_time_token(end_text)
         if start is None or end is None:
             return False
         anchor_weekday = iso_weekday

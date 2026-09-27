@@ -247,6 +247,36 @@ static void shm_attach(void)
         return;
     }
 
+    /* 크기 불일치는 main() 의 shm_check_size_before_mount() 가 마운트 전에 걸러
+       데몬이 아예 시작하지 않는다. 여기서 다시 보는 것은 그 검사와 이 시점 사이에
+       세그먼트가 바뀐 경우(그 사이 수집기가 다시 뜬 경우 등)를 막는 안전장치다.
+       이때는 이미 마운트된 뒤라 종료하지 않고 매핑만 하지 않는다 —
+       shm_context 가 NULL 이면 shm_snapshot() 이 실패해 정책 걸린 파일은 거부된다. */
+    struct stat shm_stat;
+
+    if (fstat(fd_shm, &shm_stat) == -1) {
+        write_log("[ERROR] shm fstat failed errno=%d msg=%s",
+                  errno,
+                  strerror(errno));
+
+        close(fd_shm);
+        shm_context = NULL;
+        shm_sema = NULL;
+        return;
+    }
+
+    if ((size_t)shm_stat.st_size != sizeof(Context)) {
+        write_log("[ERROR] shm size mismatch: %lld != %zu "
+                  "(aggregator build mismatch or died before ftruncate)",
+                  (long long)shm_stat.st_size,
+                  sizeof(Context));
+
+        close(fd_shm);
+        shm_context = NULL;
+        shm_sema = NULL;
+        return;
+    }
+
     shm_context = mmap(NULL,
                        sizeof(Context),
                        PROT_READ,
@@ -344,31 +374,59 @@ static void *ctx_watch(void *arg)
     Context prev;
     memset(&prev, 0, sizeof(prev));
 
+    /* 판정은 문맥 '값' 만이 아니라 '신선도' 와 '현재 시각' 에도 달려 있다.
+       값만 비교하면 aggregator 가 멎었을 때 메모리 내용이 그대로라 세대가 안 올라가고,
+       read 판정 캐시가 살아 이미 열어 둔 파일이 계속 읽힌다. 셋 다 무효화 조건으로 본다. */
+    unsigned int prev_stale = CTX_STALE_ALL;  /* 아직 아무것도 못 읽은 상태 */
+    long prev_minute = -1;                    /* 시간 조건용. 정책의 해상도가 1분이다 */
+
     int pending = 0;        /* 보낼 새로고침이 밀려 있는가 */
     time_t last_sent = 0;   /* 마지막으로 보낸 시각 */
 
     while (1) {
         Context current;
 
-        if (shm_snapshot(&current) == 0) {
-            if (memcmp(&current, &prev, sizeof(Context)) != 0) {
+        time_t now = time(NULL);
+
+        int snapshot_ok = (shm_snapshot(&current) == 0);
+
+        /* 스냅샷이 실패하면 current 는 안 채워져 있다 — 값 비교와 prev 갱신을 건너뛰고,
+           전 축 낡음으로 보아 캐시만 무효화한다. 다음 read 가 정책을 다시 평가하면
+           거기서도 문맥을 못 읽어 관문이 차단으로 떨어진다(fail-close). */
+        unsigned int stale = snapshot_ok
+                                 ? policy_context_stale_mask(&current, now)
+                                 : CTX_STALE_ALL;
+
+        long minute = (now == (time_t)-1) ? prev_minute : (long)(now / 60);
+
+        int value_changed = snapshot_ok &&
+                            memcmp(&current, &prev, sizeof(Context)) != 0;
+
+        if (value_changed ||
+            stale != prev_stale ||
+            minute != prev_minute) {
+
+            if (value_changed) {
                 prev = current;
-
-                /* 세대는 즉시 올린다. 새로고침 신호만 아래에서 몰아 보낸다. */
-                ctx_generation++;
-
-                /* 변화 자체는 빠짐없이 남긴다 */
-                write_log("[FUSE] Context changed. generation=%lu",
-                          ctx_generation);
-
-                pending = 1;
             }
+
+            prev_stale = stale;
+            prev_minute = minute;
+
+            /* 세대는 즉시 올린다. 새로고침 신호만 아래에서 몰아 보낸다. */
+            ctx_generation++;
+
+            /* 변화 자체는 빠짐없이 남긴다 */
+            write_log("[FUSE] Context changed. generation=%lu stale=0x%02x%s",
+                      ctx_generation,
+                      stale,
+                      snapshot_ok ? "" : " (snapshot failed)");
+
+            pending = 1;
         }
 
         /* 밀린 변화가 있고 간격이 지났으면 한 번만 보낸다.
            3초 안에 열 번 바뀌어도 pending 이 남아 있어 놓치지 않는다. */
-        time_t now = time(NULL);
-
         if (pending && (now - last_sent) >= REFRESH_MIN_INTERVAL_SEC) {
             write_log("[FUSE] Sending refresh signal.");
 
@@ -707,7 +765,9 @@ static int check_modification_policy(const char *operation,
     if (status == POLICY_READ_ONLY) {
         notify_external("read_only_BLOCK", path);
     } else {
-        notify_external("DENY_ACCESS", path);
+        /* 판정 액션을 그대로 보낸다 — 문맥 갱신시간 초과(CONTEXT_TIMEOUT)와
+           정책 차단이 팝업에서 갈린다. */
+        notify_external(action[0] != '\0' ? action : "DENY_ACCESS", path);
     }
 
     return -EACCES;
@@ -1350,10 +1410,13 @@ static int caf_open(const char *path,
 
     if (policy_status == POLICY_DENY ||
         policy_status == POLICY_DENY_HIDE) {
-        write_log("[BLOCK] Access denied path=%s",
-                  path);
+        /* 로그 형식을 read·수정 계열과 맞춘다 — 사유를 한 번에 grep 할 수 있다. */
+        write_log("[BLOCK] op=open path=%s status=%d action=%s",
+                  path,
+                  policy_status,
+                  action);
 
-        notify_external("DENY_ACCESS", path);
+        notify_external(action[0] != '\0' ? action : "DENY_ACCESS", path);
 
         return -EACCES;
     }
@@ -1404,19 +1467,36 @@ static int caf_open(const char *path,
 
 /* read 판정 캐시. 같은 경로를 문맥이 안 바뀐 동안 다시 읽을 때 재평가를 건너뛴다.
    스레드마다 한 칸씩 둔다. FUSE 는 멀티스레드로 콜백을 부른다.
+   캐시는 같은 초 안에서만 쓴다(TTL 1초). 세대만으로는 부족한 경우가 둘 있다 —
+   정책은 api_server.py 가 백킹 파일에 직접 써서 데몬이 바뀐 줄 모르고,
+   ctx_watch 가 멈추면 세대가 영영 안 올라 첫 판정이 굳는다(fail-open).
    path: 마운트 기준 경로
+   out_action: 판정 액션 문자열을 받을 버퍼(NULL 가능). 문맥 갱신시간 초과로 막힌 것과
+               정책에 걸린 것을 로그·팝업에서 갈라 보이기 위해 같이 캐시한다.
    반환: PolicyStatus */
-static int read_policy_status(const char *path)
+static int read_policy_status(const char *path,
+                              char *out_action,
+                              size_t out_action_size)
 {
     static __thread unsigned long cached_generation = 0;
+    static __thread time_t cached_at = 0;          /* 캐시한 시각(초) */
     static __thread char cached_path[PATH_MAX] = {0};
     static __thread int cached_status = POLICY_ALLOW;
+    static __thread char cached_action[64] = {0};
 
     unsigned long now_generation = ctx_generation;
+    time_t now = time(NULL);
 
-    if (cached_generation == now_generation &&
+    /* 시각을 못 읽으면(-1) 캐시를 안 쓰고 다시 판정한다 */
+    if (now != (time_t)-1 &&
+        now == cached_at &&
+        cached_generation == now_generation &&
         cached_path[0] != '\0' &&
         strcmp(cached_path, path) == 0) {
+        if (out_action != NULL && out_action_size > 0) {
+            snprintf(out_action, out_action_size, "%s", cached_action);
+        }
+
         return cached_status;
     }
 
@@ -1426,8 +1506,14 @@ static int read_policy_status(const char *path)
     int status = resolve_policy(path, action, NULL);
 
     cached_generation = now_generation;
+    cached_at = now;
     snprintf(cached_path, sizeof(cached_path), "%s", path);
     cached_status = status;
+    snprintf(cached_action, sizeof(cached_action), "%s", action);
+
+    if (out_action != NULL && out_action_size > 0) {
+        snprintf(out_action, out_action_size, "%s", action);
+    }
 
     return status;
 }
@@ -1439,12 +1525,23 @@ static int caf_read(const char *path,
                     struct fuse_file_info *fi)
 {
     /* 문맥이 바뀌면 이미 열어 둔 파일이라도 여기서 막힌다. */
-    int policy_status = read_policy_status(path);
+    char policy_action[64];
+    memset(policy_action, 0, sizeof(policy_action));
+
+    int policy_status = read_policy_status(path,
+                                           policy_action,
+                                           sizeof(policy_action));
 
     if (policy_status == POLICY_DENY ||
         policy_status == POLICY_DENY_HIDE) {
-        write_log("[BLOCK] op=read path=%s status=%d", path, policy_status);
-        notify_external("DENY_ACCESS", path);
+        /* 액션을 같이 남긴다 — 상태 코드만으로는 정책 차단과
+           문맥 갱신시간 초과(CONTEXT_TIMEOUT)가 구분되지 않는다. */
+        write_log("[BLOCK] op=read path=%s status=%d action=%s",
+                  path,
+                  policy_status,
+                  policy_action);
+        notify_external(policy_action[0] != '\0' ? policy_action : "DENY_ACCESS",
+                        path);
         return -EACCES;
     }
 
@@ -1803,7 +1900,7 @@ static int caf_removexattr(const char *path,
 }
 
 /* 커널이 데이터를 왕복시키지 않고 서버 안에서 복사한다.
-   이 핸들러가 없으면 커널이 read/write 로 폴백하므로 read 게이트를 우회하지 않는다.
+   이 핸들러가 없으면 커널이 read/write 로 폴백하므로 read 정책 검사를 우회하지 않는다.
    구현한 이상 여기서 양쪽 정책을 직접 판정해야 한다.
 
    path_in/fi_in/off_in : 원본 경로·핸들·오프셋
@@ -1944,12 +2041,72 @@ static const struct fuse_operations caf_oper = {
     .copy_file_range = caf_copy_file_range
 };
 
+/* 마운트 전에 공유 메모리 크기가 이 데몬의 sizeof(Context) 와 같은지 확인한다.
+
+   수집기는 자기 빌드의 sizeof(Context) 로 세그먼트 크기를 맞춘다(ftruncate).
+   그래서 크기가 다르면 수집기와 데몬이 서로 다른 caafs_struct.h 로 빌드된 것이다
+   — 루트 Makefile 에 헤더 의존성이 없어 한쪽만 재빌드되면 생긴다.
+   그대로 읽으면
+     - 세그먼트가 작을 때: 파일 끝을 넘는 부분을 읽는 순간 SIGBUS 로 데몬이 죽고 마운트가 끊긴다
+     - 세그먼트가 클 때  : 죽지는 않지만 필드 위치가 어긋난 값으로 정책을 판정한다
+   빌드 오류이고 저절로 낫지 않으므로, 반쯤 돌리지 않고 시작을 거부한다.
+
+   세그먼트가 아예 없으면(수집기가 아직 안 뜸) 통과시킨다 — 기존 동작 그대로다.
+   크기는 같고 필드 순서·타입만 다른 경우는 이 검사로 못 잡는다.
+
+   반환: 0 = 시작해도 됨, -1 = 시작 거부 */
+static int shm_check_size_before_mount(void)
+{
+    int fd_shm = shm_open(SHM_NAME, O_RDONLY, 0600);
+
+    if (fd_shm < 0) {
+        return 0;
+    }
+
+    struct stat shm_stat;
+    int result = 0;
+
+    if (fstat(fd_shm, &shm_stat) == -1) {
+        /* 크기를 확인할 수 없으면 안전하다고 볼 수 없다 */
+        fprintf(stderr,
+                "[caafs_daemon] 공유 메모리 %s 크기 확인 실패: %s\n",
+                SHM_NAME,
+                strerror(errno));
+        write_log("[ERROR] shm fstat failed errno=%d msg=%s — refusing to start",
+                  errno,
+                  strerror(errno));
+        result = -1;
+    } else if ((size_t)shm_stat.st_size != sizeof(Context)) {
+        fprintf(stderr,
+                "[caafs_daemon] 공유 메모리 크기 불일치: %lld != %zu (sizeof(Context))\n"
+                "  수집기(context_aggregator)와 데몬이 서로 다른 caafs_struct.h 로 빌드됐습니다.\n"
+                "  make clean && make 후 수집기부터 다시 띄우세요.\n"
+                "  수집기가 떠 있지 않다면 남은 세그먼트를 지우세요: "
+                "rm /dev/shm/caafs_context /dev/shm/sem.caafs_sema\n",
+                (long long)shm_stat.st_size,
+                sizeof(Context));
+        write_log("[ERROR] shm size mismatch: %lld != %zu — refusing to start",
+                  (long long)shm_stat.st_size,
+                  sizeof(Context));
+        result = -1;
+    }
+
+    close(fd_shm);
+    return result;
+}
+
 int main(int argc, char *argv[])
 {
     umask(0);
 
     /* fuse_main 안에서 chdir("/") 이 일어나기 전에 로그 경로를 굳힌다 */
     init_log_path();
+
+    /* 공유 메모리 크기가 어긋났으면 마운트하지 않고 끝낸다.
+       fuse_main 이후(caf_init)에 끝내면 마운트가 반쯤 걸린 채 죽으므로 여기서 한다. */
+    if (shm_check_size_before_mount() != 0) {
+        return 1;
+    }
 
     return fuse_main(argc,
                      argv,

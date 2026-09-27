@@ -340,7 +340,10 @@ static void on_interfaces_added(GDBusConnection *connection, const gchar *sender
 
     const gchar *path;
     GVariant *iface_dict;
-    g_variant_get(params, "(o@a{sa{sv}})", &path, &iface_dict);
+    /* "&o" 여야 한다. "o" 로 받으면 경로 문자열이 매번 새로 복사되고 g_free() 가 필요하다.
+       InterfacesAdded 는 장치가 보일 때마다 오므로 6시간에 361 kB 가 샜다.
+       경위는 트러블슈팅/2026-09-11_bt_detector_메모리누수.md */
+    g_variant_get(params, "(&o@a{sa{sv}})", &path, &iface_dict);
 
     GVariant *device = g_variant_lookup_value(iface_dict, "org.bluez.Device1", NULL);
     if (!device) {

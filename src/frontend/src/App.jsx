@@ -31,13 +31,9 @@ import {
   serializeContextCondition
 } from "./policyCondition";
 import {
-  convertLegacyRange,
-  isLegacyHour,
   normalizeScheduleForSave,
   normalizeScheduleWeekdays,
   parseScheduleWeekdays,
-  pickerTimeParts,
-  serializePickerTime,
   splitTimeValue,
   timeInputValue
 } from "./policySchedule";
@@ -59,8 +55,6 @@ const API_BASE_URL = `http://${API_HOST}:5000/api`;
 const INITIAL_ADMIN_TOKEN = consumeAdminTokenFromFragment(window.location, window.history);
 const ACTIONS = ["deny", "read_only", "auto_run", "show"];
 const WEEKDAY_LABELS = ["월", "화", "수", "목", "금", "토", "일"];
-const PICKER_HOURS = Array.from({ length: 12 }, (_, index) => String(index + 1));
-const PICKER_MINUTES = ["00", "30"];
 
 const parentDirectory = (path) => {
   const normalized = String(path || "").replace(/\/+$/, "");
@@ -1735,63 +1729,19 @@ function WeekdaySelector({ value, onChange }) {
   );
 }
 
-function ClickTimePicker({ label, value, isEnd, disabled = false, onChange }) {
-  const [parts, setParts] = useState(() => pickerTimeParts(value, isEnd));
-
-  useEffect(() => {
-    setParts(pickerTimeParts(value, isEnd));
-  }, [value, isEnd]);
-
-  const updatePart = (field, nextValue) => {
-    const nextParts = { ...parts, [field]: nextValue };
-    setParts(nextParts);
-    const serialized = serializePickerTime(nextParts);
-    if (serialized) onChange(serialized);
-  };
-
-  if (disabled) {
-    return (
-      <div className="rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-slate-300" aria-label={label}>
-        {timeInputValue(value, isEnd) || "시간 미설정"}
-      </div>
-    );
-  }
-
+function TimeField({ label, value, onChange }) {
+  /* 브라우저 기본 시간 입력기다. 값은 24시간 HH:MM 이라 저장 포맷과 같고,
+     키보드로 "0915" 처럼 치면 시에서 분으로 자동으로 넘어간다. step=60 은 1분 단위. */
   return (
-    <fieldset className="grid grid-cols-3 gap-1.5" aria-label={label}>
-      <legend className="sr-only">{label}</legend>
-      <label className="sr-only" htmlFor={`${label}-period`}>{label} 오전/오후</label>
-      <select
-        id={`${label}-period`}
-        value={parts.period}
-        onChange={(event) => updatePart("period", event.target.value)}
-        className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-2 py-2 text-sm text-white outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-      >
-        <option value="">오전/오후</option>
-        <option value="AM">오전</option>
-        <option value="PM">오후</option>
-      </select>
-      <label className="sr-only" htmlFor={`${label}-hour`}>{label} 시</label>
-      <select
-        id={`${label}-hour`}
-        value={parts.hour}
-        onChange={(event) => updatePart("hour", event.target.value)}
-        className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-2 py-2 text-sm text-white outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-      >
-        <option value="">시</option>
-        {PICKER_HOURS.map((hour) => <option key={hour} value={hour}>{hour}시</option>)}
-      </select>
-      <label className="sr-only" htmlFor={`${label}-minute`}>{label} 분</label>
-      <select
-        id={`${label}-minute`}
-        value={parts.minute}
-        onChange={(event) => updatePart("minute", event.target.value)}
-        className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-2 py-2 text-sm text-white outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-      >
-        <option value="">분</option>
-        {PICKER_MINUTES.map((minute) => <option key={minute} value={minute}>{minute}분</option>)}
-      </select>
-    </fieldset>
+    <input
+      type="time"
+      step="60"
+      aria-label={label}
+      value={timeInputValue(value)}
+      onChange={(event) => onChange(event.target.value)}
+      style={{ colorScheme: "dark" }}
+      className="w-full rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+    />
   );
 }
 
@@ -1839,12 +1789,6 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
     commitRows(nextRows);
   };
 
-  const convertLegacyRow = (index) => {
-    commitRows(rows.map((row, rowIndex) => (
-      rowIndex === index ? convertLegacyRange(row) : row
-    )));
-  };
-
   const addRow = () => {
     setDraftRows([...(noConditionSelected ? [] : rows), { start: "", end: "" }]);
   };
@@ -1854,8 +1798,8 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
   };
 
   const isOvernightRange = (row) => {
-    const start = timeInputValue(row.start, false);
-    const end = timeInputValue(row.end, true);
+    const start = timeInputValue(row.start);
+    const end = timeInputValue(row.end);
     return /^\d{2}:\d{2}$/.test(start) && /^\d{2}:\d{2}$/.test(end) && start > end;
   };
 
@@ -1868,7 +1812,7 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
         </span>
       </div>
       <div className="mt-2 space-y-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
-        <p className="px-2 text-xs text-slate-500">오전/오후, 시, 분을 클릭해 설정합니다. 새 시간은 30분 단위(:00, :30)로 저장됩니다.</p>
+        <p className="px-2 text-xs text-slate-500">시작·종료 시각을 1분 단위로 설정합니다. 자정을 넘기는 구간도 그대로 쓸 수 있습니다.</p>
         <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
           <input
             type="checkbox"
@@ -1885,24 +1829,18 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
           <div key={`time-range-${index}`} className="rounded-md border border-slate-800 bg-slate-950/40 p-2">
             <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
             <div>
-              <ClickTimePicker
+              <TimeField
                 label={`시간 구간 ${index + 1} 시작`}
                 value={row.start}
-                isEnd={false}
-                disabled={isLegacyHour(row.start) || isLegacyHour(row.end)}
                 onChange={(value) => updateRow(index, "start", value)}
               />
-              {isLegacyHour(row.start) && <p className="mt-1 text-xs text-slate-500">기존 의미: {timeInputValue(row.start, false)}</p>}
             </div>
             <div>
-              <ClickTimePicker
+              <TimeField
                 label={`시간 구간 ${index + 1} 종료`}
                 value={row.end}
-                isEnd
-                disabled={isLegacyHour(row.start) || isLegacyHour(row.end)}
                 onChange={(value) => updateRow(index, "end", value)}
               />
-              {isLegacyHour(row.end) && <p className="mt-1 text-xs text-slate-500">기존 의미: {String(Number(row.end)).padStart(2, "0")}:59</p>}
             </div>
             <button
               type="button"
@@ -1914,12 +1852,6 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
             </div>
             {isOvernightRange(row) && (
               <p className="mt-2 px-1 text-xs text-sky-200">자정을 넘어 다음 날까지 적용됩니다.</p>
-            )}
-            {(isLegacyHour(row.start) || isLegacyHour(row.end)) && (
-              <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-amber-400/30 bg-amber-400/5 px-2 py-2 text-xs text-amber-100">
-                <span>기존 범위({timeInputValue(row.start, false)}~{timeInputValue(row.end, true)})를 새 30분 단위로 바꾸면 종료가 {convertLegacyRange(row).end}가 되어 범위가 줄어듭니다.</span>
-                <button type="button" onClick={() => convertLegacyRow(index)} className="rounded border border-amber-300/50 px-2 py-1 font-semibold hover:bg-amber-300/10">30분 단위로 변경</button>
-              </div>
             )}
           </div>
         ))}

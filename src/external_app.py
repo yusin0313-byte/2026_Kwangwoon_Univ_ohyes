@@ -217,23 +217,31 @@ class ContextRegistry:
             return []
         ranges = []
         for start, end in zip(starts, ends):
-            start_minutes = self._parse_time_token(start, is_end=False)
-            end_minutes = self._parse_time_token(end, is_end=True)
+            start_minutes = self._parse_time_token(start)
+            end_minutes = self._parse_time_token(end)
             if start_minutes is None or end_minutes is None:
                 return []
             ranges.append((start_minutes, end_minutes))
         return ranges
 
     @staticmethod
-    def _parse_time_token(raw_value, is_end, allow_legacy=True):
-        if allow_legacy and raw_value.isdigit():
-            hour = int(raw_value)
-            return hour * 60 + (59 if is_end else 0) if 0 <= hour <= 23 else None
-        parts = raw_value.split(":")
-        if len(parts) != 2 or not all(part.isdigit() and len(part) == 2 for part in parts):
+    def _parse_time_token(raw_value, allow_legacy=True):
+        text = str(raw_value).strip()
+        # 분을 안 적은 옛 값(H / HH)은 00분으로 읽는다 — 시작·끝이 같은 규칙이다.
+        if allow_legacy and text.isdigit() and len(text) <= 2:
+            hour = int(text)
+            return hour * 60 if 0 <= hour <= 23 else None
+        # H:MM / HH:MM — 분은 1분 단위로 0~59 를 모두 받는다.
+        parts = text.split(":")
+        if len(parts) != 2:
             return None
-        hour, minute = (int(part) for part in parts)
-        return hour * 60 + minute if 0 <= hour <= 23 and minute in (0, 30) else None
+        hour_text, minute_text = parts
+        if not (hour_text.isdigit() and 1 <= len(hour_text) <= 2):
+            return None
+        if not (minute_text.isdigit() and len(minute_text) == 2):
+            return None
+        hour, minute = int(hour_text), int(minute_text)
+        return hour * 60 + minute if 0 <= hour <= 23 and 0 <= minute <= 59 else None
 
     @staticmethod
     def _parse_weekdays(raw_value):
@@ -802,8 +810,12 @@ def show_popup(opcode, target_path):
     """안전한 기본 렌더링 팝업창"""
     os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1' # X11 하드웨어 가속 충돌 방지
 
-    valid_actions = ["DENY", "hide", "read_only"]
+    # CONTEXT_TIMEOUT 은 정책에 걸린 것이 아니라 문맥 갱신시간이 초과돼 막힌 것이다.
+    # 여기 안 넣으면 데몬이 보내도 필터에서 걸러져 팝업이 조용히 사라진다.
+    valid_actions = ["DENY", "hide", "read_only", "CONTEXT_TIMEOUT"]
     if not any(action in opcode for action in valid_actions): return
+
+    is_context_timeout = "CONTEXT_TIMEOUT" in opcode
 
     tk = load_tkinter()
     popup = tk.Toplevel()
@@ -812,10 +824,20 @@ def show_popup(opcode, target_path):
     popup.attributes('-topmost', True)
 
     # 💥 [안전 패치] 이모지 제외, font 속성 완전 제거하여 Render 에러 차단
-    lbl_title = tk.Label(popup, text="ACCESS DENIED", fg="red")
+    # 문맥 초과는 "막았다" 가 아니라 "지금 상태를 모른다" 이므로 제목부터 구분한다.
+    lbl_title = tk.Label(
+        popup,
+        text="CONTEXT OUT OF DATE" if is_context_timeout else "ACCESS DENIED",
+        fg="red")
     lbl_title.pack(pady=10)
 
-    lbl_info = tk.Label(popup, text=f"[발동된 정책] {opcode}\n[타겟 경로] {target_path}")
+    if is_context_timeout:
+        info_text = (f"[사유] 문맥이 오래되었습니다 - 감지기를 확인하세요\n"
+                     f"[타겟 경로] {target_path}")
+    else:
+        info_text = f"[발동된 정책] {opcode}\n[타겟 경로] {target_path}"
+
+    lbl_info = tk.Label(popup, text=info_text)
     lbl_info.pack(pady=5)
     btn_ok = tk.Button(popup, text="확인 (닫기)", command=popup.destroy, width=15)
     btn_ok.pack(pady=10)

@@ -3,7 +3,7 @@
 # QA-WHAT:  root 서명 capability, 관리자 세션, CSRF/Origin, 정책 API 인증 경계
 # QA-NEEDS: python3 + requirements.txt
 # QA-RUN:   make test-python
-# QA-COVERS: F9 F10 F11 F12 F13 F14
+# QA-COVERS: F11 F12 F13 F14 F15 F16
 import base64
 import json
 import os
