@@ -88,16 +88,30 @@ class ContextRegistry:
                 if not policy or policy["action"] != "auto_run":
                     continue
 
+                conditions = {
+                    field: self._parse_context_condition(policy[field])
+                    for field in ("wifi", "bt", "process", "network", "device")
+                }
+                time_ranges = self._parse_time_ranges(policy["start"], policy["end"])
+                weekday_condition = self._parse_weekdays(policy["weekdays"])
+                if not time_ranges or weekday_condition is None:
+                    continue
+                if (policy["mode"] == "mismatch" and
+                        not self._has_configured_condition(time_ranges, weekday_condition, conditions)):
+                    continue
+
                 registry_key = f"{file_path}#{policy['rule_id']}"
                 target_registry[registry_key] = {
                     "file_path": file_path,
                     "rule_id": policy["rule_id"],
-                    "time_ranges": self._parse_time_ranges(policy["start"], policy["end"]),
-                    "wifi": self._parse_values(policy["wifi"]),
-                    "bt": self._parse_values(policy["bt"]),
-                    "process": self._parse_values(policy["process"]),
-                    "network": self._parse_values(policy["network"]),
-                    "device": self._parse_values(policy["device"]),
+                    "time_ranges": time_ranges,
+                    "weekdays": weekday_condition,
+                    "wifi": conditions["wifi"],
+                    "bt": conditions["bt"],
+                    "process": conditions["process"],
+                    "network": conditions["network"],
+                    "device": conditions["device"],
+                    "mode": policy["mode"],
                     "auto_close": policy["auto_close"],
                 }
         except OSError:
@@ -108,6 +122,13 @@ class ContextRegistry:
         parts = [part.strip() for part in raw_policy.split('|')]
         option = "false"
         network = device = "X"
+        weekdays = "X"
+        mode = "match"
+        if parts and parts[-1].startswith("mode:"):
+            mode = parts[-1][5:].strip().lower()
+            if mode not in ("match", "mismatch"):
+                return None
+            parts = parts[:-1]
 
         if len(parts) == 4:
             rule_id, start, end, action = parts
@@ -126,8 +147,22 @@ class ContextRegistry:
         elif len(parts) == 9:
             rule_id, start, end, wifi, bt, process, network, device, action = parts
         elif len(parts) == 10:
-            rule_id, start, end, wifi, bt, process, network, device, action, option = parts
+            rule_id, start, end, wifi, bt, process, network, device, action, trailing = parts
+            if trailing.lower() in ("true", "false"):
+                option = trailing
+            else:
+                weekdays = trailing
+        elif len(parts) == 11:
+            rule_id, start, end, wifi, bt, process, network, device, action, option, weekdays = parts
+            if option.lower() not in ("true", "false"):
+                return None
         else:
+            return None
+
+        if ContextRegistry._parse_weekdays(weekdays) is None:
+            return None
+        if any(ContextRegistry._parse_context_condition(value) is None
+               for value in (wifi, bt, process, network, device)):
             return None
 
         return {
@@ -139,9 +174,16 @@ class ContextRegistry:
             "process": process,
             "network": network,
             "device": device,
+            "weekdays": weekdays,
+            "mode": mode,
             "action": action,
             "auto_close": action == "auto_run" and option.lower() == "true",
         }
+
+    @staticmethod
+    def _has_configured_condition(time_ranges, weekdays, conditions):
+        return (bool(weekdays) or any(start != -1 for start, _end in time_ranges) or
+                any(conditions.values()))
 
     @staticmethod
     def _parse_values(raw_value):
@@ -149,18 +191,74 @@ class ContextRegistry:
             return []
         return [value.strip() for value in raw_value.split(',') if value.strip()]
 
+    @staticmethod
+    def _parse_context_condition(raw_value):
+        """Return positive CSV values, or None for an invalid xattr field."""
+        value = (raw_value or "").strip()
+        if value.upper() == "X":
+            return []
+        if not value:
+            return None
+        values = [item.strip() for item in value.split(',')]
+        if (any(not item for item in values) or any("!" in item for item in values) or
+                any(item.upper() == "X" for item in values)):
+            return None
+        return values
+
     def _parse_time_ranges(self, start_raw, end_raw):
-        if start_raw.strip() == "X":
+        if start_raw.strip().upper() == "X" and end_raw.strip().upper() == "X":
             return [(-1, -1)]
+        if start_raw.strip().upper() == "X" or end_raw.strip().upper() == "X":
+            return []
 
         starts = [item.strip() for item in start_raw.split(',') if item.strip()]
         ends = [item.strip() for item in end_raw.split(',') if item.strip()]
+        if not starts or len(starts) != len(ends):
+            return []
         ranges = []
         for start, end in zip(starts, ends):
-            if start.isdigit() and end.isdigit():
-                ranges.append((int(start), int(end)))
-        return ranges or [(-1, -1)]
+            start_minutes = self._parse_time_token(start)
+            end_minutes = self._parse_time_token(end)
+            if start_minutes is None or end_minutes is None:
+                return []
+            ranges.append((start_minutes, end_minutes))
+        return ranges
 
+    @staticmethod
+    def _parse_time_token(raw_value, allow_legacy=True):
+        text = str(raw_value).strip()
+        # 분을 안 적은 옛 값(H / HH)은 00분으로 읽는다 — 시작·끝이 같은 규칙이다.
+        if allow_legacy and text.isdigit() and len(text) <= 2:
+            hour = int(text)
+            return hour * 60 if 0 <= hour <= 23 else None
+        # H:MM / HH:MM — 분은 1분 단위로 0~59 를 모두 받는다.
+        parts = text.split(":")
+        if len(parts) != 2:
+            return None
+        hour_text, minute_text = parts
+        if not (hour_text.isdigit() and 1 <= len(hour_text) <= 2):
+            return None
+        if not (minute_text.isdigit() and len(minute_text) == 2):
+            return None
+        hour, minute = int(hour_text), int(minute_text)
+        return hour * 60 + minute if 0 <= hour <= 23 and 0 <= minute <= 59 else None
+
+    @staticmethod
+    def _parse_weekdays(raw_value):
+        value = (raw_value or "").strip()
+        if not value or value.upper() == "X":
+            return []
+        if "!" in value:
+            return None
+        days = []
+        for day_value in value.split(","):
+            day_value = day_value.strip()
+            if not day_value.isdigit() or not 1 <= int(day_value) <= 7:
+                return None
+            day = int(day_value)
+            if day not in days:
+                days.append(day)
+        return days
 
 def list_open_windows():
     """Return X11 window metadata keyed by window ID."""
@@ -521,24 +619,41 @@ def _matches_any(required, available):
     return not required or bool(set(required) & set(available))
 
 
-def policy_matches_context(policy, context, current_hour):
-    """Evaluate every policy dimension using the same AND semantics as FUSE."""
-    time_matches = any(
-        start_t == -1
-        or (start_t <= end_t and start_t <= current_hour <= end_t)
-        or (start_t > end_t and (current_hour >= start_t or current_hour <= end_t))
-        for start_t, end_t in policy["time_ranges"]
-    )
-    if not time_matches:
-        return False
+def _matches_context_condition(required, available):
+    """Match a positive A,B condition while preserving X as a wildcard."""
+    if not required:
+        return True
+    return bool(set(required) & set(available))
 
+
+def policy_matches_context(policy, context, current_hour, current_minute=0, iso_weekday=None):
+    """Evaluate the AND condition set, then apply the optional whole-policy mode."""
+    iso_weekday = datetime.now().isoweekday() if iso_weekday is None else iso_weekday
+    weekdays = policy.get("weekdays", [])
+    now = current_hour * 60 + current_minute
+    time_matches = False
+    for start_t, end_t in policy["time_ranges"]:
+        if start_t == -1:
+            matches, anchor_weekday = True, iso_weekday
+        elif start_t <= end_t:
+            matches, anchor_weekday = start_t <= now <= end_t, iso_weekday
+        elif now >= start_t:
+            matches, anchor_weekday = True, iso_weekday
+        elif now <= end_t:
+            matches, anchor_weekday = True, (7 if iso_weekday == 1 else iso_weekday - 1)
+        else:
+            matches, anchor_weekday = False, iso_weekday
+        if matches and (not weekdays or anchor_weekday in weekdays):
+            time_matches = True
+            break
+    has_schedule_constraint = bool(weekdays) or any(start_t != -1 for start_t, _end_t in policy["time_ranges"])
     wifi_values = [item.get("bssid", "") for item in context.get("wifi", [])]
     connected_wifi = context.get("connected_wifi") or {}
     if connected_wifi.get("bssid"):
         wifi_values.append(connected_wifi["bssid"])
 
     bt_values = [item.get("mac", "") for item in context.get("bt", [])]
-    bt_values.extend(item.get("mac", "") for item in context.get("connected_bt", []))
+    # 연결된 BT 는 여기 섞지 않는다 — network 의 connected_bt: 조건이 따로 본다.
 
     process_values = [
         item.get("path", "")
@@ -554,6 +669,9 @@ def policy_matches_context(policy, context, current_hour):
     network_values.append(f"vpn:{'on' if gateway.get('tun0') else 'off'}")
     if connected_wifi.get("bssid"):
         network_values.append(f"connected_wifi:{connected_wifi['bssid']}")
+    for item in context.get("connected_bt", []):
+        if item.get("mac"):
+            network_values.append(f"connected_bt:{item['mac']}")
 
     device_values = [
         "device:{subsystem}:{model}:{serial}:{name}".format(
@@ -565,34 +683,34 @@ def policy_matches_context(policy, context, current_hour):
         for item in context.get("devices", [])
     ]
 
-    return all((
-        _matches_any(policy["wifi"], wifi_values),
-        _matches_any(policy["bt"], bt_values),
-        _matches_any(policy["process"], process_values),
-        _matches_any(policy["network"], network_values),
-        _matches_any(policy["device"], device_values),
+    all_conditions_match = all((
+        time_matches,
+        _matches_context_condition(policy["wifi"], wifi_values),
+        _matches_context_condition(policy["bt"], bt_values),
+        _matches_context_condition(policy["process"], process_values),
+        _matches_context_condition(policy["network"], network_values),
+        _matches_context_condition(policy["device"], device_values),
     ))
+    mode = policy.get("mode", "match")
+    if mode == "mismatch":
+        has_condition = has_schedule_constraint or any(policy.get(field, []) for field in
+                                                        ("wifi", "bt", "process", "network", "device"))
+        return has_condition and not all_conditions_match
+    return mode == "match" and all_conditions_match
 # ====================================================================
 # ⏰ [모듈 2] 문맥 모니터링 및 자동 실행 스레드
 # ====================================================================
 def legacy_context_monitor_thread(registry_obj):
     """지정된 주기마다 조건이 맞으면 파일을 자동 실행"""
     while True:
-        current_hour = datetime.now().hour
+        now = datetime.now()
 
         for registry_key, policy in registry_obj.registry.items():
             file_path = policy["file_path"]
             is_active_context = False
-            for start_t, end_t in policy["time_ranges"]:
-                if start_t == -1:
-                    is_active_context = True
-                elif start_t <= end_t:
-                    if start_t <= current_hour <= end_t: is_active_context = True
-                else:
-                    if current_hour >= start_t or current_hour <= end_t: is_active_context = True
-
-                if is_active_context:
-                    break
+            is_active_context = policy_matches_context(
+                policy, {}, now.hour, now.minute, now.isoweekday()
+            )
 
             # 격발 (조건 부합 & 최초 실행)
             if is_active_context and registry_key not in registry_obj.triggered:
@@ -621,7 +739,7 @@ def context_monitor_thread(registry_obj):
     """Run auto_run policies when all configured context dimensions match."""
     while True:
         registry_obj.refresh_registry()
-        current_hour = datetime.now().hour
+        now = datetime.now()
         context = fetch_current_context()
 
         if context is None or "error" in context:
@@ -630,7 +748,8 @@ def context_monitor_thread(registry_obj):
 
         for registry_key, policy in list(registry_obj.registry.items()):
             file_path = policy["file_path"]
-            is_active_context = policy_matches_context(policy, context, current_hour)
+            is_active_context = policy_matches_context(
+                policy, context, now.hour, now.minute, now.isoweekday())
 
             if is_active_context and registry_key not in registry_obj.triggered:
                 print(f"[auto_run] context matched, opening: {file_path}")
@@ -691,8 +810,12 @@ def show_popup(opcode, target_path):
     """안전한 기본 렌더링 팝업창"""
     os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1' # X11 하드웨어 가속 충돌 방지
 
-    valid_actions = ["DENY", "hide", "read_only"]
+    # CONTEXT_TIMEOUT 은 정책에 걸린 것이 아니라 문맥 갱신시간이 초과돼 막힌 것이다.
+    # 여기 안 넣으면 데몬이 보내도 필터에서 걸러져 팝업이 조용히 사라진다.
+    valid_actions = ["DENY", "hide", "read_only", "CONTEXT_TIMEOUT"]
     if not any(action in opcode for action in valid_actions): return
+
+    is_context_timeout = "CONTEXT_TIMEOUT" in opcode
 
     tk = load_tkinter()
     popup = tk.Toplevel()
@@ -701,10 +824,20 @@ def show_popup(opcode, target_path):
     popup.attributes('-topmost', True)
 
     # 💥 [안전 패치] 이모지 제외, font 속성 완전 제거하여 Render 에러 차단
-    lbl_title = tk.Label(popup, text="ACCESS DENIED", fg="red")
+    # 문맥 초과는 "막았다" 가 아니라 "지금 상태를 모른다" 이므로 제목부터 구분한다.
+    lbl_title = tk.Label(
+        popup,
+        text="CONTEXT OUT OF DATE" if is_context_timeout else "ACCESS DENIED",
+        fg="red")
     lbl_title.pack(pady=10)
 
-    lbl_info = tk.Label(popup, text=f"[발동된 정책] {opcode}\n[타겟 경로] {target_path}")
+    if is_context_timeout:
+        info_text = (f"[사유] 문맥이 오래되었습니다 - 감지기를 확인하세요\n"
+                     f"[타겟 경로] {target_path}")
+    else:
+        info_text = f"[발동된 정책] {opcode}\n[타겟 경로] {target_path}"
+
+    lbl_info = tk.Label(popup, text=info_text)
     lbl_info.pack(pady=5)
     btn_ok = tk.Button(popup, text="확인 (닫기)", command=popup.destroy, width=15)
     btn_ok.pack(pady=10)

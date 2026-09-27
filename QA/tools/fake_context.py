@@ -206,10 +206,83 @@ def with_semaphore(semaphore, action):
             semaphore.release()
 
 
+# 감지기별 갱신시각을 가진 축 7개. Context 의 *_updated_at 필드명과 같다.
+AXIS_NAMES = (
+    "wifi", "connected_wifi", "bt", "connected_bt",
+    "gateway", "device", "process",
+)
+
+# 축별 신선도 임계. **policy_eval.c:381-385 와 같은 값이어야 한다** —
+# 한쪽만 바꾸면 --show 가 "신선" 이라고 한 문맥을 데몬이 막는다.
+# network 축은 정책 토큰별로 갈라지므로(gw:/subnet:/vpn: → gateway,
+# connected_wifi: → connected_wifi, connected_bt: → connected_bt)
+# 여기서는 필드가 아니라 **갱신시각 축** 기준으로 적는다.
+AXIS_TIMEOUT_SEC = {
+    "wifi": 90,
+    "connected_wifi": 90,
+    "bt": 30,
+    "connected_bt": 30,
+    "gateway": 90,
+    "device": 30,
+    "process": 5,
+}
+
+# --stale 로 지정한 축을 얼마나 과거로 미는가.
+# 축별 임계가 process 5초 ~ wifi 90초로 제각각이라(policy_eval.c:381-385)
+# 가장 긴 것보다 넉넉히 잡아 어느 축이든 확실히 낡게 만든다.
+STALE_AGE_SEC = 600
+
+
+def parse_stale_axes(spec):
+    """--stale 값을 축 이름 집합으로 바꾼다. 'all' 이면 전부."""
+    if not spec:
+        return set()
+
+    if spec.strip() == "all":
+        return set(AXIS_NAMES)
+
+    axes = set()
+    for name in split_csv(spec):
+        key = name.replace("-", "_")
+        if key not in AXIS_NAMES:
+            sys.exit(
+                f"--stale 에 모르는 축이 있습니다: {name}"
+                f" (쓸 수 있는 값: {', '.join(AXIS_NAMES)}, all)"
+            )
+        axes.add(key)
+    return axes
+
+
+def axis_updated_at(stale_axes, axis, now):
+    """축의 갱신시각을 정한다.
+
+    기본은 now — **감지기가 살아서 방금 보고했다**는 뜻이다. 값이 비어 있어도
+    마찬가지다. 주변에 AP 가 하나도 안 잡히는 곳에서도 감지기는 "0개"를 계속
+    보고하므로, **값이 없는 것과 감지기가 없는 것은 다른 상태다.**
+
+    --stale 로 지정한 축만 과거로 민다 — 감지기가 멎은 상태다.
+    """
+    return now - STALE_AGE_SEC if axis in stale_axes else now
+
+
 def build_context(args):
-    """명령행 인자로부터 Context 를 통째로 새로 만든다(지정 안 한 축은 0)."""
+    """명령행 인자로부터 Context 를 통째로 새로 만든다.
+
+    값(무엇이 잡혔나)과 신선도(감지기가 살아 있나)는 **서로 독립**이다.
+    감지기가 실제로 만들 수 있는 네 가지 상태를 전부 표현할 수 있어야 한다 —
+
+        값 있음 + 신선   --wifi AA:BB:...               그 AP 가 잡히는 곳에 있다
+        값 다름 + 신선   --wifi FF:FF:...               다른 곳으로 옮겼다 (= 이탈)
+        값 없음 + 신선   (--wifi 생략)                  AP 가 안 잡히는 곳에 있다
+        값 있음 + 낡음   --wifi AA:BB:... --stale wifi  감지기가 멎어 값이 굳었다
+
+    마지막이 공격 시나리오다(감지기를 죽여 판정을 고정). 값까지 지우면
+    "조건 불일치로 통과"인지 "낡음을 못 봐서 통과"인지 구분되지 않으므로,
+    값은 남기고 시각만 미는 수단이 따로 필요하다.
+    """
     context = Context()
     now = int(time.time())
+    stale_axes = parse_stale_axes(args.stale)
 
     # --- 주변 WiFi -------------------------------------------------------
     wifi_list = split_csv(args.wifi)[:WIFI_CONTEXT_NEEDED]
@@ -217,15 +290,16 @@ def build_context(args):
         context.Wifis[index].bssid = to_bytes(bssid, 18)
         context.Wifis[index].signal = args.wifi_signal   # 0 이면 안 됨 (위 주석 참고)
         context.Wifis[index].ssid = to_bytes(f"QA_AP_{index}", 33)
-    if wifi_list:
-        context.wifi_updated_at = now
+    # 값이 없어도 갱신시각은 찍는다 — AP 가 안 잡히는 곳에서도 감지기는 돈다
+    context.wifi_updated_at = axis_updated_at(stale_axes, "wifi", now)
 
     # --- 연결된 WiFi -----------------------------------------------------
     if args.connected_wifi:
         context.connected_Wifi.bssid = to_bytes(args.connected_wifi, 18)
         context.connected_Wifi.signal = args.wifi_signal
         context.connected_Wifi.ssid = to_bytes("QA_AP_CONNECTED", 33)
-        context.connected_wifi_updated_at = now
+    context.connected_wifi_updated_at = axis_updated_at(
+        stale_axes, "connected_wifi", now)
 
     # --- 주변 블루투스 ---------------------------------------------------
     bt_list = split_csv(args.bt)[:MAX_BT_DEVICE]
@@ -234,8 +308,7 @@ def build_context(args):
         context.bt[index].name = to_bytes(f"QA_BT_{index}", 248)
         context.bt[index].rssi = args.bt_rssi            # 0 이면 안 됨
         context.bt[index].last_seen = now
-    if bt_list:
-        context.bt_updated_at = now
+    context.bt_updated_at = axis_updated_at(stale_axes, "bt", now)
 
     # --- 연결된 블루투스 -------------------------------------------------
     connected_bt_list = split_csv(args.connected_bt)[:MAX_CONNECTED_BT]
@@ -244,8 +317,8 @@ def build_context(args):
         context.connected_bt[index].name = to_bytes(f"QA_BT_CONN_{index}", 248)
         context.connected_bt[index].rssi = args.bt_rssi
         context.connected_bt[index].last_seen = now
-    if connected_bt_list:
-        context.connected_bt_updated_at = now
+    context.connected_bt_updated_at = axis_updated_at(
+        stale_axes, "connected_bt", now)
 
     # --- 게이트웨이 / VPN ------------------------------------------------
     if args.gw_mac:
@@ -253,8 +326,7 @@ def build_context(args):
     if args.subnet:
         context.GW.subnet = to_bytes(args.subnet, 64)
     context.GW.tun0 = 1 if args.vpn == "on" else 0
-    if args.gw_mac or args.subnet or args.vpn == "on":
-        context.gateway_updated_at = now
+    context.gateway_updated_at = axis_updated_at(stale_axes, "gateway", now)
 
     # --- 연결 장치 -------------------------------------------------------
     # 인자 형식은 정책 문자열과 같은 순서다:
@@ -276,8 +348,7 @@ def build_context(args):
         context.Devices.list[index].name = to_bytes(name, 64)
         context.Devices.list[index].connected_at = now
     context.Devices.count = len(device_list)
-    if device_list:
-        context.device_updated_at = now
+    context.device_updated_at = axis_updated_at(stale_axes, "device", now)
 
     # --- 실행 중 프로세스 ------------------------------------------------
     process_list = split_csv(args.process)[:MAX_PROCESS_CONTEXT]
@@ -286,8 +357,7 @@ def build_context(args):
         context.process.list[index].name = to_bytes(os.path.basename(path), 128)
         context.process.list[index].path = to_bytes(path, 256)
     context.process.count = len(process_list)
-    if process_list:
-        context.process_updated_at = now
+    context.process_updated_at = axis_updated_at(stale_axes, "process", now)
 
     return context
 
@@ -396,7 +466,45 @@ def action_show():
     for index in range(process_count):
         print(f"   {decode(context.process.list[index].path)}")
 
+    print_freshness(context)
+
     print("=" * 60)
+
+
+def print_freshness(context):
+    """축별 갱신시각과 낡음 여부를 출력한다.
+
+    값만 보고는 판정 결과를 예측할 수 없기 때문이다. 판정기는 조건을 비교하기
+    **전에** 그 줄이 참조하는 축의 갱신시각부터 보고, 임계를 넘겼으면 조건과
+    무관하게 차단한다(policy_eval.c:538). 그래서 "값은 맞는데 왜 막히지" 의
+    답이 여기 있다.
+
+    조건이 X 뿐인 정책은 어느 축도 참조하지 않으므로 이 표가 전부 [낡음]
+    이어도 영향을 받지 않는다 — 낡음이 곧 차단은 아니다.
+    """
+    now = int(time.time())
+
+    print("-" * 60)
+    print(" 신선도 — 판정기가 조건보다 먼저 보는 것")
+
+    for axis in AXIS_NAMES:
+        updated_at = int(getattr(context, f"{axis}_updated_at"))
+        timeout = AXIS_TIMEOUT_SEC[axis]
+
+        if updated_at <= 0:
+            # 감지기가 한 번도 안 뜬 상태. 판정기는 이것도 낡음으로 친다.
+            print(f"   {axis:<16} 기록 없음        / 임계 {timeout:>2}초   [낡음]")
+            continue
+
+        age = now - updated_at
+
+        if age < 0:
+            # 미래 시각도 낡음이다(timestamp_expired 의 updated_at > now).
+            print(f"   {axis:<16} 미래({-age}초 뒤)  / 임계 {timeout:>2}초   [낡음]")
+            continue
+
+        mark = "   [낡음]" if age > timeout else ""
+        print(f"   {axis:<16} {age:>5}초 전       / 임계 {timeout:>2}초{mark}")
 
 
 def action_unlink():
@@ -430,7 +538,9 @@ def build_parser():
             "  --wifi AA:BB:CC:DD:EE:FF\n"
             "  --device block:SanDisk_Ultra:SN0001:sdb1 --vpn on\n"
             "  --process /usr/bin/firefox\n"
-            "  --clear      전부 비움 (문맥 이탈)\n"
+            "  --clear      전부 비움 — 감지기는 살아 있다 (문맥 이탈)\n"
+            "  --wifi AA:BB:CC:DD:EE:FF --stale wifi   값은 남기고 감지기만 멎음\n"
+            "  --clear --stale all                     감지기가 전부 멎음\n"
             "  --show       현재 내용 확인\n"
             "  --unlink     공유 메모리 제거\n"
         ),
@@ -453,6 +563,18 @@ def build_parser():
     axes.add_argument(
         "--device",
         help="장치, 쉼표 구분. 형식 <subsystem>:<model>:<serial>:<name>",
+    )
+
+    freshness = parser.add_argument_group(
+        "신선도 (감지기가 살아 있는가 — 값과는 별개다)")
+    freshness.add_argument(
+        "--stale",
+        metavar="축",
+        help=(
+            "감지기가 멎은 축을 쉼표로. all 이면 전부. "
+            "값은 그대로 두고 갱신시각만 과거로 민다. "
+            f"쓸 수 있는 값: {', '.join(AXIS_NAMES)}, all"
+        ),
     )
 
     tuning = parser.add_argument_group("세부 조정")
@@ -510,7 +632,12 @@ def main():
 
     if args.clear:
         # 인자를 전부 비운 상태로 새 Context 를 만들면 그것이 곧 '문맥 이탈'이다.
+        # 값만 비울 뿐 감지기는 살아 있는 것으로 둔다 — 강의실을 나가도 감지기는
+        # 계속 돌면서 "AP 0개"를 보고하기 때문이다. 감지기까지 멎은 상태를
+        # 만들려면 --clear --stale all 로 명시한다.
+        stale_spec = args.stale
         args = parser.parse_args([])
+        args.stale = stale_spec
 
     write_context(build_context(args))
 
@@ -535,6 +662,12 @@ def main():
         axes_set.append(f"device={args.device}")
 
     print(f"문맥 설정 완료: {', '.join(axes_set) if axes_set else '(전부 비움)'}")
+
+    # 낡게 만든 축은 따로 알린다. 조용히 넘어가면 "왜 다 막히지" 를 뒤지게 된다.
+    stale_axes = parse_stale_axes(args.stale)
+    if stale_axes:
+        print(f"  낡음(감지기 멎음): {', '.join(sorted(stale_axes))}"
+              f" — {STALE_AGE_SEC}초 전으로 설정")
     return 0
 
 

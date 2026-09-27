@@ -28,13 +28,32 @@ import {
   consumeAdminTokenFromFragment,
   exchangeInitialAdminTokenOnce
 } from "./adminAuthBootstrap";
+import {
+  EMPTY_CONTEXT_VALUE,
+  formatContextCondition,
+  parseContextCondition,
+  serializeContextCondition
+} from "./policyCondition";
+import {
+  normalizeScheduleForSave,
+  normalizeScheduleWeekdays,
+  parseScheduleWeekdays,
+  splitTimeValue,
+  timeInputValue
+} from "./policySchedule";
+import {
+  hasConfiguredPolicyCondition,
+  normalizePolicyMode,
+  POLICY_MODE_MATCH,
+  POLICY_MODE_MISMATCH
+} from "./policyMode";
 
 // Keep the API host aligned with the page host so SameSite=Strict cookies work.
 const API_HOST = window.location.hostname === "localhost" ? "localhost" : "127.0.0.1";
 const API_BASE_URL = `http://${API_HOST}:5000/api`;
 const INITIAL_ADMIN_TOKEN = consumeAdminTokenFromFragment(window.location, window.history);
 const ACTIONS = ["deny", "read_only", "auto_run", "show"];
-const EMPTY_CONTEXT_VALUE = "X";
+const WEEKDAY_LABELS = ["월", "화", "수", "목", "금", "토", "일"];
 
 const parentDirectory = (path) => {
   const normalized = String(path || "").replace(/\/+$/, "");
@@ -54,9 +73,11 @@ const splitContextValue = (value) => {
   return value.split(",").map((item) => item.trim()).filter(Boolean);
 };
 
-const splitTimeValue = (value) => {
-  if (!value || value === EMPTY_CONTEXT_VALUE) return [];
-  return value.split(",").map((item) => item.trim()).filter(Boolean);
+const formatWeekdays = (value) => {
+  const { days, valid } = parseScheduleWeekdays(value);
+  if (!valid) return "잘못된 조건";
+  const label = days.length ? days.map(Number).map((day) => WEEKDAY_LABELS[day - 1]).join(", ") : "모든 요일";
+  return days.length ? label : "제한 없음";
 };
 
 const formatFileSize = (size) => {
@@ -103,6 +124,7 @@ function App() {
   const [scanRootPolicy, setScanRootPolicy] = useState(null);
   const [scanPath, setScanPath] = useState("");
   const [showHiddenProcesses, setShowHiddenProcesses] = useState(false);
+  const [activeTab, setActiveTab] = useState("context");
   const [loading, setLoading] = useState({ context: false, policies: false, submit: false, delete: "" });
   const [notice, setNotice] = useState(null);
   const policyFetchSequence = useRef(0);
@@ -111,11 +133,14 @@ function App() {
     rule_id: "",
     start: "",
     end: "",
+    time_modified: false,
+    weekdays: EMPTY_CONTEXT_VALUE,
     wifi: EMPTY_CONTEXT_VALUE,
     bt: EMPTY_CONTEXT_VALUE,
     process: EMPTY_CONTEXT_VALUE,
     network: EMPTY_CONTEXT_VALUE,
     device: EMPTY_CONTEXT_VALUE,
+    mode: POLICY_MODE_MATCH,
     action: "deny",
     hide: false,
     auto_close: false
@@ -264,14 +289,26 @@ function App() {
     // scanPath 를 쓰면 다른 폴더를 보는 중일 때 서버가 400 target_outside_policy_root 로 거부한다
     // (api_server.py:538). 대상이 폴더여도 부모를 주면 검사를 통과한다.
     const policyRoot = parentDirectory(targetFile);
+    const normalizedSchedule = normalizeScheduleForSave(
+      policyForm.start, policyForm.end, policyForm.time_modified
+    );
+    const normalizedForm = { ...policyForm, ...normalizedSchedule };
+    if (normalizePolicyMode(policyForm.mode) === POLICY_MODE_MISMATCH &&
+        !hasConfiguredPolicyCondition(normalizedForm)) {
+      showNotice("error", "‘조건 중 하나라도 만족하지 않으면 적용’은 시간·요일 또는 문맥 조건을 하나 이상 설정해야 합니다.");
+      return;
+    }
     const payload = {
-      ...policyForm,
+      ...normalizedForm,
+      mode: normalizePolicyMode(policyForm.mode),
       target_file: targetFile,
       rule_id: ruleId,
       policy_root: policyRoot
     };
 
-    setPolicyForm((current) => ({ ...current, rule_id: ruleId }));
+    setPolicyForm((current) => ({
+      ...current, rule_id: ruleId, ...normalizedSchedule, time_modified: false
+    }));
     setScanPath(policyRoot);
 
     setLoading((prev) => ({ ...prev, submit: true }));
@@ -295,15 +332,19 @@ function App() {
       rule_id: policy.rule_id || "",
       start: policy.start || EMPTY_CONTEXT_VALUE,
       end: policy.end || EMPTY_CONTEXT_VALUE,
+      time_modified: false,
+      weekdays: policy.weekdays || EMPTY_CONTEXT_VALUE,
       wifi: policy.wifi || EMPTY_CONTEXT_VALUE,
       bt: policy.bt || EMPTY_CONTEXT_VALUE,
       process: policy.process || EMPTY_CONTEXT_VALUE,
       network: policy.network || EMPTY_CONTEXT_VALUE,
       device: policy.device || EMPTY_CONTEXT_VALUE,
+      mode: normalizePolicyMode(policy.mode),
       action: policy.action || "deny",
       hide: Boolean(policy.hide),
       auto_close: Boolean(policy.auto_close)
     });
+    setActiveTab("policy-form");
     showNotice("success", "선택한 정책을 수정 폼에 불러왔습니다.");
   };
 
@@ -315,15 +356,19 @@ function App() {
       rule_id: createRuleId(targetFile),
       start: EMPTY_CONTEXT_VALUE,
       end: EMPTY_CONTEXT_VALUE,
+      time_modified: false,
+      weekdays: EMPTY_CONTEXT_VALUE,
       wifi: EMPTY_CONTEXT_VALUE,
       bt: EMPTY_CONTEXT_VALUE,
       process: EMPTY_CONTEXT_VALUE,
       network: EMPTY_CONTEXT_VALUE,
       device: EMPTY_CONTEXT_VALUE,
+      mode: POLICY_MODE_MATCH,
       action: "deny",
       hide: false,
       auto_close: false
     });
+    setActiveTab("policy-form");
     showNotice("success", "정책이 없는 항목을 새 정책 대상으로 선택했습니다.");
   };
 
@@ -455,39 +500,65 @@ function App() {
         />
         {notice && <Notice type={notice.type} message={notice.message} />}
 
-        <SystemOverview context={context} policyCount={policies.length} />
+        <WorkspaceTabs activeTab={activeTab} onChange={setActiveTab} />
 
-        <section className="grid items-start gap-6 2xl:grid-cols-[minmax(0,1.7fr)_minmax(460px,0.8fr)]">
+        <div
+          id="tab-panel-context"
+          role="tabpanel"
+          aria-labelledby="tab-context"
+          hidden={activeTab !== "context"}
+          className="min-h-[32rem] space-y-6"
+        >
+          <SystemOverview context={context} policyCount={policies.length} />
           <ContextDashboard
             context={context}
             loading={loading.context}
             showHiddenProcesses={showHiddenProcesses}
             onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
           />
-          <PolicyForm
-            context={context}
-            form={policyForm}
-            policyRoot={scanPath}
-            loading={loading.submit}
-            showHiddenProcesses={showHiddenProcesses}
-            onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
-            onChange={setPolicyForm}
-            onTargetSelect={selectPolicyTarget}
-            onSubmit={submitPolicy}
-          />
-        </section>
+        </div>
 
-        <PolicyTable
-          policies={policies}
-          scanRootPolicy={scanRootPolicy}
-          scanPath={scanPath}
-          loading={loading}
-          onScanPathChange={setScanPath}
-          onScan={fetchPolicies}
-          onCreate={createPolicyForTarget}
-          onEdit={editPolicy}
-          onDelete={deletePolicy}
-        />
+        <div
+          id="tab-panel-policy-form"
+          role="tabpanel"
+          aria-labelledby="tab-policy-form"
+          hidden={activeTab !== "policy-form"}
+          className="min-h-[32rem]"
+        >
+          <div className="mx-auto max-w-5xl">
+            <PolicyForm
+              context={context}
+              form={policyForm}
+              policyRoot={scanPath}
+              loading={loading.submit}
+              showHiddenProcesses={showHiddenProcesses}
+              onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
+              onChange={setPolicyForm}
+              onTargetSelect={selectPolicyTarget}
+              onSubmit={submitPolicy}
+            />
+          </div>
+        </div>
+
+        <div
+          id="tab-panel-policy-list"
+          role="tabpanel"
+          aria-labelledby="tab-policy-list"
+          hidden={activeTab !== "policy-list"}
+          className="min-h-[32rem]"
+        >
+          <PolicyTable
+            policies={policies}
+            scanRootPolicy={scanRootPolicy}
+            scanPath={scanPath}
+            loading={loading}
+            onScanPathChange={setScanPath}
+            onScan={fetchPolicies}
+            onCreate={createPolicyForTarget}
+            onEdit={editPolicy}
+            onDelete={deletePolicy}
+          />
+        </div>
       </div>
     </main>
   );
@@ -563,6 +634,82 @@ function Header({ onRefresh, refreshing, expiresAt, now, onLogout, loggingOut })
   );
 }
 
+function WorkspaceTabs({ activeTab, onChange }) {
+  const tabs = [
+    {
+      id: "context",
+      icon: Activity,
+      label: "실시간 문맥",
+      description: "현재 시스템 상태 확인"
+    },
+    {
+      id: "policy-form",
+      icon: FileLock2,
+      label: "정책 설정",
+      description: "새 정책 생성 및 수정"
+    },
+    {
+      id: "policy-list",
+      icon: Database,
+      label: "정책 관리",
+      description: "저장된 정책 조회 및 관리"
+    }
+  ];
+
+  const moveFocus = (event, index) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    let nextIndex = index;
+    if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+    if (event.key === "Home") nextIndex = 0;
+    if (event.key === "End") nextIndex = tabs.length - 1;
+    onChange(tabs[nextIndex].id);
+    event.currentTarget.parentElement?.children[nextIndex]?.focus();
+  };
+
+  return (
+    <nav
+      aria-label="정책 설정기 메뉴"
+      className="rounded-2xl border border-caafs-line bg-caafs-panel/90 p-2 shadow-xl shadow-slate-950/20"
+    >
+      <div role="tablist" aria-label="기능별 화면" className="grid gap-2 sm:grid-cols-3">
+        {tabs.map(({ id, icon: Icon, label, description }, index) => {
+          const selected = activeTab === id;
+          return (
+            <button
+              key={id}
+              id={`tab-${id}`}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              aria-controls={`tab-panel-${id}`}
+              tabIndex={selected ? 0 : -1}
+              onClick={() => onChange(id)}
+              onKeyDown={(event) => moveFocus(event, index)}
+              className={`flex min-w-0 items-center gap-3 rounded-xl border px-4 py-3 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 ${
+                selected
+                  ? "border-sky-400/50 bg-sky-400/15 text-white shadow-lg shadow-sky-950/20"
+                  : "border-transparent text-slate-400 hover:border-slate-700 hover:bg-slate-800/70 hover:text-slate-100"
+              }`}
+            >
+              <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${selected ? "bg-sky-400 text-slate-950" : "bg-slate-800 text-slate-300"}`}>
+                <Icon className="h-5 w-5" />
+              </span>
+              <span className="min-w-0">
+                <span className="block truncate text-sm font-bold sm:text-base">{label}</span>
+                <span className={`mt-0.5 block truncate text-xs ${selected ? "text-sky-100/75" : "text-slate-500"}`}>
+                  {description}
+                </span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </nav>
+  );
+}
+
 function SystemOverview({ context, policyCount }) {
   const summaries = [
     { icon: Wifi, label: "Wi-Fi", value: (context.wifi || []).length, detail: "감지된 네트워크" },
@@ -608,9 +755,10 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
   const wifiList = context.wifi || [];
   const btList = context.bt || [];
   const connectedWifi = context.connected_wifi || null;
-  const gatewayList = (context.gateway || connectedWifi)
-    ? [{ ...(context.gateway || {}), connected_wifi: connectedWifi }]
-    : [];
+  // 연결된 것들은 카드로 따로 뺀다 — 정책 조건도 connected_wifi: / connected_bt: 로 나뉜다.
+  const connectedWifiList = connectedWifi ? [connectedWifi] : [];
+  const connectedBtList = context.connected_bt || [];
+  const gatewayList = context.gateway ? [context.gateway] : [];
   const deviceList = context.devices || [];
   const visibleProcesses = context.visible_processes || context.process || [];
   const hiddenProcesses = context.hidden_processes || [];
@@ -624,7 +772,7 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
       <div className="mt-5 grid items-stretch gap-4 md:grid-cols-2">
         <ContextList
           icon={Wifi}
-          title="Wi-Fi"
+          title="주변 Wi-Fi"
           emptyText="감지된 Wi-Fi가 없습니다."
           items={wifiList}
           renderItem={(item) => (
@@ -637,7 +785,7 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
         />
         <ContextList
           icon={Bluetooth}
-          title="Bluetooth"
+          title="주변 Bluetooth"
           emptyText="감지된 Bluetooth 장치가 없습니다."
           items={btList}
           renderItem={(item) => (
@@ -656,11 +804,36 @@ function ContextDashboard({ context, loading, showHiddenProcesses, onToggleHidde
           items={gatewayList}
           renderItem={(item) => (
             <>
-              <p className="font-semibold text-white">{item.connected_wifi?.ssid || "Gateway"}</p>
-              {item.connected_wifi?.bssid && <p className="mt-1 text-xs text-slate-400">Wi-Fi {item.connected_wifi.bssid}</p>}
+              <p className="font-semibold text-white">Gateway</p>
               <p className="mt-2 text-sm text-sky-200">Gateway MAC {item.gw_mac || "none"}</p>
               <p className="mt-1 text-xs text-slate-400">Subnet {item.subnet || "none"}</p>
               <p className="mt-1 text-xs text-slate-400">VPN {item.tun0 ? "on" : "off"}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={Wifi}
+          title="연결된 Wi-Fi"
+          emptyText="연결된 Wi-Fi가 없습니다."
+          items={connectedWifiList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.ssid || "Unknown SSID"}</p>
+              <p className="mt-1 text-xs text-slate-400">{item.bssid}</p>
+              <p className="mt-2 text-sm text-sky-200">Signal {item.signal}</p>
+            </>
+          )}
+        />
+        <ContextList
+          icon={Bluetooth}
+          title="연결된 Bluetooth"
+          emptyText="연결된 Bluetooth 장치가 없습니다."
+          items={connectedBtList}
+          renderItem={(item) => (
+            <>
+              <p className="font-semibold text-white">{item.name || item.mac}</p>
+              {item.name && <p className="mt-1 text-xs text-slate-400">{item.mac}</p>}
+              <p className="mt-2 text-sm text-sky-200">RSSI {item.rssi}</p>
             </>
           )}
         />
@@ -765,8 +938,18 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
       });
     }
 
+    // 연결된 BT 는 이름으로 보여주고 값은 MAC 으로 저장한다 (이름은 바뀔 수 있다)
+    (context.connected_bt || []).forEach((item, index) => {
+      if (!item.mac) return;
+      options.push({
+        key: `connected-bt-${item.mac}-${index}`,
+        value: `connected_bt:${item.mac}`,
+        label: `Connected BT / ${item.name ? `${item.name} (${item.mac})` : item.mac}`
+      });
+    });
+
     return options;
-  }, [context.gateway, context.connected_wifi]);
+  }, [context.gateway, context.connected_wifi, context.connected_bt]);
   const deviceOptions = useMemo(() => (
     (context.devices || []).map((item, index) => ({
       key: `${item.subsystem}-${item.model}-${item.serial}-${item.name}-${index}`,
@@ -851,12 +1034,25 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
           </button>
         </label>
         <TextInput label="정책 ID" value={form.rule_id} onChange={(value) => update("rule_id", value)} placeholder="night_hide" />
+        <PolicyModeSelector value={form.mode} onChange={(value) => update("mode", value)} />
         <TimeRangeSelector
           startValue={form.start}
           endValue={form.end}
           onChange={(nextStart, nextEnd) => {
-            onChange((prev) => ({ ...prev, start: nextStart, end: nextEnd }));
+            onChange((prev) => ({
+              ...prev,
+              start: nextStart,
+              end: nextEnd,
+              weekdays: normalizeScheduleWeekdays(prev.weekdays, nextStart, nextEnd),
+              time_modified: true
+            }));
           }}
+        />
+        <WeekdaySelector
+          value={form.weekdays}
+          startValue={form.start}
+          endValue={form.end}
+          onChange={(value) => update("weekdays", value)}
         />
         <MultiContextSelector
           label="Wi-Fi 문맥"
@@ -1241,6 +1437,7 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                 <th className="px-4 py-3">Rule ID</th>
                 <th className="px-4 py-3">Start</th>
                 <th className="px-4 py-3">End</th>
+                <th className="px-4 py-3">요일</th>
                 <th className="px-4 py-3">Wi-Fi</th>
                 <th className="px-4 py-3">BT</th>
                 <th className="px-4 py-3">Process</th>
@@ -1254,7 +1451,7 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
             <tbody className="divide-y divide-slate-800 bg-caafs-panel2/40">
               {policies.length === 0 ? (
                 <tr>
-                  <td colSpan="12" className="px-4 py-10 text-center text-slate-400">
+                  <td colSpan="13" className="px-4 py-10 text-center text-slate-400">
                     표시할 정책이 없습니다. 서버 폴더를 선택하고 스캔하세요.
                   </td>
                 </tr>
@@ -1284,11 +1481,12 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                       </td>
                       <td className="px-4 py-3">{policy.start_t || policy.start || "-"}</td>
                       <td className="px-4 py-3">{policy.end_t || policy.end || "-"}</td>
-                      <td className="px-4 py-3">{policy.wifi || "-"}</td>
-                      <td className="px-4 py-3">{policy.bt || "-"}</td>
-                      <td className="max-w-xs break-all px-4 py-3">{policy.process || "-"}</td>
-                      <td className="max-w-xs break-all px-4 py-3">{policy.network || "-"}</td>
-                      <td className="max-w-xs break-all px-4 py-3">{policy.device || "-"}</td>
+                      <td className="px-4 py-3 whitespace-nowrap">{formatWeekdays(policy.weekdays)}</td>
+                      <td className="px-4 py-3">{formatContextCondition(policy.wifi)}</td>
+                      <td className="px-4 py-3">{formatContextCondition(policy.bt)}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{formatContextCondition(policy.process)}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{formatContextCondition(policy.network)}</td>
+                      <td className="max-w-xs break-all px-4 py-3">{formatContextCondition(policy.device)}</td>
                       <td className="px-4 py-3">
                         <span className="rounded-full bg-sky-400/10 px-2 py-1 text-xs font-semibold text-sky-100">
                           {hasDirectPolicy
@@ -1456,6 +1654,71 @@ function TextInput({ label, value, onChange, placeholder }) {
   );
 }
 
+function PolicyModeSelector({ value, onChange }) {
+  const mode = normalizePolicyMode(value);
+  return (
+    <fieldset className="block">
+      <span className="text-sm font-medium text-slate-300">정책 적용 기준</span>
+      <div className="mt-2 grid grid-cols-2 gap-1 rounded-lg border border-slate-700 bg-slate-950/60 p-1 text-sm font-semibold">
+        <button type="button" onClick={() => onChange(POLICY_MODE_MATCH)} className={`rounded-md px-2 py-2 transition ${mode === POLICY_MODE_MATCH ? "bg-sky-400 text-slate-950" : "text-slate-400 hover:text-slate-100"}`}>
+          모든 조건을 만족할 때 적용
+        </button>
+        <button type="button" onClick={() => onChange(POLICY_MODE_MISMATCH)} className={`rounded-md px-2 py-2 transition ${mode === POLICY_MODE_MISMATCH ? "bg-sky-400 text-slate-950" : "text-slate-400 hover:text-slate-100"}`}>
+          조건 중 하나라도 만족하지 않으면 적용
+        </button>
+      </div>
+    </fieldset>
+  );
+}
+
+function WeekdaySelector({ value, onChange }) {
+  const { days } = parseScheduleWeekdays(value);
+  const selectedDays = new Set(days);
+  const toggleDay = (day) => {
+    const nextDays = new Set(selectedDays);
+    if (nextDays.has(String(day))) nextDays.delete(String(day));
+    else nextDays.add(String(day));
+    const nextValue = [...nextDays].sort((a, b) => Number(a) - Number(b));
+    onChange(nextValue.join(",") || EMPTY_CONTEXT_VALUE);
+  };
+
+  return (
+    <fieldset className="block">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium text-slate-300">요일 문맥</span>
+        <span className="text-xs text-slate-500">선택하지 않으면 모든 요일</span>
+      </div>
+      <div className="mt-2 grid grid-cols-7 gap-1.5 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        {WEEKDAY_LABELS.map((label, index) => {
+          const day = String(index + 1);
+          return (
+            <label key={day} className="flex cursor-pointer flex-col items-center gap-1 rounded-md px-1 py-2 text-xs text-slate-200 transition hover:bg-slate-800/80">
+              <input type="checkbox" checked={selectedDays.has(day)} onChange={() => toggleDay(day)} className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30" />
+              {label}
+            </label>
+          );
+        })}
+      </div>
+    </fieldset>
+  );
+}
+
+function TimeField({ label, value, onChange }) {
+  /* 브라우저 기본 시간 입력기다. 값은 24시간 HH:MM 이라 저장 포맷과 같고,
+     키보드로 "0915" 처럼 치면 시에서 분으로 자동으로 넘어간다. step=60 은 1분 단위. */
+  return (
+    <input
+      type="time"
+      step="60"
+      aria-label={label}
+      value={timeInputValue(value)}
+      onChange={(event) => onChange(event.target.value)}
+      style={{ colorScheme: "dark" }}
+      className="w-full rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
+    />
+  );
+}
+
 function TimeRangeSelector({ startValue, endValue, onChange }) {
   const startItems = splitTimeValue(startValue);
   const endItems = splitTimeValue(endValue);
@@ -1480,10 +1743,12 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
       .map((row) => ({ start: row.start.trim(), end: row.end.trim() }))
       .filter((row) => row.start && row.end);
 
-    if (cleanedRows.length === 0) {
+    if (nextRows.length === 0) {
       onChange(EMPTY_CONTEXT_VALUE, EMPTY_CONTEXT_VALUE);
       return;
     }
+
+    if (cleanedRows.length !== nextRows.length) return;
 
     onChange(
       cleanedRows.map((row) => row.start).join(","),
@@ -1506,6 +1771,12 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
     commitRows(rows.filter((_, rowIndex) => rowIndex !== index));
   };
 
+  const isOvernightRange = (row) => {
+    const start = timeInputValue(row.start);
+    const end = timeInputValue(row.end);
+    return /^\d{2}:\d{2}$/.test(start) && /^\d{2}:\d{2}$/.test(end) && start > end;
+  };
+
   return (
     <fieldset className="block">
       <div className="flex items-center gap-2">
@@ -1515,6 +1786,7 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
         </span>
       </div>
       <div className="mt-2 space-y-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        <p className="px-2 text-xs text-slate-500">시작·종료 시각을 1분 단위로 설정합니다. 자정을 넘기는 구간도 그대로 쓸 수 있습니다.</p>
         <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
           <input
             type="checkbox"
@@ -1528,19 +1800,22 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
           선택 안 함
         </label>
         {!noConditionSelected && rows.map((row, index) => (
-          <div key={`time-range-${index}`} className="grid gap-2 rounded-md border border-slate-800 bg-slate-950/40 p-2 sm:grid-cols-[1fr_1fr_auto]">
-            <input
-              value={row.start}
-              onChange={(event) => updateRow(index, "start", event.target.value)}
-              placeholder="시작 시간"
-              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-            />
-            <input
-              value={row.end}
-              onChange={(event) => updateRow(index, "end", event.target.value)}
-              placeholder="종료 시간"
-              className="min-w-0 rounded-md border border-slate-700 bg-slate-950/60 px-3 py-2 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20"
-            />
+          <div key={`time-range-${index}`} className="rounded-md border border-slate-800 bg-slate-950/40 p-2">
+            <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
+            <div>
+              <TimeField
+                label={`시간 구간 ${index + 1} 시작`}
+                value={row.start}
+                onChange={(value) => updateRow(index, "start", value)}
+              />
+            </div>
+            <div>
+              <TimeField
+                label={`시간 구간 ${index + 1} 종료`}
+                value={row.end}
+                onChange={(value) => updateRow(index, "end", value)}
+              />
+            </div>
             <button
               type="button"
               onClick={() => removeRow(index)}
@@ -1548,6 +1823,10 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
             >
               삭제
             </button>
+            </div>
+            {isOvernightRange(row) && (
+              <p className="mt-2 px-1 text-xs text-sky-200">자정을 넘어 다음 날까지 적용됩니다.</p>
+            )}
           </div>
         ))}
         <button
@@ -1563,11 +1842,11 @@ function TimeRangeSelector({ startValue, endValue, onChange }) {
 }
 
 function MultiContextSelector({ label, value, onChange, options, emptyText }) {
-  const selectedValues = splitContextValue(value);
+  const { values: selectedValues } = parseContextCondition(value);
   const selectedSet = new Set(selectedValues);
 
   const updateSelectedValues = (nextValues) => {
-    onChange(nextValues.length > 0 ? nextValues.join(",") : EMPTY_CONTEXT_VALUE);
+    onChange(serializeContextCondition(nextValues));
   };
 
   const toggleValue = (optionValue) => {

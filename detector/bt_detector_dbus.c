@@ -59,7 +59,17 @@ static int send_top20(void)
     memset(&dgram, 0, sizeof(dgram));
     dgram.type = BT;
     dgram.timestamp = time(NULL);
-    memcpy(dgram.data.bt, table, sizeof(BTDevice) * MAX_BT_DEVICE);
+    /* 유효 개수만 복사한다. table 에서 장치를 뺄 때(중복 정리·EXPIRE_SEC 만료)
+       마지막 원소를 끌어와 덮고 table_size 만 줄이므로, table[table_size] 이후
+       슬롯에는 옛 데이터가 그대로 남는다. 그걸 같이 실어 보내면 소비자가
+       유효한 장치로 읽는다 — 소비자는 모두 rssi == 0 을 "목록 끝" 으로 보기
+       때문이다(policy_eval.c, api_server.py, context_aggregator.c).
+       위에서 dgram 을 0 으로 초기화했으므로 valid 이후는 rssi == 0 이 되어
+       소비자가 정확히 거기서 멈춘다.
+       MAX_BT_DEVICE 로 한 번 더 자르는 이유: table 은 MAX_DEVICE(256) 칸인데
+       전송 버퍼는 MAX_BT_DEVICE(20) 칸이다. */
+    int valid = table_size < MAX_BT_DEVICE ? table_size : MAX_BT_DEVICE;
+    memcpy(dgram.data.bt, table, sizeof(BTDevice) * valid);
     tail_trace_prepare_dgram(&dgram, tail_trace_monotonic_ns());
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
@@ -332,7 +342,10 @@ static void on_interfaces_added(GDBusConnection *connection, const gchar *sender
 
     const gchar *path;
     GVariant *iface_dict;
-    g_variant_get(params, "(o@a{sa{sv}})", &path, &iface_dict);
+    /* "&o" 여야 한다. "o" 로 받으면 경로 문자열이 매번 새로 복사되고 g_free() 가 필요하다.
+       InterfacesAdded 는 장치가 보일 때마다 오므로 6시간에 361 kB 가 샜다.
+       경위는 트러블슈팅/2026-09-11_bt_detector_메모리누수.md */
+    g_variant_get(params, "(&o@a{sa{sv}})", &path, &iface_dict);
 
     GVariant *device = g_variant_lookup_value(iface_dict, "org.bluez.Device1", NULL);
     if (!device) {

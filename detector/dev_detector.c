@@ -325,7 +325,19 @@ int main(void)
     init_scanning(udev);
     send_table();
 
+    time_t last_periodic_send = time(NULL);
+
     while (1) {
+        /* 장치 변경 이벤트가 없어도 10초마다 현재 목록을 재전송한다. */
+        time_t now = time(NULL);
+        if (now != (time_t)-1 &&
+            (last_periodic_send == (time_t)-1 ||
+             now < last_periodic_send ||
+             difftime(now, last_periodic_send) >= 10.0)) {
+            send_table();
+            last_periodic_send = now;
+        }
+
         struct udev_device *device = udev_monitor_receive_device(monitor);
         if (!device) {
             usleep(100000);
