@@ -5,8 +5,35 @@ import threading
 from datetime import datetime
 
 import posix_ipc
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_cors import CORS
+
+try:
+    # 패키지 import와 `python3 src/backend/api_server.py` 직접 실행을 모두 지원한다.
+    from .admin_auth import (
+        AdminAuthManager,
+        AuthError,
+        SESSION_COOKIE_NAME,
+        admin_required,
+        auth_error_response,
+    )
+except ImportError:
+    try:
+        from src.backend.admin_auth import (
+            AdminAuthManager,
+            AuthError,
+            SESSION_COOKIE_NAME,
+            admin_required,
+            auth_error_response,
+        )
+    except ImportError:
+        from admin_auth import (
+            AdminAuthManager,
+            AuthError,
+            SESSION_COOKIE_NAME,
+            admin_required,
+            auth_error_response,
+        )
 
 
 # --- C header-compatible constants ---
@@ -298,9 +325,39 @@ def get_current_context():
             shm.close_fd()
 
 
-def create_app():
+def create_app(config=None):
     app = Flask(__name__)
-    CORS(app)
+    app.config.update({
+        "CAAFS_POLICY_MANAGER_PUBLIC_KEY": os.environ.get(
+            "CAAFS_POLICY_MANAGER_PUBLIC_KEY",
+            "/etc/caafs/policy-manager-public.pem",
+        ),
+        "CAAFS_ADMIN_COOKIE_SECURE": os.environ.get(
+            "CAAFS_ADMIN_COOKIE_SECURE", "false"
+        ).lower() in {"1", "true", "yes", "on"},
+        "CAAFS_ADMIN_ALLOWED_ORIGINS": os.environ.get(
+            "CAAFS_ADMIN_ALLOWED_ORIGINS",
+            "http://127.0.0.1:5173,http://localhost:5173",
+        ),
+    })
+    if config:
+        app.config.update(config)
+
+    auth_manager = AdminAuthManager(app.config)
+    app.extensions["caafs_admin_auth"] = auth_manager
+    # 전체 허용 CORS 대신 로컬 정책 설정기 origin과 자격 증명만 허용한다.
+    CORS(
+        app,
+        resources={r"/api/*": {"origins": sorted(auth_manager.allowed_origins)}},
+        supports_credentials=True,
+        allow_headers=["Content-Type", "X-CSRF-Token"],
+        methods=["GET", "POST", "DELETE", "OPTIONS"],
+    )
+
+    @app.before_request
+    def cleanup_expired_auth_state():
+        # 프론트엔드의 주기적 요청을 이용해 별도 root/background 서비스 없이 정리한다.
+        auth_manager.cleanup()
 
     @app.errorhandler(400)
     def bad_request(error):
@@ -314,6 +371,22 @@ def create_app():
     def internal_error(error):
         return jsonify({"error": "internal_server_error", "message": str(error)}), 500
 
+    @app.after_request
+    def refresh_admin_cookie(response):
+        """정상 인증 활동에서 서버 세션과 브라우저 쿠키 만료를 함께 갱신한다."""
+        session_id = getattr(g, "caafs_admin_session_id", None)
+        if session_id:
+            response.set_cookie(
+                SESSION_COOKIE_NAME,
+                session_id,
+                max_age=int(app.config.get("CAAFS_ADMIN_SESSION_SECONDS", 30 * 60)),
+                httponly=True,
+                secure=bool(app.config["CAAFS_ADMIN_COOKIE_SECURE"]),
+                samesite="Strict",
+                path="/api",
+            )
+        return response
+
     @app.get("/api/context")
     def api_context():
         context = get_current_context()
@@ -321,7 +394,78 @@ def create_app():
             return jsonify(context), 500
         return jsonify(context), 200
 
+    @app.get("/api/auth/status")
+    def api_auth_status():
+        session = auth_manager.get_session(
+            request.cookies.get(SESSION_COOKIE_NAME), touch=False
+        )
+        return jsonify({
+            "authenticated": session is not None,
+            "manager_configured": auth_manager.manager_configured(),
+            "expires_at": session.expires_at if session else None,
+            # HttpOnly 세션 쿠키를 가진 동일 브라우저만 이 값을 받을 수 있다.
+            "csrf_token": session.csrf_token if session else None,
+            "active_sessions": auth_manager.active_session_count(),
+            # 비밀이 아닌 challenge 값이며 root 서명 없이는 권한으로 사용할 수 없다.
+            "server_instance": auth_manager.instance_id,
+        }), 200
+
+    @app.post("/api/auth/exchange")
+    def api_auth_exchange():
+        try:
+            auth_manager.require_allowed_origin()
+            payload = request.get_json(silent=True) or {}
+            session_id, csrf_token, expires_at = auth_manager.exchange(payload.get("token"))
+        except AuthError as error:
+            return auth_error_response(error)
+
+        response = jsonify({
+            "authenticated": True,
+            "csrf_token": csrf_token,
+            "expires_at": expires_at,
+        })
+        response.set_cookie(
+            SESSION_COOKIE_NAME,
+            session_id,
+            max_age=int(app.config.get("CAAFS_ADMIN_SESSION_SECONDS", 30 * 60)),
+            httponly=True,
+            secure=bool(app.config["CAAFS_ADMIN_COOKIE_SECURE"]),
+            samesite="Strict",
+            path="/api",
+        )
+        return response, 200
+
+    @app.post("/api/auth/logout")
+    @admin_required(auth_manager, require_csrf=True, require_origin=True)
+    def api_auth_logout():
+        auth_manager.logout(request.cookies.get(SESSION_COOKIE_NAME))
+        # after_request의 sliding cookie 갱신보다 logout 삭제가 우선해야 한다.
+        g.caafs_admin_session_id = None
+        response = jsonify({"authenticated": False, "message": "로그아웃되었습니다."})
+        response.delete_cookie(
+            SESSION_COOKIE_NAME,
+            secure=bool(app.config["CAAFS_ADMIN_COOKIE_SECURE"]),
+            httponly=True,
+            samesite="Strict",
+            path="/api",
+        )
+        return response, 200
+
+    @app.post("/api/auth/revoke")
+    def api_auth_revoke():
+        """브라우저 세션이 아니라 root 서명 capability만 받는 로컬 CLI 전용 경로."""
+        try:
+            payload = request.get_json(silent=True) or {}
+            revoked_count = auth_manager.revoke_all(payload.get("token"))
+        except AuthError as error:
+            return auth_error_response(error)
+        return jsonify({
+            "revoked": True,
+            "revoked_sessions": revoked_count,
+        }), 200
+
     @app.get("/api/files")
+    @admin_required(auth_manager)
     def api_files():
         requested_path = request.args.get("path", "")
 
@@ -375,6 +519,7 @@ def create_app():
         }), 200
 
     @app.get("/api/policies")
+    @admin_required(auth_manager)
     def api_policies():
         directory_path = request.args.get("path", "").strip()
         if not directory_path:
@@ -503,6 +648,7 @@ def create_app():
         }), 200
 
     @app.post("/api/policy")
+    @admin_required(auth_manager, require_csrf=True, require_origin=True)
     def api_set_policy():
         payload = request.get_json(silent=True) or {}
         payload.setdefault("process", "X")
@@ -590,6 +736,7 @@ def create_app():
         }), 200
 
     @app.delete("/api/policy")
+    @admin_required(auth_manager, require_csrf=True, require_origin=True)
     def api_delete_policy():
         payload = request.get_json(silent=True) or {}
         target_file = (payload.get("target_file") or request.args.get("target_file") or "").strip()
@@ -1109,4 +1256,8 @@ app = create_app()
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
+    # 외부 노출은 명시적 환경 변수 설정이 있을 때만 허용한다.
+    app.run(
+        host=os.environ.get("CAAFS_API_HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "5000")),
+    )
