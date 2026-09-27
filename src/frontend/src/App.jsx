@@ -14,6 +14,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  LogOut,
   Network,
   Pencil,
   Plus,
@@ -46,8 +47,16 @@ import {
   POLICY_MODE_MATCH,
   POLICY_MODE_MISMATCH
 } from "./policyMode";
+import {
+  consumeAdminTokenFromFragment,
+  exchangeInitialAdminTokenOnce
+} from "./adminAuthBootstrap";
 
-const API_BASE_URL = "http://localhost:5000/api";
+// 127.0.0.1과 localhost를 섞으면 SameSite=Strict 쿠키가 빠질 수 있으므로
+// 현재 프론트엔드와 같은 loopback 호스트명을 API에도 사용한다.
+const API_HOST = window.location.hostname === "localhost" ? "localhost" : "127.0.0.1";
+const API_BASE_URL = `http://${API_HOST}:5000/api`;
+const INITIAL_ADMIN_TOKEN = consumeAdminTokenFromFragment(window.location, window.history);
 const ACTIONS = ["deny", "read_only", "auto_run", "show"];
 const WEEKDAY_LABELS = ["월", "화", "수", "목", "금", "토", "일"];
 const PICKER_HOURS = Array.from({ length: 12 }, (_, index) => String(index + 1));
@@ -96,6 +105,16 @@ const formatModifiedAt = (timestamp) => {
 };
 
 function App() {
+  const [auth, setAuth] = useState({
+    loading: true,
+    authenticated: false,
+    manager_configured: null,
+    expires_at: null,
+    error: ""
+  });
+  const [authNow, setAuthNow] = useState(() => Math.floor(Date.now() / 1000));
+  const [loggingOut, setLoggingOut] = useState(false);
+  const csrfToken = useRef("");
   const [context, setContext] = useState({
     wifi: [],
     bt: [],
@@ -112,6 +131,7 @@ function App() {
   const [scanRootPolicy, setScanRootPolicy] = useState(null);
   const [scanPath, setScanPath] = useState("");
   const [showHiddenProcesses, setShowHiddenProcesses] = useState(false);
+  const [activeTab, setActiveTab] = useState("context");
   const [loading, setLoading] = useState({ context: false, policies: false, submit: false, delete: "" });
   const [notice, setNotice] = useState(null);
   const policyFetchSequence = useRef(0);
@@ -139,18 +159,61 @@ function App() {
     showNotice.timeoutId = window.setTimeout(() => setNotice(null), 5200);
   }, []);
 
+  const lockManager = useCallback((error = "") => {
+    csrfToken.current = "";
+    setPolicies([]);
+    setScanRootPolicy(null);
+    setAuth((current) => ({
+      loading: false,
+      authenticated: false,
+      manager_configured: current.manager_configured,
+      expires_at: null,
+      error
+    }));
+  }, []);
+
+  const applyAuthenticatedStatus = useCallback((data) => {
+    csrfToken.current = data.csrf_token || csrfToken.current;
+    setAuth({
+      loading: false,
+      authenticated: true,
+      manager_configured: Boolean(data.manager_configured),
+      expires_at: data.expires_at || null,
+      error: ""
+    });
+  }, []);
+
+  const fetchAuthStatus = useCallback(async () => {
+    const response = await fetch(`${API_BASE_URL}/auth/status`, {
+      cache: "no-store",
+      credentials: "include"
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.message || "인증 상태를 확인하지 못했습니다.");
+    return data;
+  }, []);
+
   const requestJson = useCallback(async (path, options = {}) => {
+    const method = String(options.method || "GET").toUpperCase();
+    const csrfHeaders = ["POST", "DELETE", "PATCH", "PUT"].includes(method) && csrfToken.current
+      ? { "X-CSRF-Token": csrfToken.current }
+      : {};
     const response = await fetch(`${API_BASE_URL}${path}`, {
       cache: "no-store",
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-      ...options
+      credentials: "include",
+      ...options,
+      // options.headers가 공통 CSRF 헤더를 덮어쓰지 않게 마지막에 합친다.
+      headers: { "Content-Type": "application/json", ...csrfHeaders, ...(options.headers || {}) }
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
+      if (response.status === 401) {
+        lockManager("관리자 세션이 만료되었거나 폐기되었습니다. 다시 승인을 받으세요.");
+      }
       throw new Error(data.message || data.error || `API request failed: ${response.status}`);
     }
     return data;
-  }, []);
+  }, [lockManager]);
 
   const fetchContext = useCallback(async () => {
     setLoading((prev) => ({ ...prev, context: true }));
@@ -289,6 +352,7 @@ function App() {
       hide: Boolean(policy.hide),
       auto_close: Boolean(policy.auto_close)
     });
+    setActiveTab("policy-form");
     showNotice("success", "선택한 정책을 수정 폼에 불러왔습니다.");
   };
 
@@ -312,6 +376,7 @@ function App() {
       hide: false,
       auto_close: false
     });
+    setActiveTab("policy-form");
     showNotice("success", "정책이 없는 항목을 새 정책 대상으로 선택했습니다.");
   };
 
@@ -337,58 +402,237 @@ function App() {
     }
   };
 
+  const logout = useCallback(async () => {
+    setLoggingOut(true);
+    try {
+      await requestJson("/auth/logout", { method: "POST", body: "{}" });
+      lockManager();
+    } catch (error) {
+      lockManager(`로그아웃 처리 중 오류가 발생했습니다. (${error.message})`);
+    } finally {
+      setLoggingOut(false);
+    }
+  }, [lockManager, requestJson]);
+
   useEffect(() => {
+    let active = true;
+
+    const initializeAuthentication = async () => {
+      const adminToken = INITIAL_ADMIN_TOKEN;
+
+      try {
+        const status = await fetchAuthStatus();
+        if (!active) return;
+        if (status.authenticated) {
+          applyAuthenticatedStatus(status);
+          return;
+        }
+
+        if (!adminToken) {
+          csrfToken.current = "";
+          setAuth({
+            loading: false,
+            authenticated: false,
+            manager_configured: Boolean(status.manager_configured),
+            expires_at: null,
+            error: ""
+          });
+          return;
+        }
+
+        const exchangeData = await exchangeInitialAdminTokenOnce(adminToken, async (token) => {
+          const exchangeResponse = await fetch(`${API_BASE_URL}/auth/exchange`, {
+            method: "POST",
+            cache: "no-store",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token })
+          });
+          const data = await exchangeResponse.json().catch(() => ({}));
+          if (!exchangeResponse.ok) {
+            throw new Error(data.message || "관리자 승인 토큰을 교환하지 못했습니다.");
+          }
+          return data;
+        });
+        if (!active) return;
+        applyAuthenticatedStatus({ ...exchangeData, manager_configured: true });
+      } catch (error) {
+        if (!active) return;
+        csrfToken.current = "";
+        setAuth((current) => ({
+          loading: false,
+          authenticated: false,
+          manager_configured: current.manager_configured,
+          expires_at: null,
+          error: `${error.message} 관리자 승인 명령을 다시 실행하세요.`
+        }));
+      }
+    };
+
+    initializeAuthentication();
+    return () => { active = false; };
+  }, [applyAuthenticatedStatus, fetchAuthStatus]);
+
+  useEffect(() => {
+    if (!auth.authenticated) return undefined;
+    const intervalId = window.setInterval(async () => {
+      setAuthNow(Math.floor(Date.now() / 1000));
+      try {
+        const status = await fetchAuthStatus();
+        if (status.authenticated) {
+          applyAuthenticatedStatus(status);
+        } else {
+          lockManager("관리자 세션이 만료되었거나 폐기되었습니다. 다시 승인을 받으세요.");
+        }
+      } catch (error) {
+        lockManager(`인증 상태를 확인하지 못했습니다. (${error.message})`);
+      }
+    }, 30000);
+    return () => window.clearInterval(intervalId);
+  }, [applyAuthenticatedStatus, auth.authenticated, fetchAuthStatus, lockManager]);
+
+  useEffect(() => {
+    if (!auth.authenticated) return undefined;
     fetchContext();
     const intervalId = window.setInterval(fetchContext, 10000);
     return () => window.clearInterval(intervalId);
-  }, [fetchContext]);
+  }, [auth.authenticated, fetchContext]);
+
+  if (auth.loading) {
+    return <AuthenticationLoadingScreen />;
+  }
+
+  if (!auth.authenticated) {
+    return (
+      <AuthenticationRequiredScreen
+        managerConfigured={auth.manager_configured}
+        error={auth.error}
+      />
+    );
+  }
 
   return (
     <main className="min-h-screen bg-caafs-ink text-slate-100">
       <div className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_top_right,rgba(56,189,248,0.16),transparent_32%),linear-gradient(180deg,rgba(15,23,42,0),rgba(7,17,31,0.92))]" />
       <div className="relative mx-auto flex w-full max-w-[1680px] flex-col gap-6 px-4 py-5 sm:px-6 lg:px-8 xl:px-10">
-        <Header onRefresh={fetchContext} refreshing={loading.context} />
+        <Header
+          onRefresh={fetchContext}
+          refreshing={loading.context}
+          expiresAt={auth.expires_at}
+          now={authNow}
+          onLogout={logout}
+          loggingOut={loggingOut}
+        />
         {notice && <Notice type={notice.type} message={notice.message} />}
 
-        <SystemOverview context={context} policyCount={policies.length} />
+        <WorkspaceTabs activeTab={activeTab} onChange={setActiveTab} />
 
-        <section className="grid items-start gap-6 2xl:grid-cols-[minmax(0,1.7fr)_minmax(460px,0.8fr)]">
+        <div
+          id="tab-panel-context"
+          role="tabpanel"
+          aria-labelledby="tab-context"
+          hidden={activeTab !== "context"}
+          className="min-h-[32rem] space-y-6"
+        >
+          <SystemOverview context={context} policyCount={policies.length} />
           <ContextDashboard
             context={context}
             loading={loading.context}
             showHiddenProcesses={showHiddenProcesses}
             onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
           />
-          <PolicyForm
-            context={context}
-            form={policyForm}
-            policyRoot={scanPath}
-            loading={loading.submit}
-            showHiddenProcesses={showHiddenProcesses}
-            onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
-            onChange={setPolicyForm}
-            onTargetSelect={selectPolicyTarget}
-            onSubmit={submitPolicy}
-          />
-        </section>
+        </div>
 
-        <PolicyTable
-          policies={policies}
-          scanRootPolicy={scanRootPolicy}
-          scanPath={scanPath}
-          loading={loading}
-          onScanPathChange={setScanPath}
-          onScan={fetchPolicies}
-          onCreate={createPolicyForTarget}
-          onEdit={editPolicy}
-          onDelete={deletePolicy}
-        />
+        <div
+          id="tab-panel-policy-form"
+          role="tabpanel"
+          aria-labelledby="tab-policy-form"
+          hidden={activeTab !== "policy-form"}
+          className="min-h-[32rem]"
+        >
+          <div className="mx-auto max-w-5xl">
+            <PolicyForm
+              context={context}
+              form={policyForm}
+              policyRoot={scanPath}
+              loading={loading.submit}
+              showHiddenProcesses={showHiddenProcesses}
+              onToggleHiddenProcesses={() => setShowHiddenProcesses((prev) => !prev)}
+              onChange={setPolicyForm}
+              onTargetSelect={selectPolicyTarget}
+              onSubmit={submitPolicy}
+            />
+          </div>
+        </div>
+
+        <div
+          id="tab-panel-policy-list"
+          role="tabpanel"
+          aria-labelledby="tab-policy-list"
+          hidden={activeTab !== "policy-list"}
+          className="min-h-[32rem]"
+        >
+          <PolicyTable
+            policies={policies}
+            scanRootPolicy={scanRootPolicy}
+            scanPath={scanPath}
+            loading={loading}
+            onScanPathChange={setScanPath}
+            onScan={fetchPolicies}
+            onCreate={createPolicyForTarget}
+            onEdit={editPolicy}
+            onDelete={deletePolicy}
+          />
+        </div>
       </div>
     </main>
   );
 }
 
-function Header({ onRefresh, refreshing }) {
+function AuthenticationLoadingScreen() {
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-caafs-ink px-4 text-slate-100">
+      <div className="flex items-center gap-3 rounded-2xl border border-slate-700 bg-caafs-panel px-6 py-5 shadow-2xl">
+        <Loader2 className="h-6 w-6 animate-spin text-sky-300" />
+        <span className="font-semibold">관리자 승인 상태를 확인하고 있습니다.</span>
+      </div>
+    </main>
+  );
+}
+
+function AuthenticationRequiredScreen({ managerConfigured, error }) {
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-caafs-ink px-4 text-slate-100">
+      <section className="w-full max-w-2xl rounded-2xl border border-slate-700 bg-caafs-panel/95 p-7 shadow-2xl shadow-slate-950/50 sm:p-10">
+        <div className="flex items-center gap-3 text-amber-300">
+          <ShieldCheck className="h-8 w-8" />
+          <span className="text-sm font-semibold uppercase tracking-[0.24em]">CAAFS Policy Manager</span>
+        </div>
+        <h1 className="mt-5 text-3xl font-bold text-white">관리자 승인이 필요합니다</h1>
+        <p className="mt-3 leading-7 text-slate-300">
+          일반 사용자는 CAAFS 파일시스템을 사용할 수 있지만 정책 설정기에는 접근할 수 없습니다.
+          운영체제 관리자가 발급한 5분 유효 일회용 링크로 다시 접속하세요.
+        </p>
+        {managerConfigured === false ? (
+          <div className="mt-6 rounded-xl border border-amber-400/40 bg-amber-400/10 p-4 text-amber-100">
+            <p className="font-semibold">정책 설정기 키가 아직 설치되지 않았습니다.</p>
+            <code className="mt-2 block rounded bg-slate-950/70 px-3 py-2 text-sm">sudo ./policy-manager/caafs-policy-manager setup</code>
+          </div>
+        ) : (
+          <div className="mt-6 rounded-xl border border-sky-400/30 bg-sky-400/10 p-4 text-sky-100">
+            <p className="font-semibold">관리자에게 다음 명령 실행을 요청하세요.</p>
+            <code className="mt-2 block rounded bg-slate-950/70 px-3 py-2 text-sm">sudo ./policy-manager/caafs-policy-manager open</code>
+          </div>
+        )}
+        {error && <div className="mt-5 rounded-lg border border-red-400/40 bg-red-500/10 px-4 py-3 text-sm text-red-100">{error}</div>}
+      </section>
+    </main>
+  );
+}
+
+function Header({ onRefresh, refreshing, expiresAt, now, onLogout, loggingOut }) {
+  const remainingSeconds = Math.max(0, Number(expiresAt || 0) - Number(now || 0));
+  const remainingMinutes = Math.ceil(remainingSeconds / 60);
   return (
     <header className="flex flex-col gap-4 rounded-2xl border border-slate-700/70 bg-caafs-panel/95 px-5 py-5 shadow-xl shadow-slate-950/20 sm:px-7 lg:flex-row lg:items-center lg:justify-between">
       <div>
@@ -398,14 +642,103 @@ function Header({ onRefresh, refreshing }) {
         </div>
         <h1 className="mt-2 text-2xl font-bold tracking-tight text-white sm:text-3xl">CAAFS Policy Manager</h1>
       </div>
-      <button
-        onClick={onRefresh}
-        className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-400/50 bg-sky-400/10 px-4 py-2.5 text-sm font-semibold text-sky-100 shadow-lg shadow-sky-950/20 transition hover:bg-sky-400/20"
-      >
-        <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
-        문맥 새로고침
-      </button>
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div className="rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-sm text-emerald-100">
+          관리자 세션 · 약 {remainingMinutes}분 남음
+        </div>
+        <button
+          onClick={onRefresh}
+          className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-400/50 bg-sky-400/10 px-4 py-2.5 text-sm font-semibold text-sky-100 shadow-lg shadow-sky-950/20 transition hover:bg-sky-400/20"
+        >
+          <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
+          문맥 새로고침
+        </button>
+        <button
+          onClick={onLogout}
+          disabled={loggingOut}
+          className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-600 bg-slate-800 px-4 py-2.5 text-sm font-semibold text-slate-100 transition hover:bg-slate-700 disabled:opacity-60"
+        >
+          <LogOut className="h-4 w-4" />
+          로그아웃
+        </button>
+      </div>
     </header>
+  );
+}
+
+function WorkspaceTabs({ activeTab, onChange }) {
+  const tabs = [
+    {
+      id: "context",
+      icon: Activity,
+      label: "실시간 문맥",
+      description: "현재 시스템 상태 확인"
+    },
+    {
+      id: "policy-form",
+      icon: FileLock2,
+      label: "정책 설정",
+      description: "새 정책 생성 및 수정"
+    },
+    {
+      id: "policy-list",
+      icon: Database,
+      label: "정책 관리",
+      description: "저장된 정책 조회 및 관리"
+    }
+  ];
+
+  const moveFocus = (event, index) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    let nextIndex = index;
+    if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+    if (event.key === "Home") nextIndex = 0;
+    if (event.key === "End") nextIndex = tabs.length - 1;
+    onChange(tabs[nextIndex].id);
+    event.currentTarget.parentElement?.children[nextIndex]?.focus();
+  };
+
+  return (
+    <nav
+      aria-label="정책 설정기 메뉴"
+      className="rounded-2xl border border-caafs-line bg-caafs-panel/90 p-2 shadow-xl shadow-slate-950/20"
+    >
+      <div role="tablist" aria-label="기능별 화면" className="grid gap-2 sm:grid-cols-3">
+        {tabs.map(({ id, icon: Icon, label, description }, index) => {
+          const selected = activeTab === id;
+          return (
+            <button
+              key={id}
+              id={`tab-${id}`}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              aria-controls={`tab-panel-${id}`}
+              tabIndex={selected ? 0 : -1}
+              onClick={() => onChange(id)}
+              onKeyDown={(event) => moveFocus(event, index)}
+              className={`flex min-w-0 items-center gap-3 rounded-xl border px-4 py-3 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 ${
+                selected
+                  ? "border-sky-400/50 bg-sky-400/15 text-white shadow-lg shadow-sky-950/20"
+                  : "border-transparent text-slate-400 hover:border-slate-700 hover:bg-slate-800/70 hover:text-slate-100"
+              }`}
+            >
+              <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${selected ? "bg-sky-400 text-slate-950" : "bg-slate-800 text-slate-300"}`}>
+                <Icon className="h-5 w-5" />
+              </span>
+              <span className="min-w-0">
+                <span className="block truncate text-sm font-bold sm:text-base">{label}</span>
+                <span className={`mt-0.5 block truncate text-xs ${selected ? "text-sky-100/75" : "text-slate-500"}`}>
+                  {description}
+                </span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </nav>
   );
 }
 
@@ -887,7 +1220,10 @@ function ServerFileBrowserModal({
     setError("");
 
     try {
-      const response = await fetch(`${API_BASE_URL}/files?path=${encodeURIComponent(nextPath)}`);
+      const response = await fetch(`${API_BASE_URL}/files?path=${encodeURIComponent(nextPath)}`, {
+        cache: "no-store",
+        credentials: "include"
+      });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
         throw new Error(data.error || "파일 목록 조회에 실패했습니다.");

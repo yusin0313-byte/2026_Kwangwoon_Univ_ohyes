@@ -5,13 +5,19 @@
 # QA-RUN:   make test-python
 # QA-COVERS: F1 F2 F3 F4 F5 F6
 import importlib.util
+import base64
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -548,8 +554,46 @@ class PolicyApiRouteTests(unittest.TestCase):
     with create=True; everything else (paths, JSON body) is real."""
 
     def setUp(self):
-        api_server.app.testing = True
-        self.client = api_server.app.test_client()
+        # 기존 CRUD 회귀 테스트도 실제 서명 교환을 거쳐 인증 경계 안에서 실행한다.
+        self.key_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.key_directory.cleanup)
+        self.private_key = Ed25519PrivateKey.generate()
+        public_key_path = Path(self.key_directory.name) / "public.pem"
+        public_key_path.write_bytes(self.private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ))
+        self.app = api_server.create_app({
+            "TESTING": True,
+            "CAAFS_POLICY_MANAGER_PUBLIC_KEY": str(public_key_path),
+            "CAAFS_AUTH_PROCESS_UID": 4242,
+        })
+        self.client = self.app.test_client()
+        now = int(time.time())
+        payload = {
+            "jti": "existing-route-tests-authorization-0001",
+            "iat": now,
+            "exp": now + 300,
+            "aud": "caafs-policy-manager",
+            "action": "open",
+            "target_uid": 4242,
+            "server_instance": self.app.extensions["caafs_admin_auth"].instance_id,
+        }
+        payload_bytes = json.dumps(
+            payload, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        token = ".".join((
+            base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii"),
+            base64.urlsafe_b64encode(self.private_key.sign(payload_bytes)).rstrip(b"=").decode("ascii"),
+        ))
+        exchange = self.client.post(
+            "/api/auth/exchange",
+            json={"token": token},
+            headers={"Origin": "http://127.0.0.1:5173"},
+        )
+        self.assertEqual(200, exchange.status_code)
+        self.client.environ_base["HTTP_ORIGIN"] = "http://127.0.0.1:5173"
+        self.client.environ_base["HTTP_X_CSRF_TOKEN"] = exchange.get_json()["csrf_token"]
 
     def _base_payload(self, target_file, policy_root, **overrides):
         payload = {

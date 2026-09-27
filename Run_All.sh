@@ -142,7 +142,7 @@ if [ -f src/frontend/package.json ]; then
 gnome-terminal --window --zoom=0.6 --title="frontend" \
 -- bash -c "
 cd src/frontend &&
-npm run dev -- --port 5173;
+npm run dev -- --host 127.0.0.1 --port 5173;
 echo '[종료됨] Enter로 창 닫기';
 read" &
 
@@ -271,6 +271,7 @@ echo "======================================"
 echo "API      : http://127.0.0.1:5000"
 echo "Frontend : http://127.0.0.1:5173"
 echo "Mount    : $MOUNT"
+echo "Admin URL: sudo ./policy-manager/caafs-policy-manager open"
 echo "======================================"
 
 sleep 5
