@@ -1,0 +1,26 @@
+사용법:
+  bash QA/performance/run_performance_eval.sh [옵션]
+
+옵션:
+  --runs N        각 측정 지점의 반복 횟수 (기본 100, 공식 평가는 100 이상)
+  --large-mib N   순차 읽기/쓰기 파일 크기 MiB (기본 64)
+  --output DIR    결과 최상위 폴더 (기본 QA/.artifacts/performance)
+  --policy-cache on|off
+                  daemon 정책 상속 캐시를 명시적으로 켜거나 끔 (기본 on)
+  --warmup N      각 상속 깊이의 공식 측정 전 예열 횟수 (기본 0)
+  --only-inheritance-depth
+                  상속 깊이 1, 5, 10, 20만 측정
+  --policy-cache-profile
+                  별도 진단용 캐시 카운터 활성화(공식 시간 측정에는 사용 금지)
+  --quick         사전 점검용: 10회, 8 MiB. 결과 보고서에 비공식으로 표기됨
+  -h, --help      이 도움말 표시
+
+사전 조건:
+  1. Linux에서 실행한다.
+  2. 저장소 루트에서 caafs_daemon을 먼저 빌드한다.
+  3. context_aggregator와 기존 성능 평가 실행을 종료한다.
+  4. /dev/shm/caafs_context 와 /dev/shm/sem.caafs_sema 가 남아 있지 않아야 한다.
+     이 스크립트는 측정을 위해 자체 공유 메모리를 만들고 종료 시 제거한다.
+
+결과:
+  QA/.artifacts/performance/<실행ID>/README.md 를 먼저 읽는다.

@@ -1,0 +1,5 @@
+rm -f src/context_aggregator.o src/fuse_passthrough.o src/policy_eval.o context_aggregator caafs_daemon
+make -C tests/c clean
+make[1]: Entering directory '/var/tmp/caafs-policy-cache-perf-WOr9OnjL/repo/tests/c'
+rm -f test_fuse_policy test_fuse_integration test_policy_edge test_detectors
+make[1]: Leaving directory '/var/tmp/caafs-policy-cache-perf-WOr9OnjL/repo/tests/c'

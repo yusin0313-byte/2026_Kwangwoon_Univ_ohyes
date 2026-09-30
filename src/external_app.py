@@ -11,6 +11,17 @@ from urllib import request as urllib_request
 from urllib.error import URLError
 from datetime import datetime
 
+try:
+    from src.policy_generation import (
+        begin_policy_cache_update,
+        finish_policy_cache_update,
+    )
+except ModuleNotFoundError:
+    from policy_generation import (  # type: ignore[no-redef]
+        begin_policy_cache_update,
+        finish_policy_cache_update,
+    )
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HEADER_FILE_PATH = os.path.join(BASE_DIR, "..", "include", "caafs_socket.h")
 MOUNT_POINT = os.environ.get("CAAFS_DATA_ROOT", "/tmp/fuse_root")
@@ -31,6 +42,22 @@ def get_socket_path_from_header(header_path, define_macro):
 
 EXT_SOCK_PATH = get_socket_path_from_header(HEADER_FILE_PATH, "EXT_SOCK_PATH")
 msg_queue = queue.Queue()
+POLICY_WRITE_LOCK = threading.Lock()
+
+
+def restore_policy_xattr(file_path, policy_xattr):
+    """Restore a policy xattr without allowing persistent stale cache reuse."""
+    with POLICY_WRITE_LOCK:
+        token = begin_policy_cache_update()
+        try:
+            os.setxattr(file_path, "user.cafs.policy", policy_xattr)
+        except OSError:
+            try:
+                finish_policy_cache_update(token, committed=False)
+            except OSError:
+                pass
+            raise
+        finish_policy_cache_update(token, committed=True)
 
 
 def load_tkinter():
@@ -488,11 +515,7 @@ def save_and_close_libreoffice_document(file_path):
                 # LibreOffice 저장 후 정책 xattr 복구
                 if policy_xattr is not None:
                     try:
-                        os.setxattr(
-                            file_path,
-                            "user.cafs.policy",
-                            policy_xattr
-                        )
+                        restore_policy_xattr(file_path, policy_xattr)
 
                         print(
                             f"[auto_save] policy restored: {file_path}"
@@ -810,8 +833,12 @@ def show_popup(opcode, target_path):
     """안전한 기본 렌더링 팝업창"""
     os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1' # X11 하드웨어 가속 충돌 방지
 
-    valid_actions = ["DENY", "hide", "read_only"]
+    # CONTEXT_TIMEOUT 은 정책에 걸린 것이 아니라 문맥 갱신시간이 초과돼 막힌 것이다.
+    # 여기 안 넣으면 데몬이 보내도 필터에서 걸러져 팝업이 조용히 사라진다.
+    valid_actions = ["DENY", "hide", "read_only", "CONTEXT_TIMEOUT"]
     if not any(action in opcode for action in valid_actions): return
+
+    is_context_timeout = "CONTEXT_TIMEOUT" in opcode
 
     tk = load_tkinter()
     popup = tk.Toplevel()
@@ -820,10 +847,20 @@ def show_popup(opcode, target_path):
     popup.attributes('-topmost', True)
 
     # 💥 [안전 패치] 이모지 제외, font 속성 완전 제거하여 Render 에러 차단
-    lbl_title = tk.Label(popup, text="ACCESS DENIED", fg="red")
+    # 문맥 초과는 "막았다" 가 아니라 "지금 상태를 모른다" 이므로 제목부터 구분한다.
+    lbl_title = tk.Label(
+        popup,
+        text="CONTEXT OUT OF DATE" if is_context_timeout else "ACCESS DENIED",
+        fg="red")
     lbl_title.pack(pady=10)
 
-    lbl_info = tk.Label(popup, text=f"[발동된 정책] {opcode}\n[타겟 경로] {target_path}")
+    if is_context_timeout:
+        info_text = (f"[사유] 문맥이 오래되었습니다 - 감지기를 확인하세요\n"
+                     f"[타겟 경로] {target_path}")
+    else:
+        info_text = f"[발동된 정책] {opcode}\n[타겟 경로] {target_path}"
+
+    lbl_info = tk.Label(popup, text=info_text)
     lbl_info.pack(pady=5)
     btn_ok = tk.Button(popup, text="확인 (닫기)", command=popup.destroy, width=15)
     btn_ok.pack(pady=10)

@@ -16,6 +16,7 @@
 
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include "tail_latency_trace.h"
 
 /*============================ socket =============================*/
 
@@ -84,7 +85,19 @@ static int scan_wifi(Wifi *wifis)
     /* Wi-Fi 스캔 완료 대기 */
     sleep(5);
 
-    FILE *fp = popen("wpa_cli scan_results", "r");
+    /*
+     * stderr 를 버리는 이유 — curses 로 화면을 그리는 중이기 때문이다.
+     * popen 은 자식의 stdout 만 파이프로 가져오고 stderr 는 부모의 것을
+     * 그대로 물려주므로, wpa_cli 의 오류 메시지("Failed to connect to
+     * non-global ctrl_ifname" 등)가 파이프를 거치지 않고 터미널에 직접
+     * 찍혀 화면을 덮는다. curses 는 그 글자를 자기 버퍼에 없는 것으로
+     * 알아 지우지도 못한다.
+     *
+     * 판정에는 영향이 없다. 아래 fgets 는 stdout 만 읽으므로 결과가 같고,
+     * 오류가 stderr 로만 나가면 stdout 이 0줄이 되어 첫 fgets 가 NULL —
+     * 즉 -1(스캔 실패)로 이어진다. 그 경로가 실패 감지의 근거다.
+     */
+    FILE *fp = popen("wpa_cli scan_results 2>/dev/null", "r");
 
     if (fp == NULL) {
         fprintf(stderr, "popen failed: %s\n", strerror(errno));
@@ -312,6 +325,8 @@ static int send_wifi_context(const Wifi *wifis,
         wifi_count
     );
 
+    tail_trace_prepare_dgram(&event, tail_trace_monotonic_ns());
+
     ssize_t result =
         sendto(aggregator_sock_fd,
                &event,
@@ -356,6 +371,8 @@ static int send_connected_wifi_event(const Wifi *scanned_wifis,
         scanned_count
     );
 
+    tail_trace_prepare_dgram(&event, tail_trace_monotonic_ns());
+
     mvprintw(9,
              0,
              "===================== [CONNECTED WIFI] =====================");
@@ -398,6 +415,7 @@ static int send_connected_wifi_event(const Wifi *scanned_wifis,
 
 int main(void)
 {
+    tail_trace_init("detector_wifi");
     if (set_socket() < 0) {
         fprintf(stderr,
                 "[WIFI] socket setting failure\n");
@@ -445,6 +463,9 @@ int main(void)
 
     int ticks = 0;
 
+    /* 연속으로 스캔에 실패한 횟수. 성공하면 0으로 되돌린다. */
+    int consecutive_scan_failures = 0;
+
     while (1) {
         time_t current_time = time(NULL);
         struct tm *local_time = NULL;
@@ -484,41 +505,66 @@ int main(void)
             scan_wifi(wifis);
 
         if (wifi_count < 0) {
-            endwin();
+            /*
+             * 스캔 실패는 대개 일시적이다(동글 재연결, wpa_supplicant 재시작 등).
+             * 여기서 프로세스를 끝내 버리면 공유 메모리의 WiFi 문맥이 마지막
+             * 값에 굳은 채 "유효한 현재 문맥"으로 남아, 장소를 옮겨도 정책이
+             * 그대로 통과한다. 그래서 종료하지 않고 다음 주기에 다시 시도한다.
+             *
+             * 실패하는 동안에는 이벤트를 보내지 않으므로 aggregator 의
+             * wifi_updated_at 이 멈춘다. 문맥 신선도 판정이 들어오면
+             * 그쪽에서 "낡은 문맥"으로 걸러 준다.
+             */
+            consecutive_scan_failures++;
 
-            fprintf(stderr,
-                    "[WIFI] Wi-Fi scan failed\n");
+            /*
+             * 12행에 찍는 이유 — 1행은 scan_wifi() 가 성공할 때마다 그리는
+             * 구분선 자리이고(:145 부근), 2~7행은 AP 목록, 9·10행은 전송
+             * 상태가 쓴다. 겹치면 복구 직후 한 주기 동안 구분선이 지워진 채
+             * 남는다.
+             */
+            mvprintw(12,
+                     0,
+                     "[WIFI] scan failed (%d) - retry next cycle",
+                     consecutive_scan_failures);
 
-            close(timer_fd);
-            close(aggregator_sock_fd);
+            clrtoeol();
+            refresh();
+        } else {
+            /* 복구되었으면 실패 표시를 지운다. */
+            if (consecutive_scan_failures > 0) {
+                consecutive_scan_failures = 0;
 
-            return 1;
-        }
+                move(12, 0);
+                clrtoeol();
+                refresh();
+            }
 
-        /*
-         * 주변 Wi-Fi 목록과 연결 Wi-Fi를 함께 담은 WIFI 이벤트 전송
-         */
-        if (send_wifi_context(wifis,
-                              wifi_count) < 0) {
-            endwin();
+            /*
+             * 주변 Wi-Fi 목록과 연결 Wi-Fi를 함께 담은 WIFI 이벤트 전송
+             */
+            if (send_wifi_context(wifis,
+                                  wifi_count) < 0) {
+                endwin();
 
-            close(timer_fd);
-            close(aggregator_sock_fd);
+                close(timer_fd);
+                close(aggregator_sock_fd);
 
-            return 1;
-        }
+                return 1;
+            }
 
-        /*
-         * 기존 Aggregator 호환을 위한 CONNECTED_WIFI 이벤트 전송
-         */
-        if (send_connected_wifi_event(wifis,
-                                      wifi_count) < 0) {
-            endwin();
+            /*
+             * 기존 Aggregator 호환을 위한 CONNECTED_WIFI 이벤트 전송
+             */
+            if (send_connected_wifi_event(wifis,
+                                          wifi_count) < 0) {
+                endwin();
 
-            close(timer_fd);
-            close(aggregator_sock_fd);
+                close(timer_fd);
+                close(aggregator_sock_fd);
 
-            return 1;
+                return 1;
+            }
         }
 
         /*

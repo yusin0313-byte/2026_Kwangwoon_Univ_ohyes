@@ -53,6 +53,8 @@ echo "== 5/7 Python 패키지 =="
 pip3 install --user -r "$ROOT/requirements.txt"
 [[ -e "$ROOT/src/requirements.txt" ]] \
   && pip3 install --user -r "$ROOT/src/requirements.txt"
+# root 승인 CLI는 저장소에서 직접 실행하므로 실행 비트를 보장한다.
+chmod 0755 "$ROOT/policy-manager/caafs-policy-manager"
 
 echo "== 6/7 프론트엔드 =="
 ( cd "$ROOT/src/frontend" && npm install )

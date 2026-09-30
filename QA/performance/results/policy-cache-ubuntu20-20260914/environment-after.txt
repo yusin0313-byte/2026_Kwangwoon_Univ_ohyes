@@ -1,0 +1,136 @@
+# CAAFS policy cache performance environment
+
+Captured: 2026-09-14T01:02:09-07:00
+Hostname: ubuntu
+User: uid=1000(isum450) gid=1000(isum450) groups=1000(isum450),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),120(lpadmin),133(lxd),134(sambashare)
+
+## OS
+NAME="Ubuntu"
+VERSION="20.04.6 LTS (Focal Fossa)"
+ID=ubuntu
+ID_LIKE=debian
+PRETTY_NAME="Ubuntu 20.04.6 LTS"
+VERSION_ID="20.04"
+HOME_URL="https://www.ubuntu.com/"
+SUPPORT_URL="https://help.ubuntu.com/"
+BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"
+PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"
+VERSION_CODENAME=focal
+UBUNTU_CODENAME=focal
+Linux ubuntu 5.15.0-139-generic #149~20.04.1-Ubuntu SMP Wed Apr 16 08:29:56 UTC 2025 x86_64 x86_64 x86_64 GNU/Linux
+
+## CPU
+Architecture:                         x86_64
+CPU op-mode(s):                       32-bit, 64-bit
+Byte Order:                           Little Endian
+Address sizes:                        45 bits physical, 48 bits virtual
+CPU(s):                               8
+On-line CPU(s) list:                  0-7
+Thread(s) per core:                   1
+Core(s) per socket:                   2
+Socket(s):                            4
+NUMA node(s):                         1
+Vendor ID:                            GenuineIntel
+CPU family:                           6
+Model:                                151
+Model name:                           12th Gen Intel(R) Core(TM) i5-12600KF
+Stepping:                             2
+CPU MHz:                              3686.400
+BogoMIPS:                             7372.80
+Hypervisor vendor:                    VMware
+Virtualization type:                  full
+L1d cache:                            384 KiB
+L1i cache:                            256 KiB
+L2 cache:                             10 MiB
+L3 cache:                             80 MiB
+NUMA node0 CPU(s):                    0-7
+Vulnerability Gather data sampling:   Not affected
+Vulnerability Itlb multihit:          Not affected
+Vulnerability L1tf:                   Mitigation; PTE Inversion
+Vulnerability Mds:                    Mitigation; Clear CPU buffers; SMT Host state unknown
+Vulnerability Meltdown:               Mitigation; PTI
+Vulnerability Mmio stale data:        Not affected
+Vulnerability Reg file data sampling: Vulnerable: No microcode
+Vulnerability Retbleed:               Mitigation; IBRS
+Vulnerability Spec rstack overflow:   Not affected
+Vulnerability Spec store bypass:      Mitigation; Speculative Store Bypass disabled via prctl and seccomp
+Vulnerability Spectre v1:             Mitigation; usercopy/swapgs barriers and __user pointer sanitization
+Vulnerability Spectre v2:             Mitigation; IBRS; IBPB conditional; STIBP disabled; RSB filling; PBRSB-eIBRS Not affected; BHI SW loop, KVM SW loop
+Vulnerability Srbds:                  Not affected
+Vulnerability Tsx async abort:        Not affected
+Flags:                                fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch pti ssbd ibrs ibpb stibp fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves avx_vnni arat umip gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm md_clear serialize flush_l1d arch_capabilities
+Governors:
+Load average: 8.60 9.55 8.74 3/973 800095
+ 01:02:09 up 5 days,  8:15,  1 user,  load average: 8.60, 9.55, 8.74
+
+## Memory
+              total        used        free      shared  buff/cache   available
+Mem:          3.8Gi       2.1Gi       304Mi       150Mi       1.3Gi       1.2Gi
+Swap:         2.0Gi       763Mi       1.3Gi
+MemTotal:        3968984 kB
+MemFree:          311644 kB
+MemAvailable:    1287600 kB
+Buffers:          140516 kB
+Cached:          1123264 kB
+SwapTotal:       2097148 kB
+SwapFree:        1315212 kB
+
+## Backing filesystem and mounts
+TARGET SOURCE    FSTYPE OPTIONS
+/      /dev/sda5 ext4   rw,relatime,errors=remount-ro
+TARGET SOURCE    FSTYPE OPTIONS
+/      /dev/sda5 ext4   rw,relatime,errors=remount-ro
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/sda5      ext4   78G   16G   59G  22% /
+/dev/sda5      ext4   78G   16G   59G  22% /
+/dev/sda5 on / type ext4 (rw,relatime,errors=remount-ro)
+/dev/fuse on /run/user/1000/doc type fuse (rw,nosuid,nodev,relatime,user_id=1000,group_id=1000)
+
+## FUSE and libfuse
+fusermount3 version: 3.9.0
+3.9.0
+fuse	2.9.9-3
+fuse-module
+fuse2fs
+fuse3	3.9.0-2
+libfuse2:amd64	2.9.9-3
+libfuse3-3:amd64	3.9.0-2
+libfuse3-dev	3.9.0-2
+	libpthread.so.0 (libc6,x86-64, OS ABI: Linux 3.2.0) => /lib/x86_64-linux-gnu/libpthread.so.0
+	libpthread.so (libc6,x86-64, OS ABI: Linux 3.2.0) => /lib/x86_64-linux-gnu/libpthread.so
+	libfuse3.so.3 (libc6,x86-64) => /lib/x86_64-linux-gnu/libfuse3.so.3
+	libfuse3.so (libc6,x86-64) => /lib/x86_64-linux-gnu/libfuse3.so
+	libfuse.so.2 (libc6,x86-64) => /lib/x86_64-linux-gnu/libfuse.so.2
+
+## Compiler and runtimes
+gcc (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0
+Python 3.8.10
+ldd (Ubuntu GLIBC 2.31-0ubuntu9.18) 2.31
+glibc 2.31
+NPTL 2.31
+libc6:amd64	2.31-0ubuntu9.18
+
+## Repository
+## codex/cache-inherited-policy...origin/codex/cache-inherited-policy
+ M QA/performance/run_performance_eval.sh
+?? QA/performance/results/policy-cache-ubuntu20-20260914/
+?? tests/c/test_detectors
+?? tests/c/test_fuse_integration
+?? tests/c/test_fuse_policy
+?? tests/c/test_policy_edge
+042faa32344fcc561f7340830fb9ed9e8e01bb31
+commit 042faa32344fcc561f7340830fb9ed9e8e01bb31
+Author:     isum450 <leesoomin059@naver.com>
+AuthorDate: Sun Sep 13 19:02:14 2026 -0700
+Commit:     isum450 <leesoomin059@naver.com>
+CommitDate: Sun Sep 13 19:02:14 2026 -0700
+
+    fix: validate policy cache on Ubuntu 20.04
+
+## Potential conflicts
+ 800084  800083 Ss         00:01 00:00:00  2.0  0.0 bash            bash -c cd /var/tmp/caafs-policy-cache-perf-WOr9OnjL/repo && QA/performance/results/policy-cache-ubuntu20-20260914/tools/collect_environment.sh > QA/performance/results/policy-cache-ubuntu20-20260914/environment-after.txt && test ! -e /dev/shm/caafs_context && test ! -e /dev/shm/sem.caafs_sema && mv -- /dev/shm/caafs_context.pre_perf_WOr9OnjL /dev/shm/caafs_context && mv -- /dev/shm/sem.caafs_sema.pre_perf_WOr9OnjL /dev/shm/sem.caafs_sema && ls -l /dev/shm/caafs_context /dev/shm/sem.caafs_sema; pgrep -af 'caafs_daemon|run_performance_eval|context_aggregator' || true; findmnt -t fuse,fuse3,fuse.caafs || true
+ 800122  800085 S          00:00 00:00:00  0.0  0.0 grep            grep -E [c]aafs|[c]ontext_aggrega|run_performance_eval
+Specified filename /dev/shm/caafs_context does not exist.
+Specified filename /dev/shm/sem.caafs_sema does not exist.
+TARGET             SOURCE    FSTYPE OPTIONS
+/run/user/1000/doc /dev/fuse fuse   rw,nosuid,nodev,relatime,user_id=1000,group_id=1000

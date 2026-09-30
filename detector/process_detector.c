@@ -17,6 +17,7 @@
 #include "caafs_socket.h"
 #include "caafs_struct.h"
 #include "detector_utils.h"
+#include "tail_latency_trace.h"
 
 int aggregator_sock_fd = -1;
 struct sockaddr_un addr;
@@ -151,6 +152,8 @@ int send_process_batch(ProcessInfo all_processes[], int total_count, int start_i
            &all_processes[start_index],
            sizeof(ProcessInfo) * batch_count);
 
+    tail_trace_prepare_dgram(&dgram, tail_trace_monotonic_ns());
+
     int ret = sendto(aggregator_sock_fd,
                      &dgram,
                      sizeof(DGRAM_Event),
@@ -202,6 +205,7 @@ int send_all_processes(ProcessInfo all_processes[], int total_count)
 
 int main()
 {
+    tail_trace_init("detector_process");
     if (set_socket() == -1)
     {
         return 1;

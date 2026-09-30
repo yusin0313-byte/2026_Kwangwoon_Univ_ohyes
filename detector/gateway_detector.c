@@ -10,6 +10,7 @@
 
 #include "caafs_socket.h" /*socket headers and name*/
 #include "caafs_struct.h" /*Wifi, Gateway*/
+#include "tail_latency_trace.h"
 
 #include <ncurses.h> /*모니터링용 출력*/
 
@@ -228,6 +229,7 @@ static int check_vpn() {
 /*============================================================ MAIN ======================================================*/
 int main ()
 {
+    tail_trace_init("detector_gateway");
     if (set_socket() == -1) { printf("[Gateway] socket setting failure.\n"); return 1; }
 
     //타이머 세팅
@@ -269,24 +271,27 @@ int main ()
             get_subnet(iface, gw.subnet, sizeof gw.subnet);
         }
 
-        /*===== 변화 시에만 전송 =====*/
+        /*===== 변화 여부와 관계없이 매 수집 주기마다 전송 =====*/
         int changed = (memcmp(&gw, &prev, sizeof gw) != 0);
-        if (changed) {
+        {
             DGRAM_Event sent_data;
             memset(&sent_data, 0, sizeof sent_data);
             sent_data.type = GATEWAY;          // ← caafs_struct.h 확인 필요
             sent_data.timestamp = time(NULL);  // 이 게이트웨이 값을 보내는 시각
             sent_data.data.GW = gw;       // ← caafs_struct.h 확인 필요
+            tail_trace_prepare_dgram(&sent_data, tail_trace_monotonic_ns());
 
-            sendto(aggregator_sock_fd, &sent_data, sizeof(DGRAM_Event), 0,
-                   (struct sockaddr*)&addr, sizeof(addr));
+            ssize_t sent = sendto(aggregator_sock_fd, &sent_data, sizeof(DGRAM_Event), 0,
+                                  (struct sockaddr*)&addr, sizeof(addr));
 
-            prev = gw;
-            send_count++;
-            snprintf(last_sent_time, sizeof last_sent_time, "%02d:%02d:%02d",t->tm_hour, t->tm_min, t->tm_sec);
-            status = "SENT (changed)";
-        } else {
-            status = "skipped (no change)";
+            if (sent == (ssize_t)sizeof(DGRAM_Event)) {
+                prev = gw;
+                send_count++;
+                snprintf(last_sent_time, sizeof last_sent_time, "%02d:%02d:%02d",t->tm_hour, t->tm_min, t->tm_sec);
+                status = changed ? "SENT (changed)" : "SENT (periodic)";
+            } else {
+                status = "SEND FAILED";
+            }
         }
 
         /*========================= 모니터링 출력 =========================*/
