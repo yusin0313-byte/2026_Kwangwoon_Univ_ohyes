@@ -25,6 +25,11 @@ LARGE_MIB=64
 OUTPUT_ROOT="$REPO_ROOT/QA/.artifacts/performance"
 QUICK=0
 TRACE_TAIL_LATENCY=0
+WARMUP=0
+POLICY_CACHE="on"
+POLICY_CACHE_PROFILE=0
+PROFILE_PTRACE_WRAPPER=""
+ONLY_INHERITANCE_DEPTH=0
 
 usage() {
     cat <<'EOF'
@@ -35,6 +40,15 @@ usage() {
   --runs N        각 측정 지점의 반복 횟수 (기본 100, 공식 평가는 100 이상)
   --large-mib N   순차 읽기/쓰기 파일 크기 MiB (기본 64)
   --output DIR    결과 최상위 폴더 (기본 QA/.artifacts/performance)
+  --policy-cache on|off
+                  daemon 정책 상속 캐시를 명시적으로 켜거나 끔 (기본 on)
+  --warmup N      각 상속 깊이의 공식 측정 전 예열 횟수 (기본 0)
+  --only-inheritance-depth
+                  상속 깊이 1, 5, 10, 20만 측정
+  --policy-cache-profile
+                  별도 진단용 캐시 카운터 활성화(공식 시간 측정에는 사용 금지)
+  --profile-ptrace-wrapper PATH
+                  별도 진단 daemon wrapper를 사용하고 gdb로 실제 카운터를 읽음
   --quick         사전 점검용: 10회, 8 MiB. 결과 보고서에 비공식으로 표기됨
   --trace-tail-latency  꼬리 지연 원인 추적 CSV를 별도 생성(공식 수치 비교용 아님)
   -h, --help      이 도움말 표시
@@ -65,6 +79,27 @@ while [ "$#" -gt 0 ]; do
             OUTPUT_ROOT="${2:-}"
             shift 2
             ;;
+        --policy-cache)
+            POLICY_CACHE="${2:-}"
+            shift 2
+            ;;
+        --warmup)
+            WARMUP="${2:-}"
+            shift 2
+            ;;
+        --only-inheritance-depth)
+            ONLY_INHERITANCE_DEPTH=1
+            shift
+            ;;
+        --policy-cache-profile)
+            POLICY_CACHE_PROFILE=1
+            shift
+            ;;
+        --profile-ptrace-wrapper)
+            POLICY_CACHE_PROFILE=1
+            PROFILE_PTRACE_WRAPPER="${2:-}"
+            shift 2
+            ;;
         --quick)
             QUICK=1
             RUNS=10
@@ -93,8 +128,20 @@ esac
 case "$LARGE_MIB" in
     ''|*[!0-9]*) printf '%s\n' '--large-mib 는 1 이상의 정수여야 합니다.' >&2; exit 2 ;;
 esac
+case "$WARMUP" in
+    ''|*[!0-9]*) printf '%s\n' '--warmup 은 0 이상의 정수여야 합니다.' >&2; exit 2 ;;
+esac
+case "$POLICY_CACHE" in
+    on) POLICY_CACHE_VALUE=1 ;;
+    off) POLICY_CACHE_VALUE=0 ;;
+    *) printf '%s\n' '--policy-cache 는 on 또는 off여야 합니다.' >&2; exit 2 ;;
+esac
 [ "$RUNS" -ge 1 ] || { printf '%s\n' '--runs 는 1 이상이어야 합니다.' >&2; exit 2; }
 [ "$LARGE_MIB" -ge 1 ] || { printf '%s\n' '--large-mib 는 1 이상이어야 합니다.' >&2; exit 2; }
+if [ -n "$PROFILE_PTRACE_WRAPPER" ] && [ ! -x "$PROFILE_PTRACE_WRAPPER" ]; then
+    printf '실행 가능한 profile ptrace wrapper가 아닙니다: %s\n' "$PROFILE_PTRACE_WRAPPER" >&2
+    exit 2
+fi
 
 if [ "$(uname -s)" != "Linux" ]; then
     printf '이 스크립트는 FUSE3와 POSIX 공유 메모리를 사용하는 Linux에서만 실행할 수 있습니다.\n' >&2
@@ -122,7 +169,8 @@ if [ ! -x "$REPO_ROOT/caafs_daemon" ]; then
     exit 3
 fi
 
-if command -v pgrep >/dev/null 2>&1 && pgrep -x context_aggregator >/dev/null 2>&1; then
+if command -v pgrep >/dev/null 2>&1 \
+    && pgrep -f '(^|/)context_aggregator([[:space:]]|$)' >/dev/null 2>&1; then
     printf 'context_aggregator 가 실행 중입니다. 공유 메모리 writer 충돌을 막기 위해 종료 후 다시 실행하세요.\n' >&2
     exit 3
 fi
@@ -137,16 +185,19 @@ EOF
     exit 3
 fi
 
-RUN_ID="perf_$(date +%Y%m%d_%H%M%S)_$$"
+RUN_ID="perf_cache_${POLICY_CACHE}_$(date +%Y%m%d_%H%M%S)_$$"
 OUT_DIR="$OUTPUT_ROOT/$RUN_ID"
 RAW_DIR="$OUT_DIR/raw"
+WARMUP_DIR="$OUT_DIR/warmup"
 CHART_DIR="$OUT_DIR/charts"
-mkdir -p "$RAW_DIR" "$CHART_DIR"
+mkdir -p "$RAW_DIR" "$WARMUP_DIR" "$CHART_DIR"
 # FUSE daemon은 결과 폴더로 chdir하므로, 자식에게 전달할 trace 출력 경로는
 # 반드시 절대 경로여야 한다. 상대 경로면 daemon이 다른 위치를 찾아 CSV를 못 연다.
 OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
 RAW_DIR="$OUT_DIR/raw"
+WARMUP_DIR="$OUT_DIR/warmup"
 CHART_DIR="$OUT_DIR/charts"
+POLICY_GENERATION_FILE="$OUT_DIR/policy-generation"
 
 EXEC_LOG="$OUT_DIR/execution.log"
 exec > >(tee "$EXEC_LOG") 2>&1
@@ -163,10 +214,21 @@ FS_RAW="$RAW_DIR/filesystem_operations.csv"
 TRANSITION_RAW="$RAW_DIR/context_to_block.csv"
 SCALABILITY_RAW="$RAW_DIR/scalability.csv"
 TRACE_MEASUREMENT_RAW="$RAW_DIR/tail_latency_trace.measurement.csv"
+SCALABILITY_WARMUP_RAW="$WARMUP_DIR/inheritance_depth.csv"
 
 cleanup() {
     local status=$?
     trap - EXIT INT TERM
+
+    # foreground FUSE에 TERM을 보내 fuse_main의 정상 종료와 destroy hook을 먼저
+    # 유도한다. profile 카운터는 destroy hook에서 기록된다.
+    if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
+        kill -TERM "$DAEMON_PID" 2>/dev/null || true
+        for _ in $(seq 1 100); do
+            kill -0 "$DAEMON_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+    fi
 
     if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
         fusermount3 -u "$MOUNT_DIR" 2>/dev/null \
@@ -209,6 +271,11 @@ write_environment() {
         printf '%-22s %s\n' '실행 ID' "$RUN_ID"
         printf '%-22s %s\n' '실행 시각' "$(date --iso-8601=seconds)"
         printf '%-22s %s\n' '반복 횟수' "$RUNS"
+        printf '%-22s %s\n' '상속 깊이 예열' "$WARMUP"
+        printf '%-22s %s\n' '정책 캐시' "$POLICY_CACHE (CAAFS_POLICY_CACHE=$POLICY_CACHE_VALUE)"
+        printf '%-22s %s\n' '캐시 프로파일' "$POLICY_CACHE_PROFILE"
+        printf '%-22s %s\n' 'profile ptrace wrapper' "${PROFILE_PTRACE_WRAPPER:-disabled}"
+        printf '%-22s %s\n' '상속 깊이만 측정' "$ONLY_INHERITANCE_DEPTH"
         printf '%-22s %s MiB\n' '대용량 파일' "$LARGE_MIB"
         printf '%-22s %s\n' '공식 평가 가능' "$([ "$RUNS" -ge 100 ] && [ "$QUICK" -eq 0 ] && printf yes || printf no)"
         printf '%-22s %s\n' '꼬리 지연 trace' "$([ "$TRACE_TAIL_LATENCY" -eq 1 ] && printf enabled || printf disabled)"
@@ -270,6 +337,10 @@ log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
 
 prepare_fixture() {
     log '성능용 파일·디렉터리 fixture를 생성합니다.'
+    if [ "$ONLY_INHERITANCE_DEPTH" -eq 1 ]; then
+        mkdir -p "$BACKING_DIR/data/scale"
+        return
+    fi
     python3 - "$BACKING_DIR" "$LARGE_MIB" <<'PY'
 import os
 import sys
@@ -307,6 +378,28 @@ os.makedirs(os.path.join(data, "scale", "depth"), exist_ok=True)
 PY
 }
 
+publish_policy_generation() {
+    local state="$1" token="$2" temporary_path
+    temporary_path="$(mktemp "${POLICY_GENERATION_FILE}.XXXXXX")"
+    printf '%s:%s\n' "$state" "$token" >"$temporary_path"
+    chmod 0644 "$temporary_path"
+    mv -f "$temporary_path" "$POLICY_GENERATION_FILE"
+}
+
+set_policy_blob() {
+    local path="$1" blob="$2"
+    local token="performance-$$-${RANDOM}-$(date +%s%N)"
+    publish_policy_generation UPDATING "$token"
+    if setfattr -n user.cafs.policy -v "$blob" "$path"; then
+        publish_policy_generation COMMITTED "$token"
+        return 0
+    else
+        local status=$?
+    fi
+    publish_policy_generation ABORTED "$token" || true
+    return "$status"
+}
+
 set_nonmatching_policy() {
     local path="$1" line_count="$2" blob="" i
     for ((i = 1; i <= line_count; i++)); do
@@ -315,7 +408,7 @@ set_nonmatching_policy() {
         blob+="r${i}|X|X|z|X|X|X|X|deny"
         [ "$i" -lt "$line_count" ] && blob+=$'\n'
     done
-    setfattr -n user.cafs.policy -v "$blob" "$path"
+    set_policy_blob "$path" "$blob"
 }
 
 apply_workload_policy() {
@@ -372,7 +465,7 @@ def timed(metric, action):
         emit(metric, iteration, start, end, status, detail)
 
 with open(output, "a", newline="", encoding="utf-8") as fp:
-    writer = csv.writer(fp)
+    writer = csv.writer(fp, lineterminator="\n")
     if new_file:
         writer.writerow(header)
 
@@ -458,7 +551,8 @@ measure_context_to_block() {
     log '공유 메모리 갱신 → FUSE EACCES 지연을 측정합니다.'
     local target_backing="$BACKING_DIR/data/context_transition_target.txt"
     printf 'restricted' > "$target_backing"
-    setfattr -n user.cafs.policy -v 'transition|X|X|AA:BB:CC:DD:EE:FF|X|X|X|X|deny' "$target_backing"
+    set_policy_blob "$target_backing" \
+        'transition|X|X|AA:BB:CC:DD:EE:FF|X|X|X|X|deny'
 
     python3 - "$REPO_ROOT" "$VIEW_DIR/data/context_transition_target.txt" "$TRANSITION_RAW" "$RUNS" "$TRACE_TAIL_LATENCY" "$TRACE_MEASUREMENT_RAW" "$RUN_ID" <<'PY'
 import argparse
@@ -565,7 +659,7 @@ def write_context(wifi, iteration):
 
 new_file = not os.path.exists(output) or os.path.getsize(output) == 0
 with open(output, "a", newline="", encoding="utf-8") as fp:
-    writer = csv.writer(fp)
+    writer = csv.writer(fp, lineterminator="\n")
     if new_file:
         writer.writerow([
             "category", "iteration", "shm_write_start_monotonic_ns",
@@ -611,12 +705,14 @@ prepare_scalability_fixtures() {
     local base="$BACKING_DIR/data/scale"
     local count depth path i
 
-    for count in 1 10 50 100; do
-        path="$base/policy_count/$count/target.txt"
-        mkdir -p "$(dirname "$path")"
-        printf 'policy-count-%s' "$count" > "$path"
-        set_nonmatching_policy "$path" "$count"
-    done
+    if [ "$ONLY_INHERITANCE_DEPTH" -eq 0 ]; then
+        for count in 1 10 50 100; do
+            path="$base/policy_count/$count/target.txt"
+            mkdir -p "$(dirname "$path")"
+            printf 'policy-count-%s' "$count" > "$path"
+            set_nonmatching_policy "$path" "$count"
+        done
+    fi
 
     for depth in 1 5 10 20; do
         path="$base/depth/$depth"
@@ -629,62 +725,147 @@ prepare_scalability_fixtures() {
         printf 'depth-%s' "$depth" > "$path/target.txt"
     done
 
-    for count in 100 1000 10000; do
-        set_nonmatching_policy "$base/listing_$count" 1
-    done
+    if [ "$ONLY_INHERITANCE_DEPTH" -eq 0 ]; then
+        for count in 100 1000 10000; do
+            set_nonmatching_policy "$base/listing_$count" 1
+        done
+    fi
 }
 
 measure_scalability() {
     log '정책 수·상속 깊이·파일 수 확장성을 측정합니다.'
-    python3 - "$SCALABILITY_RAW" "$VIEW_DIR/data/scale" "$RUNS" <<'PY'
+    python3 - "$SCALABILITY_RAW" "$SCALABILITY_WARMUP_RAW" "$VIEW_DIR/data/scale" "$RUNS" "$WARMUP" "$ONLY_INHERITANCE_DEPTH" <<'PY'
 import csv
 import os
 import sys
 import time
 
-output, base, runs = sys.argv[1:]
+output, warmup_output, base, runs, warmup, only_inheritance = sys.argv[1:]
 runs = int(runs)
+warmup = int(warmup)
+only_inheritance = int(only_inheritance)
 new_file = not os.path.exists(output) or os.path.getsize(output) == 0
 
+header = ["category", "level", "iteration", "start_monotonic_ns", "end_monotonic_ns", "duration_ns", "status", "detail"]
+
+def open_read(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.read(fd, 1)
+    finally:
+        os.close(fd)
+
+def measure(writer, category, level, iterations, action):
+    for iteration in range(1, iterations + 1):
+        start = time.monotonic_ns()
+        status, detail = "ok", ""
+        try:
+            action()
+        except Exception as exc:
+            status, detail = "error", f"{type(exc).__name__}: {exc}"
+        end = time.monotonic_ns()
+        writer.writerow([category, level, iteration, start, end, end - start, status, detail])
+
+if warmup:
+    with open(warmup_output, "w", newline="", encoding="utf-8") as fp:
+        writer = csv.writer(fp, lineterminator="\n")
+        writer.writerow(header)
+        for depth in (1, 5, 10, 20):
+            target = os.path.join(base, "depth", str(depth), *[f"d{i}" for i in range(1, depth + 1)], "target.txt")
+            measure(writer, "inheritance_depth_access", depth, warmup,
+                    lambda path=target: open_read(path))
+
 with open(output, "a", newline="", encoding="utf-8") as fp:
-    writer = csv.writer(fp)
+    writer = csv.writer(fp, lineterminator="\n")
     if new_file:
-        writer.writerow(["category", "level", "iteration", "start_monotonic_ns", "end_monotonic_ns", "duration_ns", "status", "detail"])
+        writer.writerow(header)
 
-    def measure(category, level, action):
-        for iteration in range(1, runs + 1):
-            start = time.monotonic_ns()
-            status, detail = "ok", ""
-            try:
-                action()
-            except Exception as exc:
-                status, detail = "error", f"{type(exc).__name__}: {exc}"
-            end = time.monotonic_ns()
-            writer.writerow([category, level, iteration, start, end, end - start, status, detail])
-
-    for count in (1, 10, 50, 100):
-        target = os.path.join(base, "policy_count", str(count), "target.txt")
-        def open_read(path=target):
-            fd = os.open(path, os.O_RDONLY)
-            try:
-                os.read(fd, 1)
-            finally:
-                os.close(fd)
-        measure("policy_count_access", count, open_read)
+    if not only_inheritance:
+        for count in (1, 10, 50, 100):
+            target = os.path.join(base, "policy_count", str(count), "target.txt")
+            measure(writer, "policy_count_access", count, runs,
+                    lambda path=target: open_read(path))
 
     for depth in (1, 5, 10, 20):
         target = os.path.join(base, "depth", str(depth), *[f"d{i}" for i in range(1, depth + 1)], "target.txt")
-        def open_read(path=target):
-            fd = os.open(path, os.O_RDONLY)
-            try:
-                os.read(fd, 1)
-            finally:
-                os.close(fd)
-        measure("inheritance_depth_access", depth, open_read)
+        measure(writer, "inheritance_depth_access", depth, runs,
+                lambda path=target: open_read(path))
 
-    for count in (100, 1000, 10000):
-        listing = os.path.join(base, f"listing_{count}")
-        measure("directory_listing", count, lambda path=listing: os.listdir(path))
+    if not only_inheritance:
+        for count in (100, 1000, 10000):
+            listing = os.path.join(base, f"listing_{count}")
+            measure(writer, "directory_listing", count, runs,
+                    lambda path=listing: os.listdir(path))
+PY
+}
+
+write_inheritance_report() {
+    log '상속 깊이 원시 CSV에서 단일 실행 통계를 생성합니다.'
+    python3 - "$OUT_DIR" "$POLICY_CACHE" "$RUNS" "$WARMUP" <<'PY'
+import csv
+import math
+import os
+import statistics
+import sys
+from collections import defaultdict
+
+out_dir, mode, expected_runs, warmup = sys.argv[1:]
+expected_runs, warmup = int(expected_runs), int(warmup)
+raw_path = os.path.join(out_dir, "raw", "scalability.csv")
+groups, failures = defaultdict(list), defaultdict(int)
+with open(raw_path, newline="", encoding="utf-8") as fp:
+    for row in csv.DictReader(fp):
+        if row["category"] != "inheritance_depth_access":
+            continue
+        depth = int(row["level"])
+        if row["status"] == "ok" and int(row["duration_ns"]) > 0:
+            groups[depth].append(int(row["duration_ns"]) / 1_000_000)
+        else:
+            failures[depth] += 1
+
+def percentile(values, fraction):
+    ordered = sorted(values)
+    index = (len(ordered) - 1) * fraction
+    low, high = math.floor(index), math.ceil(index)
+    return ordered[low] + (ordered[high] - ordered[low]) * (index - low)
+
+fields = ["depth", "mode", "n", "failures", "median_ms", "p95_ms", "p99_ms", "mean_ms", "min_ms", "max_ms", "stdev_ms"]
+rows = []
+for depth in (1, 5, 10, 20):
+    values = groups[depth]
+    rows.append({
+        "depth": depth, "mode": f"cache-{mode}", "n": len(values),
+        "failures": failures[depth], "median_ms": statistics.median(values),
+        "p95_ms": percentile(values, .95), "p99_ms": percentile(values, .99),
+        "mean_ms": statistics.fmean(values), "min_ms": min(values),
+        "max_ms": max(values), "stdev_ms": statistics.pstdev(values),
+    })
+with open(os.path.join(out_dir, "summary.csv"), "w", newline="", encoding="utf-8") as fp:
+    writer = csv.DictWriter(fp, fieldnames=fields, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+with open(os.path.join(out_dir, "summary.md"), "w", encoding="utf-8") as fp:
+    fp.write("# Inheritance depth cache benchmark\n\n")
+    fp.write(f"Mode: cache-{mode}; official repetitions per depth: {expected_runs}; excluded warmups per depth: {warmup}.\n\n")
+    fp.write("Percentiles use linear interpolation at `(n - 1) * p`; standard deviation is population standard deviation.\n\n")
+    fp.write("| depth | mode | n | failures | median ms | p95 ms | p99 ms | mean ms | min ms | max ms | stdev ms |\n")
+    fp.write("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+    for row in rows:
+        fp.write(f"| {row['depth']} | {row['mode']} | {row['n']} | {row['failures']} | {row['median_ms']:.3f} | {row['p95_ms']:.3f} | {row['p99_ms']:.3f} | {row['mean_ms']:.3f} | {row['min_ms']:.3f} | {row['max_ms']:.3f} | {row['stdev_ms']:.3f} |\n")
+summary_path = os.path.join(out_dir, "summary.md")
+with open(summary_path, encoding="utf-8") as source:
+    summary = source.read()
+with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as fp:
+    fp.write(summary)
+with open(os.path.join(out_dir, "README.md"), "w", encoding="utf-8") as fp:
+    fp.write("# CAAFS inherited-policy cache benchmark run\n\n")
+    fp.write(f"Mode: cache-{mode}; official repetitions per depth: {expected_runs}; excluded warmups per depth: {warmup}.\n\n")
+    fp.write("- `report.md` / `summary.md`: statistics for this run\n")
+    fp.write("- `summary.csv`: machine-readable statistics\n")
+    fp.write("- `raw/scalability.csv`: official raw samples\n")
+    fp.write("- `raw/warmup_scalability.csv`: excluded warm-up samples\n")
+    fp.write("- `environment.txt`: execution environment and options\n")
+    fp.write("- `execution.log` / `fuse_daemon.log`: diagnostics when present\n")
 PY
 }
 
@@ -770,7 +951,7 @@ for (category, level), values in sorted(scale_groups.items()):
 summary_csv = os.path.join(out_dir, "summary.csv")
 fields = ["section", "series", "metric", "level", "unit", "n", "mean", "median", "min", "max", "p95", "p99", "overhead_pct_median"]
 with open(summary_csv, "w", newline="", encoding="utf-8") as fp:
-    writer = csv.DictWriter(fp, fieldnames=fields)
+    writer = csv.DictWriter(fp, fieldnames=fields, lineterminator="\n")
     writer.writeheader()
     writer.writerows(summary_rows)
 
@@ -909,12 +1090,41 @@ IPC_CREATED=1
 
 mkdir -p "$BACKING_ROOT" "$BACKING_DIR"
 prepare_fixture
+printf 'COMMITTED:performance-%s\n' "$RUN_ID" >"$POLICY_GENERATION_FILE"
 
 log "FUSE daemon 기동: $MOUNT_DIR"
 (
+    # 비대화형 background job의 signal disposition을 기본값으로 복원한다.
+    # 그래야 cleanup의 SIGTERM이 fuse_main 정상 종료와 destroy hook을 실행한다.
+    trap - INT TERM
     cd "$OUT_DIR"
-    exec env CAAFS_LOG_FILE="$OUT_DIR/fuse_daemon.log" \
-        "$REPO_ROOT/caafs_daemon" "$MOUNT_DIR" -f -s
+    if [ "$POLICY_CACHE_PROFILE" -eq 1 ]; then
+        if [ -n "$PROFILE_PTRACE_WRAPPER" ]; then
+            exec env -u CAAFS_POLICY_TRACE -u CAAFS_READDIR_PROFILE \
+                -u CAAFS_POLICY_CACHE_PROFILE -u CAAFS_POLICY_CACHE \
+                CAAFS_POLICY_CACHE="$POLICY_CACHE_VALUE" \
+                CAAFS_POLICY_CACHE_PROFILE=1 \
+                CAAFS_POLICY_GENERATION_FILE="$POLICY_GENERATION_FILE" \
+                CAAFS_LOG_FILE="$OUT_DIR/fuse_daemon.log" \
+                "$PROFILE_PTRACE_WRAPPER" "$REPO_ROOT/caafs_daemon" "$MOUNT_DIR" -f -s
+        else
+            exec env -u CAAFS_POLICY_TRACE -u CAAFS_READDIR_PROFILE \
+                -u CAAFS_POLICY_CACHE_PROFILE -u CAAFS_POLICY_CACHE \
+                CAAFS_POLICY_CACHE="$POLICY_CACHE_VALUE" \
+                CAAFS_POLICY_CACHE_PROFILE=1 \
+                CAAFS_POLICY_GENERATION_FILE="$POLICY_GENERATION_FILE" \
+                CAAFS_LOG_FILE="$OUT_DIR/fuse_daemon.log" \
+                "$REPO_ROOT/caafs_daemon" "$MOUNT_DIR" -f -s
+        fi
+    else
+        # 공식 시간 결과에는 상세 정책/캐시 계측 비용을 섞지 않는다.
+        exec env -u CAAFS_POLICY_TRACE -u CAAFS_READDIR_PROFILE \
+            -u CAAFS_POLICY_CACHE_PROFILE -u CAAFS_POLICY_CACHE \
+            CAAFS_POLICY_CACHE="$POLICY_CACHE_VALUE" \
+            CAAFS_POLICY_GENERATION_FILE="$POLICY_GENERATION_FILE" \
+            CAAFS_LOG_FILE="$OUT_DIR/fuse_daemon.log" \
+            "$REPO_ROOT/caafs_daemon" "$MOUNT_DIR" -f -s
+    fi
 ) >>"$EXEC_LOG" 2>&1 &
 DAEMON_PID=$!
 
@@ -929,18 +1139,37 @@ fi
 
 [ -d "$VIEW_DIR" ] || { printf 'FUSE view에 작업 디렉터리가 보이지 않습니다: %s\n' "$VIEW_DIR" >&2; exit 4; }
 
-# 새 실행의 fixture에는 정책이 없으므로 별도의 전체 xattr 제거가 필요 없다.
-# 1) 일반 파일시스템, 2) FUSE 정책 없음, 3) FUSE 정책 있음
-measure_filesystem plain "$BACKING_DIR"
-measure_filesystem fuse_no_policy "$VIEW_DIR"
-log '정책 모드 대상에 불일치 정책을 적용합니다.'
-apply_workload_policy
-measure_filesystem fuse_policy "$VIEW_DIR"
+log "daemon 환경 확인 (PID=$DAEMON_PID)"
+tr '\0' '\n' < "/proc/$DAEMON_PID/environ" \
+    | grep -E '^CAAFS_(POLICY_CACHE|POLICY_CACHE_PROFILE|POLICY_TRACE|READDIR_PROFILE)=' \
+    | sort || true
 
-measure_context_to_block
-prepare_scalability_fixtures
-measure_scalability
-write_reports
+if [ "$ONLY_INHERITANCE_DEPTH" -eq 1 ]; then
+    prepare_scalability_fixtures
+    measure_scalability
+    write_inheritance_report
+    if [ -n "$PROFILE_PTRACE_WRAPPER" ]; then
+        need_cmd gdb
+        gdb --batch --quiet \
+            -ex "attach $DAEMON_PID" \
+            -ex 'printf "[POLICY_CACHE_PROFILE_ATTACH] node_hits=%lu node_misses=%lu route_hits=%lu route_misses=%lu invalidations=%lu evictions=%lu xattr_size=%lu xattr_read=%lu parsed_lines=%lu memory_limit=4194304 node_limit=512 route_limit=256\\n", (unsigned long)policy_cache_counters.node_hits, (unsigned long)policy_cache_counters.node_misses, (unsigned long)policy_cache_counters.route_hits, (unsigned long)policy_cache_counters.route_misses, (unsigned long)policy_cache_counters.invalidations, (unsigned long)policy_cache_counters.evictions, (unsigned long)policy_cache_counters.xattr_size_lookups, (unsigned long)policy_cache_counters.xattr_value_reads, (unsigned long)policy_cache_counters.parsed_lines' \
+            -ex detach \
+            -ex quit \
+            "$REPO_ROOT/caafs_daemon" > "$OUT_DIR/profile-counters.log" 2>&1
+    fi
+else
+    # 새 실행의 fixture에는 정책이 없으므로 별도의 전체 xattr 제거가 필요 없다.
+    # 1) 일반 파일시스템, 2) FUSE 정책 없음, 3) FUSE 정책 있음
+    measure_filesystem plain "$BACKING_DIR"
+    measure_filesystem fuse_no_policy "$VIEW_DIR"
+    log '정책 모드 대상에 불일치 정책을 적용합니다.'
+    apply_workload_policy
+    measure_filesystem fuse_policy "$VIEW_DIR"
+    measure_context_to_block
+    prepare_scalability_fixtures
+    measure_scalability
+    write_reports
+fi
 
 log '측정 완료'
 printf '\n결과를 확인하세요:\n  %s\n  %s\n' "$OUT_DIR/README.md" "$OUT_DIR/report.md"

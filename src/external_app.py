@@ -11,6 +11,17 @@ from urllib import request as urllib_request
 from urllib.error import URLError
 from datetime import datetime
 
+try:
+    from src.policy_generation import (
+        begin_policy_cache_update,
+        finish_policy_cache_update,
+    )
+except ModuleNotFoundError:
+    from policy_generation import (  # type: ignore[no-redef]
+        begin_policy_cache_update,
+        finish_policy_cache_update,
+    )
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HEADER_FILE_PATH = os.path.join(BASE_DIR, "..", "include", "caafs_socket.h")
 MOUNT_POINT = os.environ.get("CAAFS_DATA_ROOT", "/tmp/fuse_root")
@@ -31,6 +42,22 @@ def get_socket_path_from_header(header_path, define_macro):
 
 EXT_SOCK_PATH = get_socket_path_from_header(HEADER_FILE_PATH, "EXT_SOCK_PATH")
 msg_queue = queue.Queue()
+POLICY_WRITE_LOCK = threading.Lock()
+
+
+def restore_policy_xattr(file_path, policy_xattr):
+    """Restore a policy xattr without allowing persistent stale cache reuse."""
+    with POLICY_WRITE_LOCK:
+        token = begin_policy_cache_update()
+        try:
+            os.setxattr(file_path, "user.cafs.policy", policy_xattr)
+        except OSError:
+            try:
+                finish_policy_cache_update(token, committed=False)
+            except OSError:
+                pass
+            raise
+        finish_policy_cache_update(token, committed=True)
 
 
 def load_tkinter():
@@ -488,11 +515,7 @@ def save_and_close_libreoffice_document(file_path):
                 # LibreOffice 저장 후 정책 xattr 복구
                 if policy_xattr is not None:
                     try:
-                        os.setxattr(
-                            file_path,
-                            "user.cafs.policy",
-                            policy_xattr
-                        )
+                        restore_policy_xattr(file_path, policy_xattr)
 
                         print(
                             f"[auto_save] policy restored: {file_path}"

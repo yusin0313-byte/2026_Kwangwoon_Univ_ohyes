@@ -325,18 +325,18 @@ class PriorityPreviewTests(unittest.TestCase):
 
     def test_time_matches_reads_minutes(self):
         # 분을 적으면 그 분부터·그 분까지
-        self.assertFalse(api_server._time_matches("9:30", "10:30", 9 * 60 + 29))
-        self.assertTrue(api_server._time_matches("9:30", "10:30", 9 * 60 + 30))
-        self.assertTrue(api_server._time_matches("9:30", "10:30", 10 * 60 + 30))
-        self.assertFalse(api_server._time_matches("9:30", "10:30", 10 * 60 + 31))
+        self.assertFalse(api_server._time_matches("09:30", "10:30", 9 * 60 + 29))
+        self.assertTrue(api_server._time_matches("09:30", "10:30", 9 * 60 + 30))
+        self.assertTrue(api_server._time_matches("09:30", "10:30", 10 * 60 + 30))
+        self.assertFalse(api_server._time_matches("09:30", "10:30", 10 * 60 + 31))
 
-        # 분을 안 적으면 00분 — 끝이 18 이면 18:00 까지다
-        self.assertTrue(api_server._time_matches("9", "18", 18 * 60))
-        self.assertFalse(api_server._time_matches("9", "18", 18 * 60 + 1))
+        # legacy 정수 시각의 끝은 해당 시각의 59분까지다.
+        self.assertTrue(api_server._time_matches("9", "18", 18 * 60 + 59))
+        self.assertFalse(api_server._time_matches("9", "18", 19 * 60))
 
         # 밤을 넘기는 구간도 분 단위
-        self.assertTrue(api_server._time_matches("22:30", "6:15", 6 * 60 + 15))
-        self.assertFalse(api_server._time_matches("22:30", "6:15", 22 * 60 + 29))
+        self.assertTrue(api_server._time_matches("22:30", "06:00", 6 * 60))
+        self.assertFalse(api_server._time_matches("22:30", "06:00", 22 * 60 + 29))
 
         # 범위를 벗어난 값은 조건으로 치지 않는다
         self.assertFalse(api_server._time_matches("9:70", "10:00", 9 * 60 + 30))
@@ -906,6 +906,47 @@ class PolicyApiRouteTests(unittest.TestCase):
         self.assertEqual("deny", child["effective_action"])
         self.assertTrue(child["effective_hide"])
         self.assertEqual(str(logical_folder / "report.txt"), child["target_file"])
+        self.assertEqual(str(logical_folder), child["applied_policy_source"])
+        self.assertEqual(1, child["inheritance_depth"])
+        self.assertFalse(child["direct_policy_present"])
+
+    def test_get_policies_skips_mismatched_near_ancestor_for_effective_source(self):
+        with tempfile.TemporaryDirectory() as parent:
+            browser_root = Path(parent) / "mount"
+            backing_root = Path(parent) / "backing"
+            logical_folder = browser_root / "upper" / "near"
+            storage_upper = backing_root / "upper"
+            storage_folder = storage_upper / "near"
+            browser_root.mkdir()
+            storage_folder.mkdir(parents=True)
+            storage_child = storage_folder / "report.txt"
+            storage_child.touch()
+
+            def fake_getxattr(path, _key):
+                if Path(path) == storage_folder:
+                    return b"near|X|X|OTHER-WIFI|X|show"
+                if Path(path) == storage_upper:
+                    return b"upper|X|X|deny"
+                raise OSError(61, "No data available")
+
+            with mock.patch.dict(os.environ, {
+                    api_server.FILE_BROWSER_ROOT_ENV: str(browser_root),
+                    api_server.POLICY_BACKING_ROOT_ENV: str(backing_root),
+                }), mock.patch.object(
+                    api_server.os, "getxattr", side_effect=fake_getxattr, create=True
+                ), mock.patch.object(
+                    api_server, "get_current_context", return_value=dict(EMPTY_CONTEXT)
+                ):
+                response = self.client.get(f"/api/policies?path={logical_folder}")
+
+        self.assertEqual(200, response.status_code)
+        child = next(
+            row for row in response.get_json()["policies"]
+            if row["file_name"] == "report.txt"
+        )
+        self.assertEqual(str(browser_root / "upper"), child["applied_policy_source"])
+        self.assertEqual(2, child["inheritance_depth"])
+        self.assertEqual("deny", child["effective_action"])
 
     def test_post_policy_writes_xattr_to_backing_path(self):
         with tempfile.TemporaryDirectory() as parent:

@@ -1,0 +1,179 @@
+make -C tests/c test
+make[1]: Entering directory '/var/tmp/caafs-policy-cache-perf-WOr9OnjL/repo/tests/c'
+cc -Wall -Wextra -Werror -std=gnu11 -g -I../../include -pthread -I/usr/include/libmount -I/usr/include/blkid -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include -o test_fuse_policy test_fuse_policy.c ../../src/policy_eval.c
+cc -Wall -Wextra -Werror -std=gnu11 -g -I../../include -pthread -I/usr/include/libmount -I/usr/include/blkid -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include -Wno-unused-parameter -D_GNU_SOURCE -pthread -I/usr/include/libmount -I/usr/include/blkid -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include -I/usr/include/fuse3 \
+	-o test_fuse_integration test_fuse_integration.c ../../src/policy_eval.c \
+	-lgio-2.0 -lgobject-2.0 -lglib-2.0 -lfuse3 -lpthread -lpthread -lrt
+cc -Wall -Wextra -Werror -std=gnu11 -g -I../../include -pthread -I/usr/include/libmount -I/usr/include/blkid -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include -Wno-unused-parameter -D_GNU_SOURCE -pthread -I/usr/include/libmount -I/usr/include/blkid -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include -I/usr/include/fuse3 \
+	-o test_policy_edge test_policy_edge.c ../../src/policy_eval.c \
+	-lgio-2.0 -lgobject-2.0 -lglib-2.0 -lfuse3 -lpthread -lpthread -lrt
+cc -Wall -Wextra -Werror -std=gnu11 -g -I../../include -pthread -I/usr/include/libmount -I/usr/include/blkid -I/usr/include/glib-2.0 -I/usr/lib/x86_64-linux-gnu/glib-2.0/include -o test_detectors test_detectors.c
+./test_fuse_policy
+PASS: FUSE policy evaluation tests
+./test_fuse_integration
+PASS: FUSE inheritance and callback tests
+./test_policy_edge
+정책 파서·판정 경계값 검사
+============================================================
+
+D9 — 빈 필드로 파싱이 밀린다 (F-10)
+------------------------------------------------------------
+  [o] D9-0     빈 필드 없는 9필드 정책  → DENY
+  [KNOWN-FAIL] D9-1     wifi 필드가 비어 있다  r|X|X||X|X|X|X|deny
+            지금: ALLOW(0)   고쳐지면: DENY(2)
+  [o] D9-2     wifi·bt 둘 다 비면 우연히 맞는다  r|X|X|||X|X|X|deny  → DENY
+  [KNOWN-FAIL] D9-3     10필드에서 하나 비면 action·device 가 밀린다
+            지금: ALLOW(0)   고쳐지면: READ_ONLY(3)
+
+D11 — 미지원 필드 수(5필드)가 조용히 격하된다
+------------------------------------------------------------
+  [o] D11-0    4필드 legacy  → DENY
+  [o] D11-0b   10필드 정식 포맷 + hide  → DENY_HIDE
+  [KNOWN-FAIL] D11-1    5필드  r|9|18|deny|true  (hide 상실)
+            지금: DENY(2)   고쳐지면: DENY_HIDE(4)
+  [KNOWN-FAIL] D11-2    5필드  r|9|18|X|deny  (조건이 action 자리로)
+            지금: ALLOW(0)   고쳐지면: DENY(2)
+  [o] D11-3    11번째 유효 요일 필드를 적용한다  → DENY_HIDE
+  [o] D11-4    11번째 잘못된 요일 필드는 매칭하지 않는다  → ALLOW
+
+F-12 — 끝이 열린 시간 범위
+------------------------------------------------------------
+  [o] F12-0    양쪽 X 는 무제약  → DENY
+  [KNOWN-FAIL] F12-1    시작만 지정  r|9|X|deny  (9시 이후 계속)
+            지금: ALLOW(0)   고쳐지면: DENY(2)
+
+E6 — 시간 조회 실패 시 fail-open (F-9)
+------------------------------------------------------------
+  [o] E6-1     시간 무제약 정책은 시각=-1 이어도 판정된다  → DENY
+  [o] E6-2     시간 조건이 있으면 시각=-1 은 불일치  → ALLOW
+  [-] E6-3     localtime() 실패 시 노드 정책 전체 무시 — SKIP: localtime() 실패를 강제할 수 없다. fuse_passthrough.c:480 코드 검토로만 확인
+
+D10 — 정책이 4096B 를 넘으면 (F-2, fail-open)
+------------------------------------------------------------
+  [o] D10-0    3000B 정책의 마지막 줄이 살아 있다  → DENY
+  [-] D10-1    6000B 정책이면 전부 무시된다 — SKIP: 파일시스템이 큰 xattr 을 거부한다. 이 환경에서는 결함에 도달할 수 없다
+            (errno=28 No space left on device — ext4 는 보통 xattr 하나가 한 블록을 못 넘는다)
+  [KNOWN-FAIL] D10-2    한 줄이 4096B 를 넘으면 action 이 잘린다
+            지금: ALLOW(0)   고쳐지면: DENY(2)
+
+============================================================
+PASS 10 / KNOWN-FAIL 6 / FIXED 0 / SKIP 2 / FAIL 0
+
+PASS: policy edge-case tests (KNOWN-FAIL 은 종료 코드에 영향 없음)
+./test_detectors
+PASS: detector pure-logic tests
+make[1]: Leaving directory '/var/tmp/caafs-policy-cache-perf-WOr9OnjL/repo/tests/c'
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+test_auto_close_is_not_a_standalone_action (test_api_server.AutoClosePolicyTests) ... ok
+test_auto_run_serializes_auto_close_as_eighth_field (test_api_server.AutoClosePolicyTests) ... ok
+test_context_condition_normalizes_only_valid_csv_forms (test_api_server.AutoClosePolicyTests) ... ok
+test_deny_serializes_hide_as_eighth_field (test_api_server.AutoClosePolicyTests) ... ok
+test_hide_is_not_a_standalone_action (test_api_server.AutoClosePolicyTests) ... ok
+test_legacy_hide_reads_as_deny_with_hide (test_api_server.AutoClosePolicyTests) ... ok
+test_malformed_context_field_is_rejected_when_parsing_stored_policy (test_api_server.AutoClosePolicyTests) ... ok
+test_negated_context_fields_are_rejected (test_api_server.AutoClosePolicyTests) ... ok
+test_negated_weekdays_are_rejected (test_api_server.AutoClosePolicyTests) ... ok
+test_no_option_action_can_use_weekdays_as_tenth_field (test_api_server.AutoClosePolicyTests) ... ok
+test_seven_field_policy_remains_compatible (test_api_server.AutoClosePolicyTests) ... ok
+test_ten_field_policy_reads_network_and_device (test_api_server.AutoClosePolicyTests) ... ok
+test_weekday_csv_parser_accepts_only_complete_csv_items (test_api_server.AutoClosePolicyTests) ... ok
+test_weekdays_follow_option_without_changing_legacy_ten_fields (test_api_server.AutoClosePolicyTests) ... ok
+test_whole_policy_mode_is_final_field_and_legacy_defaults_to_match (test_api_server.AutoClosePolicyTests) ... ok
+test_delete_policy_missing_target_file_returns_400 (test_api_server.PolicyApiRouteTests) ... ok
+test_delete_policy_nonexistent_target_returns_400 (test_api_server.PolicyApiRouteTests) ... ok
+test_delete_policy_removes_matching_rule_only (test_api_server.PolicyApiRouteTests) ... ok
+test_get_context_returns_error_when_shared_memory_unavailable (test_api_server.PolicyApiRouteTests) ... ok
+test_get_files_nonexistent_path_returns_404 (test_api_server.PolicyApiRouteTests) ... ok
+test_get_files_reads_backing_root_but_returns_logical_paths (test_api_server.PolicyApiRouteTests) ... ok
+test_get_files_rejects_path_outside_root (test_api_server.PolicyApiRouteTests) ... ok
+test_get_policies_includes_folders_with_target_type_and_effective_now (test_api_server.PolicyApiRouteTests) ... ok
+test_get_policies_lists_policyless_child_as_inherited_from_hidden_root (test_api_server.PolicyApiRouteTests) ... ok
+test_get_policies_missing_path_returns_400 (test_api_server.PolicyApiRouteTests) ... ok
+test_get_policies_skips_mismatched_near_ancestor_for_effective_source (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_accepts_folder_target (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_duplicate_rule_id_returns_409 (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_invalid_action_returns_400 (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_missing_fields_returns_400 (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_missing_target_returns_400 (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_rejects_mixed_or_empty_negative_condition (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_rejects_negated_context_and_weekday_conditions (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_rejects_non_half_hour_new_times (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_rejects_unconditional_whole_policy_mismatch (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_target_outside_root_returns_400 (test_api_server.PolicyApiRouteTests) ... ok
+test_post_policy_writes_xattr_to_backing_path (test_api_server.PolicyApiRouteTests) ... ok
+test_auto_run_never_competes_for_effective_now (test_api_server.PriorityPreviewTests) ... ok
+test_condition_values_treats_x_and_empty_as_wildcard (test_api_server.PriorityPreviewTests) ... ok
+test_connected_bt_is_separate_from_scanned_bt (test_api_server.PriorityPreviewTests) ... ok
+test_converted_legacy_end_matches_its_displayed_half_hour_boundary (test_api_server.PriorityPreviewTests) ... ok
+test_different_targets_are_resolved_independently (test_api_server.PriorityPreviewTests) ... ok
+test_invalid_stored_time_does_not_match_preview (test_api_server.PriorityPreviewTests) ... ok
+test_legacy_hour_end_remains_valid_through_1859 (test_api_server.PriorityPreviewTests) ... ok
+test_malformed_stored_context_condition_is_a_non_match (test_api_server.PriorityPreviewTests) ... ok
+test_malformed_stored_weekday_csv_is_a_preview_non_match (test_api_server.PriorityPreviewTests) ... ok
+test_minute_schedule_and_weekdays_handle_overnight_start_day (test_api_server.PriorityPreviewTests) ... ok
+test_new_time_format_accepts_only_half_hour_slots (test_api_server.PriorityPreviewTests) ... ok
+test_non_matching_context_never_becomes_effective (test_api_server.PriorityPreviewTests) ... ok
+test_parse_error_rows_are_excluded_from_the_preview (test_api_server.PriorityPreviewTests) ... ok
+test_policy_matches_now_checks_every_dimension (test_api_server.PriorityPreviewTests) ... ok
+test_show_outranks_deny_on_the_same_target (test_api_server.PriorityPreviewTests) ... ok
+test_time_matches_handles_overnight_ranges (test_api_server.PriorityPreviewTests) ... ok
+test_time_matches_reads_minutes (test_api_server.PriorityPreviewTests) ... ok
+test_whole_policy_mismatch_inverts_the_complete_and_result (test_api_server.PriorityPreviewTests) ... ok
+test_different_target_duplicate_is_rejected_recursively (test_api_server.RuleIdUniquenessTests) ... ok
+test_directory_rule_id_conflict_is_detected (test_api_server.RuleIdUniquenessTests) ... ok
+test_same_target_update_keeps_existing_id (test_api_server.RuleIdUniquenessTests) ... ok
+test_target_outside_policy_root_is_rejected (test_api_server.RuleIdUniquenessTests) ... ok
+test_browser_path_maps_to_separate_policy_backing_root (test_api_server.ServerFileBrowserTests) ... ok
+test_configured_root_is_used (test_api_server.ServerFileBrowserTests) ... ok
+test_directory_entry_exposes_absolute_path_for_selection (test_api_server.ServerFileBrowserTests) ... ok
+test_path_outside_browser_root_is_rejected (test_api_server.ServerFileBrowserTests) ... ok
+test_close_kills_process_if_terminate_times_out (test_external_app.AutoCloseWindowTests) ... ok
+test_close_never_uses_pkill (test_external_app.AutoCloseWindowTests) ... ok
+test_close_reports_failure_when_window_survives (test_external_app.AutoCloseWindowTests) ... ok
+test_close_researches_window_by_file_name (test_external_app.AutoCloseWindowTests) ... ok
+test_find_windows_for_file_skips_splash (test_external_app.AutoCloseWindowTests) ... ok
+test_open_session_does_not_track_windows (test_external_app.AutoCloseWindowTests) ... ok
+test_open_session_skips_window_lookup_when_not_tracking (test_external_app.AutoCloseWindowTests) ... ok
+test_all_configured_dimensions_must_match (test_external_app.ContextMatchingTests) ... ok
+test_invalid_stored_times_never_become_unrestricted_auto_run (test_external_app.ContextMatchingTests) ... ok
+test_minute_and_weekday_schedule_matches_fuse_semantics (test_external_app.ContextMatchingTests) ... ok
+test_parser_preserves_option_and_reads_weekdays (test_external_app.ContextMatchingTests) ... ok
+test_parser_reads_whole_policy_mode_and_rejects_empty_mismatch_registry (test_external_app.ContextMatchingTests) ... ok
+test_whole_policy_mismatch_inverts_all_configured_dimensions (test_external_app.ContextMatchingTests) ... ok
+test_x_means_no_condition (test_external_app.ContextMatchingTests) ... ok
+test_auto_close_is_an_option_on_auto_run_policy (test_external_app.ContextRegistryRefreshTests) ... ok
+test_context_condition_parser_rejects_empty_or_mixed_csv_items (test_external_app.ContextRegistryRefreshTests) ... ok
+test_latest_policy_format_registers_all_context_dimensions (test_external_app.ContextRegistryRefreshTests) ... ok
+test_malformed_context_condition_does_not_register_auto_run_policy (test_external_app.ContextRegistryRefreshTests) ... ok
+test_malformed_weekday_csv_does_not_register_auto_run_policy (test_external_app.ContextRegistryRefreshTests) ... ok
+test_negated_context_conditions_do_not_register_auto_run (test_external_app.ContextRegistryRefreshTests) ... ok
+test_refresh_discovers_file_created_after_initial_scan (test_external_app.ContextRegistryRefreshTests) ... ok
+test_refresh_discovers_folder_level_auto_run_policy (test_external_app.ContextRegistryRefreshTests) ... ok
+test_returns_none_on_invalid_json (test_external_app.FetchContextTests) ... ok
+test_returns_none_on_timeout (test_external_app.FetchContextTests) ... ok
+test_returns_none_on_url_error (test_external_app.FetchContextTests) ... ok
+test_returns_parsed_json_on_success (test_external_app.FetchContextTests) ... ok
+test_missing_tkinter_only_blocks_gui_startup (test_external_app.OptionalTkinterTests) ... ok
+test_restore_policy_xattr_aborts_generation_after_write_failure (test_external_app.PolicyGenerationTests) ... ok
+test_restore_policy_xattr_commits_generation_after_write (test_external_app.PolicyGenerationTests) ... ok
+test_begin_and_finish_publish_distinct_atomic_states (test_policy_generation.PolicyGenerationPublicationTests) ... ok
+test_linux_writer_lock_is_released_when_commit_publication_fails (test_policy_generation.PolicyGenerationPublicationTests) ... ok
+
+----------------------------------------------------------------------
+Ran 94 tests in 0.724s
+
+OK
+[auto_close] 창을 찾지 못했다 (이미 닫혔거나 제목이 다르다): /tmp/report.pdf
+[auto_close] 창을 찾지 못했다 (이미 닫혔거나 제목이 다르다): /tmp/report.pdf
+[auto_close] closed 1 window(s): /tmp/report.pdf
+
+[*] 시스템 부팅: '/tmp/tmpsvais9bd' 하위 폴더 전수 스캔 시작...
+[*] 초기화 완료: 총 0개의 자동 실행(auto_run) 대기 중
+
+
+[*] 시스템 부팅: '/tmp/tmp9o4p7zgs' 하위 폴더 전수 스캔 시작...
+[*] 초기화 완료: 총 1개의 자동 실행(auto_run) 대기 중
+
+[context unavailable] Expecting value: line 1 column 1 (char 0)
+[context unavailable]
+[context unavailable] <urlopen error api unreachable>

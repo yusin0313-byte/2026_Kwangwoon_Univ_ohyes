@@ -107,32 +107,34 @@ fi
 if qa_should_run 5; then
 qa_case "5. 분 단위 — 같은 시(hour) 안이어도 분이 다르면 안 걸린다"
 
-    # 시 단위 판정이었다면 'H:00|H:00' 은 그냥 'H|H' 로 읽혀 지금도 걸렸을 것이다.
-    # 분까지 보기 때문에 0분이 아닌 지금은 통과해야 한다.
-    CURRENT_MIN="$(date +%-M)"
+    # 새 정책 시간은 UI/API와 동일하게 HH:MM의 :00/:30 슬롯만 허용한다.
+    # 현재 분과 반대쪽 30분 슬롯은 허용, 현재를 포함하는 슬롯은 차단한다.
+    read -r CURRENT_HOUR CURRENT_MIN < <(date '+%-H %-M')
+    NEXT_HOUR="$(wrap_hour $((CURRENT_HOUR + 1)))"
+    printf -v HOUR_PAD '%02d' "$CURRENT_HOUR"
+    printf -v NEXT_HOUR_PAD '%02d' "$NEXT_HOUR"
 
-    if [ "$CURRENT_MIN" -eq 0 ]; then
-        qa_info "지금이 정각(0분)이라 '분이 달라서 안 걸린다'를 만들 수 없어 건너뜀"
+    if [ "$CURRENT_MIN" -lt 30 ]; then
+        OUT_START="${HOUR_PAD}:30"
+        OUT_END="${HOUR_PAD}:30"
+        IN_START="${HOUR_PAD}:00"
+        IN_END="${HOUR_PAD}:30"
     else
-        qa_mkfile "minute_out.txt" "hello"
-        qa_set_policy "minute_out.txt" \
-            "r_min_out|${CURRENT_HOUR}:00|${CURRENT_HOUR}:00|X|X|X|X|X|deny|false"
-        qa_info "정책 r_min_out|${CURRENT_HOUR}:00|${CURRENT_HOUR}:00|...|deny (지금은 ${CURRENT_MIN}분)"
-
-        qa_assert_readable "minute_out.txt" "hello"
+        OUT_START="${HOUR_PAD}:00"
+        OUT_END="${HOUR_PAD}:00"
+        IN_START="${HOUR_PAD}:30"
+        IN_END="${NEXT_HOUR_PAD}:00"
     fi
 
-    # 지금 분부터 그 시각 끝까지 → 차단. 59분에는 시가 넘어갈 수 있어 건너뛴다.
-    if [ "$CURRENT_MIN" -ge 58 ]; then
-        qa_info "지금이 ${CURRENT_MIN}분이라 시가 넘어갈 수 있어 '범위 안' 검사를 건너뜀"
-    else
-        qa_mkfile "minute_in.txt" "hello"
-        qa_set_policy "minute_in.txt" \
-            "r_min_in|${CURRENT_HOUR}:${CURRENT_MIN}|${CURRENT_HOUR}:59|X|X|X|X|X|deny|false"
-        qa_info "정책 r_min_in|${CURRENT_HOUR}:${CURRENT_MIN}|${CURRENT_HOUR}:59|...|deny"
+    qa_mkfile "minute_out.txt" "hello"
+    qa_set_policy "minute_out.txt" "r_min_out|${OUT_START}|${OUT_END}|X|X|X|X|X|deny|false"
+    qa_info "정책 r_min_out|${OUT_START}|${OUT_END}|...|deny (지금은 ${HOUR_PAD}:${CURRENT_MIN})"
+    qa_assert_readable "minute_out.txt" "hello"
 
-        qa_assert_denied "minute_in.txt"
-    fi
+    qa_mkfile "minute_in.txt" "hello"
+    qa_set_policy "minute_in.txt" "r_min_in|${IN_START}|${IN_END}|X|X|X|X|X|deny|false"
+    qa_info "정책 r_min_in|${IN_START}|${IN_END}|...|deny"
+    qa_assert_denied "minute_in.txt"
 fi
 
 qa_report

@@ -47,8 +47,13 @@ import {
   POLICY_MODE_MATCH,
   POLICY_MODE_MISMATCH
 } from "./policyMode";
+import {
+  consumeAdminTokenFromFragment,
+  exchangeInitialAdminTokenOnce
+} from "./adminAuthBootstrap";
 
-// Keep the API host aligned with the page host so SameSite=Strict cookies work.
+// 127.0.0.1과 localhost를 섞으면 SameSite=Strict 쿠키가 빠질 수 있으므로
+// 현재 프론트엔드와 같은 loopback 호스트명을 API에도 사용한다.
 const API_HOST = window.location.hostname === "localhost" ? "localhost" : "127.0.0.1";
 const API_BASE_URL = `http://${API_HOST}:5000/api`;
 const INITIAL_ADMIN_TOKEN = consumeAdminTokenFromFragment(window.location, window.history);
@@ -195,6 +200,7 @@ function App() {
       cache: "no-store",
       credentials: "include",
       ...options,
+      // options.headers가 공통 CSRF 헤더를 덮어쓰지 않게 마지막에 합친다.
       headers: { "Content-Type": "application/json", ...csrfHeaders, ...(options.headers || {}) }
     });
     const data = await response.json().catch(() => ({}));
@@ -408,8 +414,10 @@ function App() {
 
   useEffect(() => {
     let active = true;
+
     const initializeAuthentication = async () => {
       const adminToken = INITIAL_ADMIN_TOKEN;
+
       try {
         const status = await fetchAuthStatus();
         if (!active) return;
@@ -417,6 +425,7 @@ function App() {
           applyAuthenticatedStatus(status);
           return;
         }
+
         if (!adminToken) {
           csrfToken.current = "";
           setAuth({
@@ -428,21 +437,23 @@ function App() {
           });
           return;
         }
-        const data = await exchangeInitialAdminTokenOnce(adminToken, async (token) => {
-          const response = await fetch(`${API_BASE_URL}/auth/exchange`, {
+
+        const exchangeData = await exchangeInitialAdminTokenOnce(adminToken, async (token) => {
+          const exchangeResponse = await fetch(`${API_BASE_URL}/auth/exchange`, {
             method: "POST",
             cache: "no-store",
             credentials: "include",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ token })
           });
-          const exchangeData = await response.json().catch(() => ({}));
-          if (!response.ok) {
-            throw new Error(exchangeData.message || "관리자 승인 토큰을 교환하지 못했습니다.");
+          const data = await exchangeResponse.json().catch(() => ({}));
+          if (!exchangeResponse.ok) {
+            throw new Error(data.message || "관리자 승인 토큰을 교환하지 못했습니다.");
           }
-          return exchangeData;
+          return data;
         });
-        if (active) applyAuthenticatedStatus({ ...data, manager_configured: true });
+        if (!active) return;
+        applyAuthenticatedStatus({ ...exchangeData, manager_configured: true });
       } catch (error) {
         if (!active) return;
         csrfToken.current = "";
@@ -455,6 +466,7 @@ function App() {
         }));
       }
     };
+
     initializeAuthentication();
     return () => { active = false; };
   }, [applyAuthenticatedStatus, fetchAuthStatus]);
@@ -465,8 +477,11 @@ function App() {
       setAuthNow(Math.floor(Date.now() / 1000));
       try {
         const status = await fetchAuthStatus();
-        if (status.authenticated) applyAuthenticatedStatus(status);
-        else lockManager("관리자 세션이 만료되었거나 폐기되었습니다. 다시 승인을 받으세요.");
+        if (status.authenticated) {
+          applyAuthenticatedStatus(status);
+        } else {
+          lockManager("관리자 세션이 만료되었거나 폐기되었습니다. 다시 승인을 받으세요.");
+        }
       } catch (error) {
         lockManager(`인증 상태를 확인하지 못했습니다. (${error.message})`);
       }
@@ -481,9 +496,17 @@ function App() {
     return () => window.clearInterval(intervalId);
   }, [auth.authenticated, fetchContext]);
 
-  if (auth.loading) return <AuthenticationLoadingScreen />;
+  if (auth.loading) {
+    return <AuthenticationLoadingScreen />;
+  }
+
   if (!auth.authenticated) {
-    return <AuthenticationRequiredScreen managerConfigured={auth.manager_configured} error={auth.error} />;
+    return (
+      <AuthenticationRequiredScreen
+        managerConfigured={auth.manager_configured}
+        error={auth.error}
+      />
+    );
   }
 
   return (
@@ -621,11 +644,18 @@ function Header({ onRefresh, refreshing, expiresAt, now, onLogout, loggingOut })
         <div className="rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-sm text-emerald-100">
           관리자 세션 · 약 {remainingMinutes}분 남음
         </div>
-        <button onClick={onRefresh} className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-400/50 bg-sky-400/10 px-4 py-2.5 text-sm font-semibold text-sky-100 shadow-lg shadow-sky-950/20 transition hover:bg-sky-400/20">
+        <button
+          onClick={onRefresh}
+          className="inline-flex items-center justify-center gap-2 rounded-lg border border-sky-400/50 bg-sky-400/10 px-4 py-2.5 text-sm font-semibold text-sky-100 shadow-lg shadow-sky-950/20 transition hover:bg-sky-400/20"
+        >
           <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
           문맥 새로고침
         </button>
-        <button onClick={onLogout} disabled={loggingOut} className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-600 bg-slate-800 px-4 py-2.5 text-sm font-semibold text-slate-100 transition hover:bg-slate-700 disabled:opacity-60">
+        <button
+          onClick={onLogout}
+          disabled={loggingOut}
+          className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-600 bg-slate-800 px-4 py-2.5 text-sm font-semibold text-slate-100 transition hover:bg-slate-700 disabled:opacity-60"
+        >
           <LogOut className="h-4 w-4" />
           로그아웃
         </button>
@@ -1427,6 +1457,9 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
       <p className="mt-2 text-xs text-slate-500">
         "지금 상태"는 FUSE가 실제로 판정하기 전 웹 UI의 예측일 뿐입니다 — 실제 동작과 다를 수 있습니다.
       </p>
+      <p className="mt-1 text-xs text-amber-200/80">
+        “직접 정책 없음”은 이 항목에 저장된 정책이 없다는 뜻이며, 실제 적용 정책이 없다는 뜻은 아닙니다. 상속 출처와 깊이를 함께 확인하세요.
+      </p>
 
       <div className="mt-3 overflow-hidden rounded-lg border border-slate-700">
         <div className="overflow-x-auto">
@@ -1498,6 +1531,12 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                       </td>
                       <td className="px-4 py-3">
                         <PriorityStatusBadge policy={policy} />
+                        {!hasDirectPolicy && policy.inherited_from && (
+                          <div className="mt-1 max-w-xs text-xs text-slate-400">
+                            출처: {policy.applied_policy_source || policy.inherited_from}
+                            {Number.isInteger(policy.inheritance_depth) ? ` · 깊이 ${policy.inheritance_depth}` : ""}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex justify-end gap-2">
