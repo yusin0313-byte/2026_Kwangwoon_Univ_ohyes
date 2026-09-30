@@ -74,6 +74,21 @@ static void set_policy(const char *path, const char *policy)
     char fullpath[PATH_MAX];
     physical_path(fullpath, path);
     assert(lsetxattr(fullpath, "user.cafs.policy", policy, strlen(policy), 0) == 0);
+    /* Direct backing changes require the documented explicit invalidation. */
+    policy_cache_invalidate("test_set_policy");
+}
+
+static void publish_generation_token(const char *token)
+{
+    char temporary_path[PATH_MAX];
+    int written = snprintf(temporary_path, sizeof(temporary_path),
+                           "%s.tmp", policy_generation_file);
+    assert(written > 0 && written < (int)sizeof(temporary_path));
+    int fd = open(temporary_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    assert(fd >= 0);
+    assert(write(fd, token, strlen(token)) == (ssize_t)strlen(token));
+    assert(close(fd) == 0);
+    assert(rename(temporary_path, policy_generation_file) == 0);
 }
 
 static int collect_entry(void *buffer, const char *name, const struct stat *st,
@@ -267,6 +282,7 @@ static void test_readdir_rechecks_parent_after_rename(void)
     physical_path(source, "/move_source/moved.txt");
     physical_path(destination, "/move_destination/moved.txt");
     assert(rename(source, destination) == 0);
+    policy_cache_invalidate("test_external_rename");
 
     DirectoryEntries destination_entries = {0};
     assert(caf_readdir("/move_destination", &destination_entries,
@@ -374,6 +390,383 @@ static void test_read_only_parent_blocks_modifying_callbacks(void)
     fi.flags = O_RDONLY;
     assert(caf_open("/readonly_parent/file.txt", &fi) == 0);
     assert(caf_release("/readonly_parent/file.txt", &fi) == 0);
+}
+
+static void test_direct_deny_hide_overrides_parent_show(void)
+{
+    make_directory("/direct_deny_hide");
+    make_file("/direct_deny_hide/file.txt");
+    set_policy("/direct_deny_hide", "parent|X|X|show");
+    set_policy("/direct_deny_hide/file.txt",
+               "child|X|X|X|X|X|X|X|deny|true");
+
+    char action[64] = {0};
+    bool matched_at_self = false;
+    assert(resolve_policy("/direct_deny_hide/file.txt", action,
+                          &matched_at_self) == POLICY_DENY_HIDE);
+    assert(matched_at_self);
+    assert(caf_getattr("/direct_deny_hide/file.txt", &(struct stat){0}, NULL) ==
+           -ENOENT);
+}
+
+static void test_conditional_child_miss_continues_to_parent(void)
+{
+    Context test_context = {0};
+    sem_t test_semaphore;
+    assert(sem_init(&test_semaphore, 0, 1) == 0);
+    shm_context = &test_context;
+    shm_sema = &test_semaphore;
+    ctx_generation = 300;
+
+    make_directory("/conditional_parent");
+    make_file("/conditional_parent/file.txt");
+    set_policy("/conditional_parent", "parent|X|X|deny");
+    set_policy("/conditional_parent/file.txt",
+               "child|X|X|AA:BB:CC:DD:EE:FF|X|show");
+
+    char action[64] = {0};
+    bool matched_at_self = true;
+    assert(resolve_policy("/conditional_parent/file.txt", action,
+                          &matched_at_self) == POLICY_DENY);
+    assert(!matched_at_self);
+    assert(strcmp(action, "DENY_ACCESS") == 0);
+
+    shm_context = NULL;
+    shm_sema = NULL;
+    assert(sem_destroy(&test_semaphore) == 0);
+}
+
+static void test_read_cache_rejects_previous_context_generation(void)
+{
+    Context test_context = {0};
+    sem_t test_semaphore;
+    assert(sem_init(&test_semaphore, 0, 1) == 0);
+    shm_context = &test_context;
+    shm_sema = &test_semaphore;
+    ctx_generation = 350;
+
+    make_file("/read_context.txt");
+    set_policy("/read_context.txt",
+               "wifi|X|X|AA:BB:CC:DD:EE:FF|X|deny");
+    assert(read_policy_status("/read_context.txt") == POLICY_ALLOW);
+    assert(read_policy_status("/read_context.txt") == POLICY_ALLOW);
+
+    snprintf(test_context.Wifis[0].bssid,
+             sizeof(test_context.Wifis[0].bssid),
+             "%s", "AA:BB:CC:DD:EE:FF");
+    test_context.Wifis[0].signal = -40;
+    ctx_generation++;
+    assert(read_policy_status("/read_context.txt") == POLICY_DENY);
+
+    shm_context = NULL;
+    shm_sema = NULL;
+    assert(sem_destroy(&test_semaphore) == 0);
+}
+
+static void test_policy_invalidation_changes_next_cached_decision(void)
+{
+    make_directory("/policy_change");
+    make_file("/policy_change/file.txt");
+    set_policy("/policy_change", "before|X|X|deny");
+
+    char action[64] = {0};
+    assert(resolve_policy("/policy_change/file.txt", action, NULL) == POLICY_DENY);
+    memset(action, 0, sizeof(action));
+    assert(resolve_policy("/policy_change/file.txt", action, NULL) == POLICY_DENY);
+
+    set_policy("/policy_change", "after|X|X|show");
+    memset(action, 0, sizeof(action));
+    assert(resolve_policy("/policy_change/file.txt", action, NULL) == POLICY_SHOW);
+    assert(strcmp(action, "SHOW_ALLOW") == 0);
+}
+
+static void test_successful_rename_invalidates_inherited_route(void)
+{
+    make_directory("/rename_allowed_source");
+    make_directory("/rename_allowed_destination");
+    make_file("/rename_allowed_source/file.txt");
+    set_policy("/rename_allowed_source", "source|X|X|auto_run");
+    set_policy("/rename_allowed_destination", "destination|X|X|show");
+
+    char action[64] = {0};
+    assert(resolve_policy("/rename_allowed_source/file.txt", action, NULL) ==
+           POLICY_AUTO_RUN);
+    assert(caf_rename("/rename_allowed_source/file.txt",
+                      "/rename_allowed_destination/file.txt", 0) == 0);
+
+    memset(action, 0, sizeof(action));
+    assert(resolve_policy("/rename_allowed_destination/file.txt", action, NULL) ==
+           POLICY_SHOW);
+}
+
+static void test_external_generation_invalidates_next_access(void)
+{
+    make_directory("/external_generation");
+    make_file("/external_generation/file.txt");
+    set_policy("/external_generation", "before|X|X|deny");
+
+    physical_path(policy_generation_file, "/policy-generation");
+    observed_policy_generation_initialized = false;
+    publish_generation_token("COMMITTED:before\n");
+
+    char action[64] = {0};
+    assert(resolve_policy("/external_generation/file.txt", action, NULL) ==
+           POLICY_DENY);
+
+    char fullpath[PATH_MAX];
+    physical_path(fullpath, "/external_generation");
+    const char *replacement = "after|X|X|show";
+    assert(lsetxattr(fullpath, "user.cafs.policy", replacement,
+                     strlen(replacement), 0) == 0);
+    publish_generation_token("COMMITTED:after\n");
+
+    memset(action, 0, sizeof(action));
+    assert(resolve_policy("/external_generation/file.txt", action, NULL) ==
+           POLICY_SHOW);
+}
+
+static char generation_failure_dir[PATH_MAX];
+
+static void make_generation_source_unreadable(void)
+{
+    snprintf(policy_generation_file, sizeof(policy_generation_file), "%s",
+             generation_failure_dir);
+    resolve_after_traversal_hook = NULL;
+}
+
+static void test_generation_read_failure_retries_uncached(void)
+{
+    make_file("/generation_failure.txt");
+
+    char action[64] = {0};
+    assert(resolve_policy("/generation_failure.txt", action, NULL) == POLICY_ALLOW);
+
+    char fullpath[PATH_MAX];
+    physical_path(fullpath, "/generation_failure.txt");
+    assert(lsetxattr(fullpath, "user.cafs.policy", "new|X|X|deny",
+                     strlen("new|X|X|deny"), 0) == 0);
+
+    char saved_generation_file[PATH_MAX];
+    snprintf(saved_generation_file, sizeof(saved_generation_file), "%s",
+             policy_generation_file);
+    physical_path(generation_failure_dir, "/generation-read-failure");
+    assert(mkdir(generation_failure_dir, 0700) == 0);
+
+    resolve_after_traversal_hook = make_generation_source_unreadable;
+    memset(action, 0, sizeof(action));
+    assert(resolve_policy("/generation_failure.txt", action, NULL) == POLICY_DENY);
+    assert(strcmp(action, "DENY_ACCESS") == 0);
+
+    snprintf(policy_generation_file, sizeof(policy_generation_file), "%s",
+             saved_generation_file);
+    assert(rmdir(generation_failure_dir) == 0);
+    assert(lremovexattr(fullpath, "user.cafs.policy") == 0);
+    assert(unlink(fullpath) == 0);
+    policy_cache_invalidate("generation_failure_test_cleanup");
+}
+
+static void test_cache_hit_and_disabled_results_are_identical(void)
+{
+    make_directory("/cache_equivalence");
+    make_file("/cache_equivalence/file.txt");
+    set_policy("/cache_equivalence", "parent|X|X|read_only");
+
+    char cold_action[64] = {0};
+    bool cold_self = true;
+    policy_cache_enabled = 0;
+    int cold_status = resolve_policy("/cache_equivalence/file.txt",
+                                     cold_action, &cold_self);
+
+    char warm_action[64] = {0};
+    bool warm_self = true;
+    policy_cache_enabled = 1;
+    policy_cache_profile_enabled = 1;
+    int warm_status = resolve_policy("/cache_equivalence/file.txt",
+                                     warm_action, &warm_self);
+    unsigned long hits_before = atomic_load(&policy_cache_counters.route_hits);
+    char hit_action[64] = {0};
+    bool hit_self = true;
+    int hit_status = resolve_policy("/cache_equivalence/file.txt",
+                                    hit_action, &hit_self);
+
+    assert(cold_status == POLICY_READ_ONLY);
+    assert(cold_status == warm_status && warm_status == hit_status);
+    assert(strcmp(cold_action, warm_action) == 0);
+    assert(strcmp(warm_action, hit_action) == 0);
+    assert(cold_self == warm_self && warm_self == hit_self);
+    assert(atomic_load(&policy_cache_counters.route_hits) > hits_before);
+    policy_cache_profile_enabled = 0;
+}
+
+static void reset_cache_boundary_state(void)
+{
+    policy_cache_profile_enabled = 0;
+    policy_cache_destroy();
+    policy_cache_lru_clock = 0;
+    atomic_store(&policy_cache_counters.node_hits, 0);
+    atomic_store(&policy_cache_counters.node_misses, 0);
+    atomic_store(&policy_cache_counters.route_hits, 0);
+    atomic_store(&policy_cache_counters.route_misses, 0);
+    atomic_store(&policy_cache_counters.invalidations, 0);
+    atomic_store(&policy_cache_counters.evictions, 0);
+    atomic_store(&policy_cache_counters.xattr_size_lookups, 0);
+    atomic_store(&policy_cache_counters.xattr_value_reads, 0);
+    atomic_store(&policy_cache_counters.parsed_lines, 0);
+    policy_cache_profile_enabled = 1;
+}
+
+static size_t occupied_node_slots(void)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < POLICY_NODE_CACHE_MAX_ENTRIES; i++) {
+        if (policy_node_cache[i].occupied) count++;
+    }
+    return count;
+}
+
+static size_t occupied_route_slots(void)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < POLICY_ROUTE_CACHE_MAX_ENTRIES; i++) {
+        if (policy_route_cache[i].occupied) count++;
+    }
+    return count;
+}
+
+static void test_cache_capacity_boundaries(void)
+{
+    reset_cache_boundary_state();
+    unsigned long generation = atomic_load(&policy_generation);
+    char path[64];
+
+    for (size_t i = 0; i < POLICY_NODE_CACHE_MAX_ENTRIES + 1; i++) {
+        snprintf(path, sizeof(path), "/node-%zu", i);
+        policy_node_cache_insert(path, policy_path_hash(path), generation, NULL);
+    }
+    assert(occupied_node_slots() == POLICY_NODE_CACHE_MAX_ENTRIES);
+    assert(policy_node_cache_find_locked("/node-0",
+                                         policy_path_hash("/node-0"),
+                                         generation) < 0);
+    assert(policy_node_cache_find_locked("/node-512",
+                                         policy_path_hash("/node-512"),
+                                         generation) >= 0);
+    assert(atomic_load(&policy_cache_counters.evictions) == 1);
+
+    reset_cache_boundary_state();
+    struct policy_route_snapshot route = {0};
+    generation = atomic_load(&policy_generation);
+    for (size_t i = 0; i < POLICY_ROUTE_CACHE_MAX_ENTRIES + 1; i++) {
+        snprintf(path, sizeof(path), "/route-%zu", i);
+        policy_route_cache_insert(path, policy_path_hash(path), generation, &route);
+    }
+    assert(occupied_route_slots() == POLICY_ROUTE_CACHE_MAX_ENTRIES);
+    assert(policy_route_cache_find_locked("/route-0",
+                                          policy_path_hash("/route-0"),
+                                          generation) < 0);
+    assert(policy_route_cache_find_locked("/route-256",
+                                          policy_path_hash("/route-256"),
+                                          generation) >= 0);
+    assert(atomic_load(&policy_cache_counters.evictions) == 1);
+    reset_cache_boundary_state();
+    policy_cache_profile_enabled = 0;
+}
+
+static void test_policy_cache_parse_boundaries(void)
+{
+    const char *line = "r|X|X|deny\n";
+    size_t line_size = strlen(line);
+    char *rules = malloc(line_size * 65);
+    assert(rules != NULL);
+    for (size_t i = 0; i < 65; i++) {
+        memcpy(rules + i * line_size, line, line_size);
+    }
+
+    bool cacheable = false;
+    struct cached_policy_data *data =
+        cached_policy_data_build(rules, line_size * 64, &cacheable);
+    assert(data != NULL && data->parsed && data->rule_count == 64 && cacheable);
+    cached_policy_data_release(data);
+
+    data = cached_policy_data_build(rules, line_size * 65, &cacheable);
+    assert(data != NULL && !data->parsed && data->rule_count == 65 && !cacheable);
+    cached_policy_data_release(data);
+    free(rules);
+
+    char *blob = malloc(POLICY_CACHE_MAX_BLOB + 2);
+    assert(blob != NULL);
+    memset(blob, 'a', POLICY_CACHE_MAX_BLOB + 1);
+    data = cached_policy_data_build(blob, POLICY_CACHE_MAX_BLOB, &cacheable);
+    assert(data != NULL && cacheable);
+    cached_policy_data_release(data);
+    data = cached_policy_data_build(blob, POLICY_CACHE_MAX_BLOB + 1, &cacheable);
+    assert(data != NULL && !cacheable);
+    cached_policy_data_release(data);
+    free(blob);
+
+    char serialized[POLICY_SERIALIZED_LINE_MAX + 1];
+    ParsedPolicyLine parsed;
+    memset(serialized, 'a', POLICY_SERIALIZED_LINE_MAX);
+    serialized[POLICY_SERIALIZED_LINE_MAX] = '\0';
+    serialized[POLICY_SERIALIZED_LINE_MAX - 1] = '\0';
+    assert(policy_parse_line(serialized, &parsed) == 0);
+    serialized[POLICY_SERIALIZED_LINE_MAX - 1] = 'a';
+    assert(policy_parse_line(serialized, &parsed) == -1);
+
+    assert(policy_parse_line("a|b|c|d|e|f|g|h|i|j|k|l", &parsed) == 0);
+    assert(policy_parse_line("a|b|c|d|e|f|g|h|i|j|k|l|m", &parsed) == -1);
+}
+
+static void test_path_max_is_fail_closed(void)
+{
+    char overlong[PATH_MAX + 1];
+    overlong[0] = '/';
+    memset(overlong + 1, 'a', PATH_MAX - 1);
+    overlong[PATH_MAX] = '\0';
+    char action[64] = {0};
+    assert(resolve_policy(overlong, action, NULL) == POLICY_DENY);
+    assert(strcmp(action, "DENY_ACCESS") == 0);
+}
+
+static void test_backing_path_max_boundary(void)
+{
+    size_t root_length = strlen(rootdir);
+    size_t boundary_length = PATH_MAX - root_length - 1;
+    assert(boundary_length + 1 < PATH_MAX);
+
+    char path[PATH_MAX];
+    path[0] = '/';
+    memset(path + 1, 'a', boundary_length - 1);
+    path[boundary_length] = '\0';
+
+    char fullpath[PATH_MAX];
+    assert(make_fullpath(fullpath, path) == 0);
+    assert(strlen(fullpath) == PATH_MAX - 1);
+
+    path[boundary_length] = 'a';
+    path[boundary_length + 1] = '\0';
+    assert(make_fullpath(fullpath, path) == -ENAMETOOLONG);
+    assert(fullpath[0] == '\0');
+
+    char action[64] = {0};
+    assert(resolve_policy(path, action, NULL) == POLICY_DENY);
+    assert(strcmp(action, "DENY_ACCESS") == 0);
+}
+
+static void test_route_deeper_than_1024_reaches_root_policy(void)
+{
+    set_policy("/", "deep-root|X|X|deny");
+
+    char deep_path[PATH_MAX] = {0};
+    for (int depth = 0; depth < 1100; depth++) {
+        assert(strlen(deep_path) + 2 < sizeof(deep_path));
+        strcat(deep_path, "/a");
+    }
+
+    char action[64] = {0};
+    assert(resolve_policy(deep_path, action, NULL) == POLICY_DENY);
+    assert(strcmp(action, "DENY_ACCESS") == 0);
+    assert(lremovexattr(test_root, "user.cafs.policy") == 0);
+    policy_cache_invalidate("test_remove_root_policy");
 }
 
 /*
@@ -549,6 +942,13 @@ static void cleanup(void)
         "/readdir_context_mid/four.txt",
         "/readonly_parent/file.txt",
         "/move_destination/moved.txt",
+        "/conditional_parent/file.txt",
+        "/policy_change/file.txt",
+        "/rename_allowed_destination/file.txt",
+        "/cache_equivalence/file.txt",
+        "/external_generation/file.txt",
+        "/direct_deny_hide/file.txt",
+        "/read_context.txt",
         "/read_check/file.txt",
         "/read_ttl/file.txt",
         "/hidden_probe/secret.txt",
@@ -568,6 +968,13 @@ static void cleanup(void)
         "/readonly_parent",
         "/move_source",
         "/move_destination",
+        "/conditional_parent",
+        "/policy_change",
+        "/rename_allowed_source",
+        "/rename_allowed_destination",
+        "/cache_equivalence",
+        "/external_generation",
+        "/direct_deny_hide",
         "/read_check",
         "/read_ttl",
         "/hidden_probe",
@@ -599,6 +1006,7 @@ int main(void)
     test_nearest_non_allowing_policy_wins();
     test_show_overrides_inherited_deny();
     test_same_node_show_overrides_restrictive_policies();
+    test_direct_deny_hide_overrides_parent_show();
     test_deny_hide_directory_listing_rules();
     test_readdir_rechecks_parent_xattr_between_calls();
     test_readdir_preserves_child_policy_priority();
@@ -606,6 +1014,18 @@ int main(void)
     test_readdir_rechecks_context_generation();
     test_readdir_refreshes_context_during_listing();
     test_read_only_parent_blocks_modifying_callbacks();
+    test_conditional_child_miss_continues_to_parent();
+    test_read_cache_rejects_previous_context_generation();
+    test_policy_invalidation_changes_next_cached_decision();
+    test_successful_rename_invalidates_inherited_route();
+    test_external_generation_invalidates_next_access();
+    test_generation_read_failure_retries_uncached();
+    test_cache_hit_and_disabled_results_are_identical();
+    test_cache_capacity_boundaries();
+    test_policy_cache_parse_boundaries();
+    test_backing_path_max_boundary();
+    test_path_max_is_fail_closed();
+    test_route_deeper_than_1024_reaches_root_policy();
     test_read_is_blocked_when_context_changes();
     test_read_cache_expires_without_generation_change();
     test_hide_blocks_getattr_and_opendir();
@@ -613,6 +1033,7 @@ int main(void)
     test_context_snapshot_is_atomic();
     test_context_snapshot_is_taken_once_per_node();
 
+    assert(unlink(policy_generation_file) == 0);
     cleanup();
     puts("PASS: FUSE inheritance and callback tests");
     return 0;

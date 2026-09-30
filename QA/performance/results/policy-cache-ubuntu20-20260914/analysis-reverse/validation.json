@@ -1,0 +1,97 @@
+{
+  "cache_off": {
+    "mode": "off",
+    "path": "QA/performance/results/policy-cache-ubuntu20-20260914/confirmation-reverse/cache-off/perf_cache_off_20260914_005809_799506",
+    "raw_rows": 4000,
+    "expected_raw_rows": 4000,
+    "warmup_counts": {
+      "1": 50,
+      "5": 50,
+      "10": 50,
+      "20": 50
+    },
+    "expected_warmups_per_depth": 50,
+    "failures": {},
+    "warmup_failures": {},
+    "outliers": {
+      "1": {
+        "over_100ms": 0,
+        "over_2x_p99": 0,
+        "max_to_p99_ratio": 1.3410531602705058
+      },
+      "5": {
+        "over_100ms": 1,
+        "over_2x_p99": 1,
+        "max_to_p99_ratio": 2.858798174745433
+      },
+      "10": {
+        "over_100ms": 0,
+        "over_2x_p99": 0,
+        "max_to_p99_ratio": 1.1864317008296397
+      },
+      "20": {
+        "over_100ms": 410,
+        "over_2x_p99": 0,
+        "max_to_p99_ratio": 1.7018505446839196
+      }
+    },
+    "valid": true
+  },
+  "cache_on": {
+    "mode": "on",
+    "path": "QA/performance/results/policy-cache-ubuntu20-20260914/confirmation-reverse/cache-on/perf_cache_on_20260914_005618_798999",
+    "raw_rows": 4000,
+    "expected_raw_rows": 4000,
+    "warmup_counts": {
+      "1": 50,
+      "5": 50,
+      "10": 50,
+      "20": 50
+    },
+    "expected_warmups_per_depth": 50,
+    "failures": {},
+    "warmup_failures": {},
+    "outliers": {
+      "1": {
+        "over_100ms": 0,
+        "over_2x_p99": 0,
+        "max_to_p99_ratio": 1.2258062452745793
+      },
+      "5": {
+        "over_100ms": 6,
+        "over_2x_p99": 6,
+        "max_to_p99_ratio": 3.579696229141027
+      },
+      "10": {
+        "over_100ms": 0,
+        "over_2x_p99": 0,
+        "max_to_p99_ratio": 1.0907133396727735
+      },
+      "20": {
+        "over_100ms": 0,
+        "over_2x_p99": 0,
+        "max_to_p99_ratio": 1.2875494266028693
+      }
+    },
+    "valid": true
+  },
+  "official_ok_samples": 8000,
+  "expected_official_ok_samples": 8000,
+  "profile": {
+    "node_hits": 6422,
+    "node_misses": 49,
+    "route_hits": 979,
+    "route_misses": 49,
+    "invalidations": 0,
+    "evictions": 0,
+    "xattr_size": 49,
+    "xattr_read": 36,
+    "parsed_lines": 36,
+    "memory_limit": 4194304,
+    "node_limit": 512,
+    "route_limit": 256
+  },
+  "profile_hits_observed": true,
+  "log_findings": [],
+  "valid": true
+}

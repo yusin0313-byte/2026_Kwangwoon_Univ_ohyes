@@ -1453,6 +1453,9 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
       <p className="mt-2 text-xs text-slate-500">
         "지금 상태"는 FUSE가 실제로 판정하기 전 웹 UI의 예측일 뿐입니다 — 실제 동작과 다를 수 있습니다.
       </p>
+      <p className="mt-1 text-xs text-amber-200/80">
+        “직접 정책 없음”은 이 항목에 저장된 정책이 없다는 뜻이며, 실제 적용 정책이 없다는 뜻은 아닙니다. 상속 출처와 깊이를 함께 확인하세요.
+      </p>
 
       <div className="mt-3 overflow-hidden rounded-lg border border-slate-700">
         <div className="overflow-x-auto">
@@ -1524,6 +1527,12 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                       </td>
                       <td className="px-4 py-3">
                         <PriorityStatusBadge policy={policy} />
+                        {!hasDirectPolicy && policy.inherited_from && (
+                          <div className="mt-1 max-w-xs text-xs text-slate-400">
+                            출처: {policy.applied_policy_source || policy.inherited_from}
+                            {Number.isInteger(policy.inheritance_depth) ? ` · 깊이 ${policy.inheritance_depth}` : ""}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex justify-end gap-2">

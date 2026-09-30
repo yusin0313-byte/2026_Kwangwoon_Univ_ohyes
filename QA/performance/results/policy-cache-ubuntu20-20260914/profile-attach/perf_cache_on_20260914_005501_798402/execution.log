@@ -1,0 +1,16 @@
+[00:55:01] 결과 폴더: QA/performance/results/policy-cache-ubuntu20-20260914/profile-attach/perf_cache_on_20260914_005501_798402
+[00:55:01] 공유 메모리 초기화
+[00:55:03] 성능용 파일·디렉터리 fixture를 생성합니다.
+[00:55:03] FUSE daemon 기동: /tmp/caafs_perf_mount_NZqKsw
+[00:55:03] daemon 환경 확인 (PID=798442)
+CAAFS_POLICY_CACHE=1
+CAAFS_POLICY_CACHE_PROFILE=1
+[00:55:03] 정책 확장성 fixture를 준비합니다.
+[00:55:08] 정책 수·상속 깊이·파일 수 확장성을 측정합니다.
+[00:55:09] 상속 깊이 원시 CSV에서 단일 실행 통계를 생성합니다.
+[00:55:11] 측정 완료
+
+결과를 확인하세요:
+  QA/performance/results/policy-cache-ubuntu20-20260914/profile-attach/perf_cache_on_20260914_005501_798402/README.md
+  QA/performance/results/policy-cache-ubuntu20-20260914/profile-attach/perf_cache_on_20260914_005501_798402/report.md
+제거됨: /caafs_context, /caafs_sema
