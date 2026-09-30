@@ -34,6 +34,17 @@ for c in make gcc pkg-config python3 npm node nmcli iw wpa_cli ip rfkill wmctrl 
     command -v "$c" >/dev/null && ok "$c" || bad "$c 없음"
 done
 
+sec "2a. auto_close(.pptx/.docx) 준비물"
+# 이 둘은 없어도 다른 기능은 다 돈다. 그래서 FAIL 이 아니라 WARN 이다.
+# 다만 없으면 .pptx/.docx 를 auto_close 할 때 wmctrl 로 닫으려다 저장 대화상자에
+# 막혀 창이 안 닫힌다. import uno 가 함수 안에 있어서 에러도 안 나고 조용히 넘어간다.
+command -v soffice >/dev/null \
+    && ok "soffice" \
+    || warn "soffice 없음 — .pptx/.docx auto_close 불가 (sudo apt install libreoffice)"
+python3 -c 'import uno' 2>/dev/null \
+    && ok "python3-uno" \
+    || warn "python3-uno 없음 — auto_close 가 wmctrl 폴백으로 떨어진다 (sudo apt install python3-uno)"
+
 sec "2b. pkg-config 모듈"
 for m in fuse3 gio-2.0 libudev; do
     pkg-config --exists "$m" \

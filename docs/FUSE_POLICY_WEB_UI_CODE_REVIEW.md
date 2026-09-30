@@ -100,7 +100,7 @@ WEB UI의 선택 목록은 `deny`, `read_only`, `auto_run`, `show`다 (`src/fron
 - 문맥이 일치하면 평가 결과 3을 반환한다 (`src/fuse_passthrough.c:408-410`).
 - 읽기 전용 플래그가 아닌 `open` 요청을 거부하고, `write`에서도 거부한다 (`src/fuse_passthrough.c:674-682`, `709-717`).
 - 읽기 경로 자체는 통과한다 — **`read_only` 한정이다.** (2026-08-25 확인 — `caf_read`(`:1299`)에는
-  이제 `deny` 게이트가 있어 **`deny` 면 이미 열어 둔 파일도 읽기가 `-EACCES` 로 막힌다.**
+  이제 `deny` 정책 검사가 있어 **`deny` 면 이미 열어 둔 파일도 읽기가 `-EACCES` 로 막힌다.**
   `read_only` 는 그대로 읽힌다)
 
 #### `auto_run`

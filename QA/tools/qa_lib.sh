@@ -421,7 +421,7 @@ qa_assert_readable() {
         qa_fail "읽을 수 있어야 함: $relative_path" \
                 "cat 종료 코드 0" \
                 "종료 코드 $status / $output" \
-                "src/fuse_passthrough.c:1063  caf_open 정책 게이트"
+                "src/fuse_passthrough.c:1063  caf_open 정책 검사"
         return
     fi
 

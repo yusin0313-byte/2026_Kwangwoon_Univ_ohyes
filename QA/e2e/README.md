@@ -34,6 +34,7 @@ for f in QA/e2e/*.sh; do bash "$f"; done        # 전부, 집계 없이 날것�
 | `05_folder_hide_rule.sh` | 폴더 자신의 hide가 자기를 안 숨기고 자식만 숨기는가 | E3, E11 |
 | `06_context_switch.sh` | **같은 파일이 문맥에 따라 다르게 판정되는가** | A1, E1, E4, K1, M4, M5 |
 | `07_move_copy_policy.sh` | mv/cp 시 정책이 따라가는가. 마운트로 정책을 지울 수 있는가(F-1) | E10, E14, E16, M6 |
+| `08_stale_read.sh` | **값은 그대로 두고 갱신시각만 밀었을 때**, 또는 **정책만 바꿨을 때**(케이스 6) 이미 열어 둔 fd 가 막히는가 | E26, D16, D17, E28 |
 
 > **2026-08-26 실측 — `07` 의 복사 거동이 확정됐다.** 케이스 6 은 `★ FIXED` 로 떠서
 > `qa_known_fail` 래퍼를 벗겼다(F-1 해결). 케이스 3("그냥 cp 하면 정책이 사라진다")은
@@ -74,7 +75,7 @@ for f in QA/e2e/*.sh; do bash "$f"; done        # 전부, 집계 없이 날것�
    기대      : cat 종료 코드 0
    실제      : 종료 코드 1 / cat: ...: Permission denied
    재현      : bash QA/e2e/04_folder_inherit.sh --only 2
-   관련 소스 : src/fuse_passthrough.c:1063  caf_open 정책 게이트
+   관련 소스 : src/fuse_passthrough.c:1063  caf_open 정책 검사
    fuse 로그 : QA/.artifacts/04_folder_inherit/fuse_log.txt
 ```
 

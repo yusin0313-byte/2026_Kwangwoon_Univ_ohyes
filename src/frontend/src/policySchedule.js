@@ -30,52 +30,30 @@ export const normalizeScheduleWeekdays = (weekdays, startValue, endValue) => {
   return valid ? serializeScheduleWeekdays(days) : EMPTY_CONTEXT_VALUE;
 };
 
+/* 분이 없는 옛 저장값("9", "18")인지. 새 정책은 항상 HH:MM 으로 저장된다. */
 export const isLegacyHour = (value) => /^\d{1,2}$/.test(String(value || "").trim());
 
-export const timeInputValue = (value, isEnd) => {
+/* 화면에 보여줄 HH:MM. 분을 안 적은 옛 값은 00분이다 — 시작·끝이 같은 규칙이다. */
+export const timeInputValue = (value) => {
   const text = String(value || "").trim();
-  if (/^\d{2}:\d{2}$/.test(text)) return text;
+  const parts = /^(\d{2}):(\d{2})$/.exec(text);
+  if (parts) {
+    // 형식만 맞고 값이 범위를 벗어난 것(24:00, 09:60)은 파서도 거부한다
+    return Number(parts[1]) <= 23 && Number(parts[2]) <= 59 ? text : "";
+  }
   if (isLegacyHour(text)) {
     const hour = Number(text);
-    if (hour >= 0 && hour <= 23) return `${String(hour).padStart(2, "0")}:${isEnd ? "59" : "00"}`;
+    if (hour >= 0 && hour <= 23) return `${String(hour).padStart(2, "0")}:00`;
   }
   return "";
 };
 
-export const pickerTimeParts = (value, isEnd) => {
-  const time = timeInputValue(value, isEnd);
-  if (!/^\d{2}:\d{2}$/.test(time)) {
-    return { period: "", hour: "", minute: "" };
-  }
-  const hour24 = Number(time.slice(0, 2));
-  return {
-    period: hour24 < 12 ? "AM" : "PM",
-    hour: String(hour24 % 12 || 12),
-    minute: time.slice(3, 5)
-  };
-};
-
-export const serializePickerTime = ({ period, hour, minute }) => {
-  if (!period || !hour || !minute) return "";
-  const hour12 = Number(hour);
-  if (!Number.isInteger(hour12) || hour12 < 1 || hour12 > 12 || !["00", "30"].includes(minute)) {
-    return "";
-  }
-  const hour24 = (hour12 % 12) + (period === "PM" ? 12 : 0);
-  return `${String(hour24).padStart(2, "0")}:${minute}`;
-};
-
-const newPolicyTime = (value, isEnd) => {
+/* 저장할 값. 옛 값은 같은 뜻의 HH:00 으로 표기만 통일한다. */
+const newPolicyTime = (value) => {
   const text = String(value || "").trim();
-  if (isLegacyHour(text)) return `${String(Number(text)).padStart(2, "0")}:${isEnd ? "30" : "00"}`;
-  /* :59 is a legacy display value and must not be persisted as a new rule. */
-  return isEnd && /^\d{2}:59$/.test(text) ? `${text.slice(0, 3)}30` : text;
+  if (isLegacyHour(text)) return `${String(Number(text)).padStart(2, "0")}:00`;
+  return text;
 };
-
-export const convertLegacyRange = (range) => ({
-  start: newPolicyTime(range.start, false),
-  end: newPolicyTime(range.end, true)
-});
 
 export const normalizeScheduleForSave = (startValue, endValue, timeModified) => {
   if (!timeModified) {
@@ -84,8 +62,8 @@ export const normalizeScheduleForSave = (startValue, endValue, timeModified) => 
       end: endValue || EMPTY_CONTEXT_VALUE
     };
   }
-  const normalize = (value, isEnd) => splitTimeValue(value)
-    .map((time) => newPolicyTime(time, isEnd))
+  const normalize = (value) => splitTimeValue(value)
+    .map((time) => newPolicyTime(time))
     .join(",") || EMPTY_CONTEXT_VALUE;
-  return { start: normalize(startValue, false), end: normalize(endValue, true) };
+  return { start: normalize(startValue), end: normalize(endValue) };
 };

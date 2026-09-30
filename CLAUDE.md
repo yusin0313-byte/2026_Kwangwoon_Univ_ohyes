@@ -35,12 +35,23 @@
     **해당 항목에 한 줄**로 표시하되, 그 한 줄에 **언제 확인했고 / 지금 어떻게 되어 있고 /
     그래서 어떻게 하면 되는지** 셋을 담는다.
 
-    - 좋음: `(2026-08-24 확인 — caf_read 에 게이트 있음. 어서션만 붙이면 된다)`
+    - 좋음: `(2026-08-24 확인 — caf_read 에 정책 검사 있음. 어서션만 붙이면 된다)`
     - 나쁨(너무 짧음): `(2026-08-24 정정)`
-    - 나쁨(일기): `소스를 확인해 보니 게이트가 있었다. 어서션이 없어서 3주 동안 …`
+    - 나쁨(일기): `소스를 확인해 보니 정책 검사가 있었다. 어서션이 없어서 3주 동안 …`
 
-    경위·발견 과정·반성 같은 서술은 **`./Claude/<세션>/작업로그.md` 에만** 쓴다.
-    변경 이력 표가 따로 있는 문서는 거기에 위 형식으로 한 줄 남긴다.
+    경위·발견 과정·반성 같은 서술은 **`./Claude/<세션>/작업로그.md`** 에 쓰고,
+    **거기서도 짧게 핵심만** 적는다 — 한 작업당 몇 줄이면 된다.
+
+    **경위를 짧게나마 적어도 되는 곳은 아래 셋뿐이다**(2026-09-13 확정).
+    허용이지 권장이 아니다 — 여기서도 간결해야 한다.
+
+    | 곳 | 왜 |
+    |---|---|
+    | `트러블슈팅/` | 원인 분석이 문서의 본문이다 |
+    | `plans/` | 그 시점의 계획·판단 기록이다 |
+    | 변경 이력 표 | 이력을 남기라고 만든 자리다. 위 한 줄 형식으로 |
+
+    그 밖의 모든 문서(정본 명세·검토·QA·README)에는 **현재 사실만** 쓴다.
 
 ## 프로젝트 개요
 
@@ -60,10 +71,14 @@ bash CHECK.sh    # 데모 직전 장치·환경 점검 (읽기 전용, 시스템
 ```
 
 `SETUP.sh`는 `build-essential`, `pkg-config`, `libglib2.0-dev`, `libfuse3-dev`, `fuse3`,
-`libudev-dev`, `libncurses-dev`, `wmctrl`, `python3-tk`, `python3-nautilus`, `attr` 등을
-설치하고 Node 22 확인, `/etc/fuse.conf`의 `user_allow_other` 추가, Nautilus 확장 배치까지 한다.
+`libudev-dev`, `libncurses-dev`, `wmctrl`, `python3-tk`, `python3-nautilus`, `attr`,
+`python3-uno`, `fio` 등을 설치하고 Node 22 확인, `/etc/fuse.conf`의 `user_allow_other` 추가,
+Nautilus 확장 배치까지 한다. `soffice` 는 자동 설치하지 않고 없으면 경고만 한다(수백 MB).
+(2026-09-08 추가 — `python3-uno` 는 2026-08-25 의 `.pptx`/`.docx` `auto_close` 에 필수인데
+빠져 있었다. `fio` 는 `mem/` 측정용. 신규 PC 라면 `bash SETUP.sh` 를 다시 돌리면 된다.)
 `CHECK.sh`는 빌드 산출물·필수 명령·`pkg-config` 모듈·FUSE·무선·BT·IPC 잔존물·포트·xattr 지원
-여부를 점검하고 PASS/WARN/FAIL로 요약한다. 동글과 유선 인터페이스명은 `CAAFS_DONGLE` /
+여부를 점검하고 PASS/WARN/FAIL로 요약한다. 2a 절에서 `soffice`/`python3-uno` 도 본다
+(2026-09-08 추가 — 없으면 `.pptx`/`.docx` `auto_close` 만 못 쓰므로 FAIL 이 아니라 WARN 이다). 동글과 유선 인터페이스명은 `CAAFS_DONGLE` /
 `CAAFS_WIRED_IF` 환경변수로 덮어쓸 수 있다.
 
 ## 빌드
@@ -109,7 +124,8 @@ make test-python   # python3 -m unittest discover -s tests -p 'test_*.py' -v
 - `tests/test_external_app.py` — `auto_run` 등록/갱신, 문맥 매칭, `auto_close`, 컨텍스트 API 오류 처리
 - `tests/c/test_fuse_policy.c` — `policy_eval_line()`의 정책 문자열·문맥 판정
 - `tests/c/test_fuse_integration.c` — 실제 xattr 기반 폴더 상속과 변경 콜백 차단 로직
-- `tests/c/test_policy_edge.c` — 정책 파서·판정의 **경계값과 실패 모드**(D9·D10·D11·E6·F-12).
+- `tests/c/test_policy_edge.c` — 정책 파서·판정의 **경계값과 실패 모드**(D9·D10·D11·E6·F-12)와
+  낡음 마스크(`E26-0~7` — 축 독립성·임계 경계·`0`·미래·`NULL`).
   알려진 결함은 KNOWN-FAIL 로 세고 넘어간다 — **고쳐지면 `* FIXED` 로 알려준다**
 - `tests/c/test_detectors.c` — 하드웨어 없이 검증 가능한 detector 순수 로직
 
@@ -126,9 +142,19 @@ make test-python   # python3 -m unittest discover -s tests -p 'test_*.py' -v
 않는다** — 사람이 상태를 만들고 서브커맨드를 부르는 방식이다. 진행 순서는 `mem/README.md`,
 지표 선택과 판정 기준의 근거는 `plans/PLAN_메모리사용량측정_2026-09-08.md`.
 
+측정 결과는 **`mem/최종_메모리사용량.md` 가 정본**이다(2026-09-11 작성 — 상주 123 MB,
+그중 `soffice` 63 % / 파이썬 34 % / C 컴포넌트 전부 4 MB. 예상 질문 대응까지 들어 있다).
+회차별 원자료 해석은 `mem/결과분석_0910_2141.md`(S1/S2 3회),
+`mem/결과분석_0910_2328.md`(S3 6시간), `mem/결과분석_0911_보조측정.md`(빈 Flask·Nautilus 확장·
+`import uno`)를 본다. 보조 측정은 `mem/probe_uno.sh` / `mem/probe_nautilus.sh` 가 따로 있다
+(2026-09-11 추가 — `mem.sh` 서브커맨드가 아니라 별도 파일이다).
+S3 에서 `bt_detector_dbus.c:343` 의 GVariant 포맷 누수(시간당 60 kB)를 찾아 `&o` 로 고쳤다 —
+**수정 후 6시간 재측정은 아직 안 했다**. 경위는 `트러블슈팅/2026-09-11_bt_detector_메모리누수.md`.
+
 측정 시 주의: **`./test.sh stop` 은 `soffice` 를 정리하지 않는다**(정리 목록에 없음).
 `external_app` 이 띄운 UNO 리스너가 남아 `MemAvailable` 비교를 오염시키므로
-`mem.sh reset` 이 직접 죽인다.
+`mem.sh reset` 이 직접 죽인다. **복귀 확인용 `s1` 은 `./test.sh run` 으로 스택을 다시 띄운 뒤에
+불러야 한다** — 내린 채 부르면 대상이 0~1개로 잡혀 빈 결과가 나온다.
 
 ### QA 체계 (`QA/`)
 
@@ -155,13 +181,15 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
 
 | 파일 | 역할 |
 |---|---|
-| `QA/테스트_매트릭스.md` | 모듈·기능 111개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/테스트_매트릭스.md` | 모듈·기능 127개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
 | `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
-| `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다 |
+| `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다. **값과 신선도는 독립이다** — 값을 안 줘도 갱신시각은 찍히고(감지기는 "0개" 를 보고한다), 감지기 정지는 `--stale <축>` 으로 명시할 때만 만들어진다. `--show` 가 축별 신선도를 같이 보여준다 (2026-09-20 변경) |
+| `QA/tools/fake_wpa_cli.sh` | PATH 를 가로채 **WiFi 스캔 실패를 주입**한다 — `wifi_detector` 재시도(`C2-1`) 확인용. `sudo env "PATH=..."` 로 띄워야 먹는다 (2026-09-20 추가) |
 | `QA/tools/qa_lib.sh` | e2e 공통 함수(마운트·assert·집계) |
+| `QA/tools/stale_read_probe.py` | 열어 둔 fd 를 잡은 채 **페이지 캐시를 버리며** 읽는다 — 안 버리면 `caf_read` 가 호출되지 않아 낡아도 계속 읽힌다(`E27`). `08_stale_read` 가 쓴다 (2026-09-22 추가) |
 | `QA/autorun/` | `auto_run`/`auto_close` 를 **USB 없이** 15가지 조건으로 검증 → `QA/.last_autorun.md` |
-| `QA/e2e/01~07_*.sh` | 시나리오별 자동 검증 |
+| `QA/e2e/01~08_*.sh` | 시나리오별 자동 검증. `08` 은 **열어 둔 fd** 가 문맥이 낡으면 막히는지 본다(`E26`) |
 
 주의사항:
 
@@ -226,7 +254,15 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
 - **`detector/*.c`** → `bt_detector_dbus`, `wifi_detector`, `gateway_detector`, `dev_detector`,
   `process_detector`. 각각 독립적으로 동작하며 신호 소스 하나씩을 폴링한다(D-Bus를 통한 BlueZ,
   `wpa_cli`, 기본 라우트/VPN 인터페이스, `libudev`, `/proc`). 결과를 `DetectorType`으로 태그된
-  `DGRAM_Event`로 만들어 aggregator 소켓에 `sendto()`한다. `process_detector`는 의도적으로 권한 없이
+  `DGRAM_Event`로 만들어 aggregator 소켓에 `sendto()`한다.
+
+  **값이 안 변해도 주기적으로 보내야 한다**(2026-09-20 확인 — `gateway_detector.c:272`는 30초
+  주기마다 변화 여부와 무관하게 보내고, `dev_detector.c:327`은 udev 이벤트가 없어도 10초마다
+  현재 목록을 재전송한다). 위 "문맥 갱신시간 초과 차단"이 `*_updated_at`만 보기 때문이다 —
+  변할 때만 보내면 **조용한 축(장치를 안 꽂거나 게이트웨이가 그대로인 상태)이 살아 있는데도
+  stale로 판정돼 잠긴다.** 감지기를 새로 만들거나 전송 조건을 바꿀 때는 이 계약을 먼저 볼 것.
+
+  `process_detector`는 의도적으로 권한 없이
   실행된다 — `/proc/PID/exe`를 읽기 때문에 현재 사용자가 소유한 프로세스만 볼 수 있으며, root 데몬을
   보려면 sudo로 실행하도록 바꿔야 한다.
 
@@ -250,17 +286,17 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   평가는 두 단계다:
   - `evaluate_policy_node()` — 한 노드(파일/폴더)에 등록된 여러 정책 줄을 평가하고
     `policy_severity()` 순위(`show` 5 > `deny+hide`/legacy `hide` 4 > `deny` 3 > `read_only` 2 >
-    `auto_run` 1)로 하나를 고른다(`fuse_passthrough.c:445`). 정책 xattr 은 크기를 조회해
+    `auto_run` 1)로 하나를 고른다(`fuse_passthrough.c:504`). 정책 xattr 은 크기를 조회해
     `malloc` 하므로 **길이 상한이 없고**, 읽기에 실패하면 `POLICY_DENY`(fail-close)다.
     단 `ENOENT`(아직 없는 경로)는 `ENODATA` 와 같이 통과다 — `create`/`rename_to` 는
     없는 경로를 판정하므로, 막으면 **마운트에서 새 파일을 못 만든다**(2026-08-26 수정).
     문맥은 `shm_snapshot()`으로 **노드당 한 번만** 세마포어 안에서 복사해 모든 줄이 같은
-    문맥으로 판정된다. **`api_server.py`의 미리보기(`_policy_severity()`)는 아직 hide를
+    문맥으로 판정된다(왜 복사해서 쓰는지는 `Doc/claude/문맥_스냅샷.md`). **`api_server.py`의 미리보기(`_policy_severity()`)는 아직 hide를
     구분하지 않아** `deny` vs `deny+hide`가 같이 걸리면 화면 표시가 데몬 판정과 갈릴 수 있다
     (결함 F-13, 차단 여부는 동일).
   - `resolve_policy()` — 대상 경로 → 부모 → 루트 순으로 올라가며 가장 가까운 유효 정책을 찾는다
     (폴더 정책 상속). **`POLICY_ALLOW`가 아닌 상태를 처음 만난 노드에서 즉시 멈춘다**
-    (`fuse_passthrough.c:639`). `show`와 `auto_run`도 `ALLOW`가 아니므로 **자식의 그 한 줄이
+    (`fuse_passthrough.c:664`). `show`와 `auto_run`도 `ALLOW`가 아니므로 **자식의 그 한 줄이
     조상 탐색을 끊는다 — 부모의 `deny`/`read_only`를 아예 안 본다.**
     이는 **의도된 설계**다(`PolicyPriorityDesign.md` 규칙 4: "자기 자신에게 매치되는
     `auto_run` 줄이 있으면 … 조상 탐색을 멈춘다"). 그래야 막아둔 폴더 안의 파일을
@@ -272,29 +308,96 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   `POLICY_DENY`(2), `POLICY_READ_ONLY`(3), `POLICY_DENY_HIDE`(4), `POLICY_SHOW`(5),
   `POLICY_AUTO_RUN`(6).
 
-  게이트가 걸린 콜백은 `open`/`read`/`write`/`truncate`/`create`/`unlink`/`rename`/`mkdir`/
+  **문맥 갱신시간 초과 차단**(2026-09-20 확인 — 구현돼 있다. 문서 네 곳이 "미구현"으로
+  남아 있던 것을 같은 날 정정했다) — 줄 하나를 평가할 때 조건 비교와 `mode` 적용보다
+  **먼저** `policy_context_timeout()`이 돈다. 그 줄이 **실제로 참조하는 축**의
+  `*_updated_at`이 임계를 넘었으면 조건과 무관하게 `POLICY_DENY`이고, 액션 문자열은
+  `CONTEXT_TIMEOUT`(`POLICY_ACTION_CONTEXT_TIMEOUT`, `policy_eval.h:10`)다
+  (`policy_eval.c:571`). **감지기를 죽여 문맥을 얼리는 우회를 막는 fail-close**다 —
+  정책을 건드리지 않고 판정을 고정하는 것이 원래 가능했다.
+  **이 문자열은 20바이트를 넘으면 안 된다** — 팝업 메시지의 액션 칸(`DGRAM_External.ops`)이
+  20바이트라, 길면 잘린 채 전달된다.
+
+  | 축 | 임계 | 보는 필드 |
+  |---|---|---|
+  | `bt` | 30초 | `bt_updated_at` |
+  | `wifi` | 90초 | `wifi_updated_at` |
+  | `process` | 5초 | `process_updated_at` |
+  | `device` | 30초 | `device_updated_at` |
+  | `network` 의 `gw:`/`subnet:`/`vpn:` | 90초 | `gateway_updated_at` |
+  | `network` 의 `connected_wifi:` | 90초 | `connected_wifi_updated_at` |
+  | `network` 의 `connected_bt:` | 30초 | `connected_bt_updated_at` |
+
+  상수는 `policy_eval.c:381-385`에 있다. `network` 필드는 **토큰별로 갈라서** 각기 다른
+  타임스탬프를 본다(`:464-489`).
+  - **조건이 `X`(무제약)인 축은 검사하지 않는다.** 안 그러면 감지기 없이 도는
+    `./test.sh webui` 구성과 시간 조건만 쓰는 정책까지 전부 잠긴다.
+  - 갱신시각이 `0`(감지기가 한 번도 안 뜸)이거나 **미래**인 것도 stale로 친다.
+  - 그래서 `gateway_detector`(30초)와 `dev_detector`(10초)의 **주기 재전송이 전제 조건**이다.
+    값이 안 변해도 보내야 조용한 축이 오판으로 잠기지 않는다.
+  - **막힌 이유가 팝업에서 구분된다** (2026-09-22 — 차단 세 경로(`caf_read`·`caf_open`·
+    `check_modification_policy`)가 전부 판정 액션을 그대로 실어 보내고, `show_popup()` 이
+    `CONTEXT_TIMEOUT` 을 받으면 제목·문구를 갈라 보여준다. **수신 쪽 `valid_actions` 에
+    넣지 않으면 조용히 사라진다** — 필터가 `DENY`/`hide`/`read_only` 만 통과시킨다).
+    `read_only` 는 예전부터 `read_only_BLOCK` 으로 갈려 있었다.
+  - **`read` 캐시도 stale 을 본다** (2026-09-20 구현·실측 — `ctx_watch()` 가 `memcmp` 외에
+    `policy_context_stale_mask()` 의 낡음 전이·스냅샷 실패·분 경계에도 세대를 올린다.
+    열어 둔 fd 가 문맥이 낡자 1초 안에 `EACCES` 로 막혔고 `make qa` PASS 69 / FAIL 0.
+    계획서 `plans/PLAN_read캐시_신선도_2026-09-20.md`, 매트릭스 `E26`).
+  - **단 커널 페이지 캐시에서 나오는 `read` 는 못 막는다** (2026-09-20 실측 —
+    FUSE 기본 설정이라 같은 fd 로 같은 오프셋을 다시 읽으면 `caf_read` 가 **호출되지
+    않는다.** `posix_fadvise(DONTNEED)` 로 캐시를 버리면 막히고 안 버리면 계속 읽힌다.
+    **"열어놓고 나가기" 가 작은 파일에서는 그대로 뚫린다** — `caf_open` 에서
+    `fi->direct_io = 1` 이면 닫히나 성능·`mmap` 영향을 봐야 해서 보류.
+    매트릭스 `E27`, `기타/고칠것_우선순위.md` P0-38).
+  - **`api_server.py`의 미리보기와 `external_app.py`의 `auto_run`은 신선도를 보지 않는다** —
+    웹 UI 표시·자동 실행이 데몬 판정과 갈린다(매트릭스 `F10`·`H19`).
+
+  정책 검사가 걸린 콜백은 `open`/`read`/`write`/`truncate`/`create`/`unlink`/`rename`/`mkdir`/
   `rmdir`/`chmod`/`readdir`(hide)/`getattr`·`opendir`(hide 계열만 `-ENOENT`)/`setxattr`·
   `removexattr`/`copy_file_range`다. 이 중 셋은 성격이 다르다:
-  - **`read`**(`:1438`) — 이미 열어 둔 파일도 문맥이 바뀌면 여기서 막힌다. 매 read마다
-    조상까지 xattr을 훑지 않도록 `read_policy_status()`(`:1412`)가 `(문맥 세대, 경로) → 판정`을
+  - **`read`**(`:1521`) — 이미 열어 둔 파일도 문맥이 바뀌면 여기서 막힌다. 매 read마다
+    조상까지 xattr을 훑지 않도록 `read_policy_status()`(`:1477`)가 `(문맥 세대, 경로) → 판정`을
     `__thread` 1엔트리로 캐시하고, `ctx_watch()`가 변화를 감지하면 `ctx_generation`을 올려
-    무효화한다. 폴링이 0.2초이므로 **반영 지연은 최대 0.2초**.
-  - **`setxattr`/`removexattr`**(`:1682`, `:1773`) — `user.cafs.policy`는 문맥과 무관하게
+    무효화한다. **반영 지연은 문맥 변화 최대 0.2초, 정책 변경 최대 1초**.
+    **캐시는 같은 초 안에서만 쓴다(TTL 1초)**(2026-09-23 추가 — 세대가 모르는 변화가 둘이다:
+    웹 UI 의 정책 변경(백킹 파일에 직접 씀, `E28`)과 `ctx_watch` 정지(세대가 영영 안 올라
+    fail-open, `E29`). 전체 스택에서는 `process_detector` 가 1초마다 보내 세대가 이미 매초
+    오르므로 부하 차이가 없다. 2026-09-23 우분투 확인 — `make test-c` PASS, e2e PASS 77 / FAIL 0,
+    정책을 건 뒤 열어 둔 fd 가 0.4초 만에 막혔다).
+    **세대를 올리는 조건은 넷이다**(2026-09-20 확장) — 문맥 **값** 변화(`memcmp`), **낡음 상태**
+    변화(`policy_context_stale_mask()`, `policy_eval.c:401`), **스냅샷 실패**(전 축 낡음으로
+    취급), **분 경계**(시간 조건은 분 해상도라 1분마다 재평가). 판정이 값·신선도·현재
+    시각 셋에 의존하므로 `memcmp` 하나로는 원리상 모자란다 — `memcmp` 는 "달라졌나" 를
+    묻고 신선도는 "갱신되고 있나" 를 묻는다.
+    캐시는 판정 **액션 문자열도 같이** 들고 있어 `CONTEXT_TIMEOUT` 이 로그·팝업에 그대로
+    나간다. 구조와 그림은 `Doc/claude/read_판정_캐시.md`.
+  - **`setxattr`/`removexattr`**(`:1732`, `:1823`) — `user.cafs.policy`는 문맥과 무관하게
     무조건 `-EACCES`다. **마운트를 통해서는 정책을 못 바꾼다**(`api_server.py`는 백업 경로로
     직접 쓰므로 영향 없음). 다른 이름의 xattr은 일반 수정 정책 판정을 거친다.
-  - **`copy_file_range`**(`:1816`) — 원본·사본 양쪽을 판정한 뒤 커널 복사를 돌리고,
+  - **`copy_file_range`**(`:1866`) — 원본·사본 양쪽을 판정한 뒤 커널 복사를 돌리고,
     첫 조각(`off_out == 0`)에서 **원본의 정책 xattr을 사본에 승계한다.** 핸들러가 없으면
     커널이 read/write로 폴백하지만, 구현한 이상 여기서 직접 판정해야 우회가 안 생긴다.
     이 때문에 `cp`가 커널에서 이 경로로 내려가면 **사본에도 정책이 따라붙는다.**
+    (2026-09-17 실측 — Ubuntu 22.04 VM 에서 **커널이 이 콜백을 아예 안 부른다.** `cp`도
+    `os.copy_file_range()` 직접 호출도 안 탄다 — syscall 은 성공을 반환하는데
+    `op=copy_file_range` 로그가 0줄이다. 커널이 FUSE로 안 보내고 VFS에서 read/write로
+    폴백하기 때문이다. 실제로 정책을 붙이는 것은 아래 `copy_hint`이고, 이 핸들러는
+    **현재 환경에서 도달 불가**다(`E24` 🔒). 코드는 남긴다 — 커널 조건이 바뀌어 이 경로가
+    열리면 판정 없는 복사가 우회 구멍이 된다)
 
   **복사 승계**(2026-08-26 추가) — 커널이 `copy_file_range`를 안 태우면 `cp`는 데몬 눈에
   "새 파일 만들고 쓰기"로만 보여 사본에 정책이 안 붙는다. 그래서 `caf_open`이 **정책 있는
   파일을 읽기로 열 때** 그 정책을 호출자 pid·시각과 함께 8칸 배열에 적어 두고
   (`copy_hint_remember`), 같은 pid가 **5초 안에** 만든 새 파일에 붙인다
   (`copy_hint_apply`, 붙이면 `[POLICY_COPY]` 로그). 파일 관리자 붙여넣기도 같은 경로다.
+  **두 승계 경로는 로그 문자열이 다르다** — `copy_hint_apply`는 `[POLICY_COPY] path=…`(`:866`),
+  `caf_copy_file_range`는 `[POLICY_COPY] src=… dst=…`(`:1952`). 어느 쪽이 실제로 붙였는지는
+  이것으로만 갈린다(2026-09-17 확인 — `cp`는 `path=` 형식이 찍힌다. `테스트결과/09170008/`).
   한 번 쓰면 칸을 비우고, FUSE 요청 밖(단위 테스트)에서는 pid가 0이라 아무 일도 하지 않는다.
   **정책 파일을 읽은 직후 5초 안에 만든 무관한 새 파일에도 붙는다**(알려진 오탐,
   `plans/PLAN_복사시_정책승계_2026-08-26.md` 4-2 미구현).
+  동작 원리·상수 근거·경로 판별법은 `Doc/claude/복사시_정책승계.md` 에 그림과 함께 있다.
 
   거부되거나 읽기 전용 제한에 걸린 접근은 Unix 데이터그램 소켓(`EXT_SOCK_PATH`, `/tmp/caafs_ext_sock`)을 통해
   `src/external_app.py`로도 전달되어 데스크톱 팝업을 띄우며, 공유 메모리 문맥이 바뀔 때마다
@@ -317,7 +420,9 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   편집기. `Context` 구조체를 자체적으로, 더 오래된 `ctypes` 버전으로 미러링하고 있다 — **현재
   `connected_bt` 필드가 빠져 있고 `process`/`connected_Wifi` 순서도
   `caafs_struct.h`/`api_server.py`와 다르다**는 점에 주의. 정책 쪽도 `auto_close`를 독립 액션으로
-  제공하고 11필드 문자열을 생성해 WEB/API의 4액션·9/10필드 형식과 어긋난다. 구조체 레이아웃이나 정책
+  제공하고 **자체 11필드 문자열**을 생성해 WEB/API 형식과 어긋난다 — 액션이 4종이 아니고,
+  `mode:` 접미어도 `weekdays`도 없다(2026-09-13 확인 — 현행 포맷은 아래 "정책 포맷" 절 참조.
+  같은 11필드라도 **자리 배치가 다르다**). 구조체 레이아웃이나 정책
   포맷의 근거로 삼지 말고 구식/미동기화된 클라이언트로 취급할 것.
 - **`caafs_refresh.py`** → GNOME 파일(Nautilus) 파이썬 확장. `/tmp/caafs.sock`을 감시하다가 FUSE
   데몬으로부터 알림을 받으면 마운트 URI 하위에서 열려 있는 창에 `reload` 액션을 발생시킨다.
@@ -329,29 +434,51 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   하나하나를 그대로 미러링하고 있으므로, 한쪽을 바꾸면 다른 쪽도 같이 바꿔야 한다 — 그렇지 않으면
   읽기 결과가 소리 없이 어긋난다(필드가 밀리면서 바뀐 필드 이후 모든 값이 쓰레기 값이 됨). 같은
   헤더에 있는 `DGRAM_Event`는 감지기 → aggregator 소켓 메시지의 와이어 포맷이며 `DetectorType` enum으로
-  태그된다.
+  태그된다. `Context` 끝의 `*_updated_at` 7필드(`caafs_struct.h:154-160`)는 aggregator가 해당
+  섹션을 갱신할 때만 쓰며, **정책 판정이 이 값으로 신선도를 본다** — 필드를 지우거나 갱신을
+  빠뜨리면 그 축을 쓰는 정책이 전부 차단된다.
 - **`include/caafs_socket.h`**는 aggregator와 모든 감지기가 공유하는 Unix 소켓 경로(`AGGREGATOR_SOCKET`)와
   FUSE 데몬의 외부 팝업용 소켓(`EXT_SOCK_PATH`)을 정의한다.
 - **`include/shm_context.h`**는 `SHM_NAME`/`SEM_NAME`을 정의하며, aggregator(writer),
   `caafs_daemon`(reader), `api_server.py`(reader), `cli_configurator.py`(reader)가 동일하게 사용한다.
-- **`include/policy_eval.h`**는 `enum PolicyStatus`와 `policy_eval_line()`을 선언한다. 구현은
-  `src/policy_eval.c`에 있고 `caafs_daemon`과 `tests/c/test_fuse_policy.c`가 함께 사용한다.
+  **세그먼트 크기가 `sizeof(Context)`와 다르면 `caafs_daemon`은 마운트하지 않고 종료
+  코드 1로 끝난다**(`main()`의 `shm_check_size_before_mount()`) — 터미널에 원인과 조치를,
+  `fuse_log.txt`에 `shm size mismatch … refusing to start`를 남긴다. 그대로 읽으면
+  세그먼트가 작을 땐 `SIGBUS`로 죽고 클 땐 필드가 어긋난 값으로 판정하기 때문이다
+  (2026-09-23 추가·실측 — 100B·1MB 시작 거부, 세그먼트 없음 정상 마운트. `테스트결과/09231509/`).
+  **세그먼트가 없으면(수집기 미실행) 예전처럼 마운트한다.** 마운트 뒤 `shm_attach()`에서도
+  한 번 더 보고, 그때 다르면 종료 대신 매핑만 하지 않는다(정책 파일 거부).
+  크기가 다른 것은 **수집기와 데몬이 서로 다른 `caafs_struct.h`로 빌드됐다**는 뜻이다 —
+  루트 `Makefile`의 `%.o:%.c` 규칙에 헤더 의존성이 없어 헤더만 바꾸면 둘 다 재빌드되지 않고,
+  한쪽 `.c`만 고치면 그쪽만 새 헤더로 빌드된다. **헤더를 바꿨으면 `make clean && make`.**
+  `fake_context.py`는 `api_server.py`의 `ctypes` 사본으로 크기를 정하므로, 사본이 어긋나면
+  e2e 에서 데몬이 안 뜬다. 크기는 같고 필드 순서·타입만 다른 경우는 못 잡는다.
+- **`include/policy_eval.h`**는 `enum PolicyStatus`, 액션 문자열 상수
+  `POLICY_ACTION_CONTEXT_TIMEOUT`(`"CONTEXT_TIMEOUT"`), `policy_eval_line()`과
+  `policy_eval_line_at()`을 선언한다. 구현은 `src/policy_eval.c`에 있고 `caafs_daemon`과
+  `tests/c/test_fuse_policy.c`가 함께 사용한다.
 - **`include/action_event.h`**는 `ActionEvent`/`ActionType`을 정의하지만 **현재 어느 소스에서도
   include하지 않는다**(미사용 헤더).
 
 ### 정책 포맷 (`user.cafs.policy` xattr)
 
-파이프(`|`)로 구분되며, 개별 백업 파일에 줄바꿈으로 구분된 규칙 한 줄씩 설정된다. **현재 정식
-포맷은 9필드(옵션 포함 시 10필드)다** — `api_server.py`의 `format_policy_string()`이 항상 이 형태로
-직렬화한다:
+파이프(`|`)로 구분되며, 개별 백업 파일에 줄바꿈으로 구분된 규칙 한 줄씩 설정된다.
+**현재 정식 포맷은 조건 9필드 + 선택 필드 2개 + `mode:` 접미어다** —
+`api_server.py`의 `format_policy_string()`이 항상 이 형태로 직렬화한다
+(2026-09-13 갱신 — `weekdays`·`mode:` 반영):
 
 ```
-rule_id|start|end|wifi|bt|process|network|device|action[|option]
+rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode:match|mismatch
 ```
+
+- `option`은 `action`이 `deny`/`auto_run`일 때만 붙는다
+- `weekdays`는 `X`가 아닐 때만 붙는다
+- **`mode:`는 항상 마지막에 붙는다.** 값이 아니라 **접두어**이므로 `|match|`가 아니라
+  `|mode:match|`로 쓴다 — 파서가 마지막 필드의 `mode:` 접두어로 판별한다
 
 | 필드 | 의미 | 값 예시 |
 |---|---|---|
-| `start` / `end` | 시각 범위, 쉼표로 여러 구간. `H` 또는 `H:M` — **분을 안 적으면 00분**(`18` = 18:00) | `9,13` / `12:30,18` |
+| `start` / `end` | 시각 범위, 쉼표로 여러 구간. `H` 또는 `H:MM` — **분은 두 자리·1분 단위**. 분을 안 적으면 00분(`18` = 18:00) | `9,13` / `09:15,22:30` |
 | `wifi` | 주변 WiFi BSSID 목록 | `aa:bb:cc:dd:ee:ff` |
 | `bt` | 주변 블루투스 MAC 목록 | `11:22:33:44:55:66` |
 | `process` | 실행 중 프로세스 경로 목록 | `/usr/bin/chrome` |
@@ -359,6 +486,8 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
 | `device` | 연결 장치 조건 | `device:<subsystem>:<model>:<serial>:<name>` |
 | `action` | `deny` / `read_only` / `auto_run` / `show` | — |
 | `option` | `true`/`false`. `deny`면 `hide`, `auto_run`이면 `auto_close` | — |
+| `weekdays` | **ISO 요일 CSV(월=1 … 일=7).** 제약 없으면 생략하거나 `X` | `1,2,3,4,5` |
+| `mode` | `mode:match`(조건이 맞을 때) / `mode:mismatch`(조건에서 **벗어났을 때**) | `mode:mismatch` |
 
 - **공식 액션은 4가지**(`api_server.py`의 `VALID_ACTIONS`): `deny`, `read_only`, `auto_run`, `show`.
   `hide`와 `auto_close`는 독립 액션이 아니라 10번째 `option` 필드로 표현되는 옵션이다. 예전 액션
@@ -367,9 +496,30 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option]
 - 어느 조건 필드든 `X`(또는 빈 값)이면 "제약 없음" / 항상 매칭됨을 뜻한다. 조건들은 전부 **AND**로
   결합된다.
 - 시간 범위는 넘어갈 수 있다: `start > end`이면 `분 >= start || 분 <= end`로 매칭한다(밤을 넘기는
-  범위).
-- 하위 호환: 4 / 6 / 7 / 8필드 옛 포맷도 여전히 파싱된다. 7필드는 마지막 값이 `true`/`false`인지에
-  따라 `...|process|action` 인지 `...|action|option` 인지 구분한다.
+  범위). **밤을 넘긴 구간에 요일 조건이 걸리면 시작한 날의 요일로 판정한다**
+  (`policy_eval.c:200` — 금요일 23시 시작 구간은 토요일 새벽까지 "금요일"이다).
+- **분은 1분 단위다**(2026-09-16 변경 — 한동안 30분 슬롯(`:00`/`:30`)만 받았고 옛 `18` 을
+  18:59 로 읽었다. 지금은 `09:15` 같은 값이 그대로 저장·판정되고 `18` 은 18:00 이다.
+  ~~**이미 저장된 `H` 형식 정책은 끝이 59분 짧아졌으니** 시연 전에 걸어둔 정책을 한 번 확인할 것.~~
+  (2026-09-16 — 해당 없다. 백킹 루트가 `/tmp/fuse_root` 라 재부팅마다 비므로 남아 있는 옛 정책이 없다)
+  계획서 `plans/PLAN_시간조건_분단위복원_2026-09-16.md`).
+  웹 UI 는 `<input type="time">` 한 칸으로 받는다 — 값이 24시간 `HH:MM` 이라 저장 포맷과 같다
+- **`mode:mismatch`는 조건이 하나라도 어긋나면 적용된다.** "이 문맥을 벗어나면 잠근다"를
+  표현하는 수단이며, 조건 필드는 여전히 **긍정으로만** 쓴다(조건별 부정 문법은 없다).
+  **조건이 하나도 없는 `mismatch`는 거부된다** — 파서·API·`auto_run` 세 경로가 모두 막는다.
+  "조건 없음 + 벗어남"은 논리적으로 "항상 차단"이라 실수로만 만들어지는 정책이기 때문이다.
+- 하위 호환: 4 / 6 / 7 / 8 / 9 / 10 / 11필드 옛 포맷도 여전히 파싱되며, `mode:`가 없으면
+  `match`로 읽는다. 7필드는 마지막 값이 `true`/`false`인지에 따라 `...|process|action` 인지
+  `...|action|option` 인지 구분하고, 10필드는 마지막 값이 `true`/`false`면 `option`,
+  아니면 `weekdays`다.
+- **필드 수를 세는 기준이 두 가지다** — C 파서는 `mode:`를 떼어낸 뒤의 개수
+  (`format_part_count`)로 분기하고, 저장된 문자열은 `mode:`를 포함한다.
+  C 파서는 총 12필드를 넘으면 `POLICY_ALLOW`를 반환한다(`policy_eval.c:427-438`).
+- **한 파일의 정책 blob 전체는 3900B 를 넘을 수 없다**(2026-09-16 추가 —
+  `api_server.py`의 `MAX_POLICY_BLOB_BYTES`. ext4 xattr 한 블록(4096B)에서 헤더·엔트리·이름
+  몫과 C 고정 버퍼(`fuse_passthrough.c`의 `COPY_HINT_MAX` 4096) 여유를 뺀 값이다.
+  넘으면 `setxattr` 전에 `400 policy_too_long`이고, 통과해도 파일시스템이 거부하면
+  (`ENOSPC`/`E2BIG`/`ERANGE`) 역시 400이다. 규칙을 더 걸려면 기존 규칙을 지워야 한다)
 - 이 포맷은 **세 곳에서 각각 독립적으로 파싱된다** — C의 `src/policy_eval.c`
   (`policy_eval_line()`, FUSE 데몬과 C 테스트가 공유), Python의 `api_server.py`
   (`parse_policy_string()` / `format_policy_string()`), 그리고 `external_app.py`의

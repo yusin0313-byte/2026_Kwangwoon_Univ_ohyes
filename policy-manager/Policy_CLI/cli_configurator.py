@@ -1,4 +1,5 @@
 import os
+import sys
 from rich.console import Console
 from rich.table import Table
 from rich.panel import Panel
@@ -27,6 +28,43 @@ SEM_NAME = "/caafs_sema"
 
 # 실제 공유 메모리를 읽으려면 False
 TEST_MODE = False
+
+
+def has_policy_admin_privileges(platform_name=None, geteuid=None):
+    """Linux 실사용에서는 root만 허용하고 Windows 테스트는 명시적으로 분리한다.
+
+    geteuid 인자를 받을 수 있어 실제 권한을 바꾸지 않고 단위 테스트할 수 있다.
+    """
+    platform_name = platform_name or sys.platform
+    if not platform_name.startswith("linux"):
+        return True
+    effective_uid = geteuid or os.geteuid
+    return effective_uid() == 0
+
+
+def resolve_policy_storage_target(target_file):
+    """FUSE 마운트 경로는 동일 상대경로의 백업 저장소 파일로 변환한다.
+
+    FUSE는 정책 xattr 직접 변경을 차단하므로 root라도 마운트 경로에 setxattr하면
+    실패한다. 백업 파일에 xattr만 쓰며 chmod/chown은 하지 않아 기존 소유권을 보존한다.
+    """
+    mount_root = os.path.realpath(os.environ.get("CAAFS_FILE_ROOT", "/tmp/fuse_mount"))
+    backing_root = os.path.realpath(
+        os.environ.get("CAAFS_POLICY_BACKING_ROOT", "/tmp/fuse_root")
+    )
+    target_realpath = os.path.realpath(target_file)
+    try:
+        target_in_mount = os.path.commonpath([mount_root, target_realpath]) == mount_root
+    except ValueError:
+        # Windows의 서로 다른 drive처럼 commonpath를 계산할 수 없으면 기존 경로를 쓴다.
+        target_in_mount = False
+    if target_in_mount:
+        relative_path = os.path.relpath(target_realpath, mount_root)
+        storage_target = os.path.realpath(os.path.join(backing_root, relative_path))
+        if os.path.commonpath([backing_root, storage_target]) != backing_root:
+            raise ValueError("정책 대상이 백업 저장소 밖을 가리킵니다.")
+        return storage_target
+    return target_realpath
 
 
 # --- 1:1 메모리 매핑 구조체 정의 ---
@@ -668,10 +706,11 @@ class LightweightMVPConfigurator:
         )
 
         xattr_value = policy_string.encode("utf-8")
+        storage_target = resolve_policy_storage_target(target_file)
 
         try:
             os.setxattr(
-                target_file,
+                storage_target,
                 self.xattr_key,
                 xattr_value
             )
@@ -943,8 +982,9 @@ class LightweightMVPConfigurator:
             return
 
         try:
+            storage_target = resolve_policy_storage_target(target_file)
             os.removexattr(
-                target_file,
+                storage_target,
                 self.xattr_key
             )
 
@@ -983,5 +1023,11 @@ class LightweightMVPConfigurator:
 
 
 if __name__ == "__main__":
+    if not has_policy_admin_privileges():
+        Console().print(
+            "[bold red]오류: 기존 CLI 정책 설정기는 관리자 권한으로 실행해야 합니다. "
+            "sudo를 사용하세요.[/bold red]"
+        )
+        raise SystemExit(1)
     app = LightweightMVPConfigurator()
     app.run()
