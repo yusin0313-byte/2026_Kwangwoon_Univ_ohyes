@@ -14,6 +14,7 @@
 
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include "tail_latency_trace.h"
 
 #define MAX_DEVICE 256
 
@@ -58,7 +59,6 @@ static int send_top20(void)
     memset(&dgram, 0, sizeof(dgram));
     dgram.type = BT;
     dgram.timestamp = time(NULL);
-
     /* 유효 개수만 복사한다. table 에서 장치를 뺄 때(중복 정리·EXPIRE_SEC 만료)
        마지막 원소를 끌어와 덮고 table_size 만 줄이므로, table[table_size] 이후
        슬롯에는 옛 데이터가 그대로 남는다. 그걸 같이 실어 보내면 소비자가
@@ -70,6 +70,7 @@ static int send_top20(void)
        전송 버퍼는 MAX_BT_DEVICE(20) 칸이다. */
     int valid = table_size < MAX_BT_DEVICE ? table_size : MAX_BT_DEVICE;
     memcpy(dgram.data.bt, table, sizeof(BTDevice) * valid);
+    tail_trace_prepare_dgram(&dgram, tail_trace_monotonic_ns());
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
         (struct sockaddr *)&addr, sizeof(addr));
@@ -110,6 +111,7 @@ static int send_connected(void)
     dgram.type = CONNECTED_BT;
     dgram.timestamp = time(NULL);
     memcpy(dgram.data.connected_bt, connected, sizeof(BTDevice) * MAX_CONNECTED_BT);
+    tail_trace_prepare_dgram(&dgram, tail_trace_monotonic_ns());
 
     int ret = sendto(aggregator_sock_fd, &dgram, sizeof(dgram), 0,
         (struct sockaddr *)&addr, sizeof(addr));
@@ -495,6 +497,7 @@ static gchar *find_adapter_path(GDBusConnection *connection)
 
 int main(void)
 {
+    tail_trace_init("detector_bt");
     setlocale(LC_ALL, "");
 
     if (set_socket() < 0) {

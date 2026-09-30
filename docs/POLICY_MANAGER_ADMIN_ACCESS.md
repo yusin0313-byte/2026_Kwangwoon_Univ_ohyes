@@ -79,6 +79,25 @@ sudo ./policy-manager/caafs-policy-manager revoke
 
 `status`는 키 내용, 토큰, 세션 ID를 출력하지 않는다.
 
+### 운영 배포 시 CLI 신뢰 경계
+
+저장소 안의 상대경로 명령은 개발·시연용이며, **root가 실행하기 전에 checkout과 CLI 파일을 신뢰할 수
+있어야 한다.** 일반 사용자가 수정할 수 있는 스크립트를 그대로 `sudo`로 실행하면 그 사용자가
+스크립트를 바꿔 root 코드를 실행할 수 있으므로 관리자 승인 모델이 성립하지 않는다.
+
+운영 환경에서는 관리자가 검토한 CLI를 root 소유 경로에 설치하고 그 복사본만 실행한다.
+
+```bash
+sudo install -o root -g root -m 0755 \
+  ./policy-manager/caafs-policy-manager /usr/local/sbin/caafs-policy-manager
+sudo /usr/local/sbin/caafs-policy-manager setup
+sudo /usr/local/sbin/caafs-policy-manager open
+sudo /usr/local/sbin/caafs-policy-manager revoke
+```
+
+업데이트할 때도 새 파일을 먼저 검토한 뒤 `install`로 교체한다. 저장소의 일반 사용자 소유 파일을
+root 소유 설치본에 자동 동기화하지 않는다.
+
 ## 네트워크와 설정
 
 기본 바인딩은 Flask `127.0.0.1:5000`, Vite `127.0.0.1:5173`이다. CORS와 Origin 검사는
@@ -114,6 +133,15 @@ sudo ./policy-manager/caafs-policy-manager revoke
 - 이 인증은 웹/UI와 Flask 정책 API 접근을 보호한다. **백업 저장소 파일의 소유자는
   `user.cafs.policy` xattr을 백업 경로에서 직접 변경할 수 있다.** 저장소 소유권 분리, privileged
   broker 또는 다른 xattr namespace를 통한 보호는 별도의 보안 과제다.
+- Flask/API 소스, 실행 스크립트와 프로세스를 동일한 일반 사용자가 임의로 교체·종료할 수 있는
+  환경에서는 이 기능이 그 사용자에 대한 강한 OS 보안 경계가 되지 않는다. 운영 배포에서는 프로그램
+  파일과 service unit은 root 소유·일반 사용자 쓰기 불가로 설치하고, 서비스 프로세스만 제한된 전용
+  사용자로 실행해야 한다. 이 조치는 API를 root로 실행하라는 뜻이 아니다.
+- 현재 서버 측 세션은 프로세스 메모리에만 있다. 단일 Flask 프로세스에는 적합하지만 다중 worker로
+  확장하면 worker마다 세션과 사용 완료 JTI가 달라질 수 있으므로 공유 저장소 또는 단일 인증 worker가
+  필요하다.
+- Flask와 Vite의 내장 개발 서버는 loopback 개발·시연용이다. 외부 노출이 필요하면 TLS와 방화벽뿐
+  아니라 신뢰할 수 있는 WSGI/정적 파일 서버, 정확한 Origin과 `Secure` 쿠키 설정을 함께 적용한다.
 - 로컬 root는 신뢰 경계 안에 있다. root는 개인키와 프로세스 메모리, 파일시스템에 접근할 수 있으므로
   이 모델은 악의적인 root를 방어하지 않는다.
 

@@ -8,23 +8,28 @@ SRCS := bt_detector_dbus.c
 OBJS := $(SRCS:.c=.o)
 
 TARGET := bt_detector_dbus wifi_detector process_detector gateway_detector dev_detector
+TRACE_SRC := ../src/tail_latency_trace.c
+TRACE_OBJ := tail_latency_trace.o
 
 all: $(TARGET)
 
-bt_detector_dbus: bt_detector_dbus.o
-	$(CC) $(CFLAGS) -o $@ bt_detector_dbus.o $(LDFLAGS)
+bt_detector_dbus: bt_detector_dbus.o $(TRACE_OBJ)
+	$(CC) $(CFLAGS) -o $@ bt_detector_dbus.o $(TRACE_OBJ) $(LDFLAGS) -lrt
 
-wifi_detector: wifi_detector.o
-	$(CC) $(CFLAGS) -o $@ wifi_detector.o $(LDFLAGS)
+wifi_detector: wifi_detector.o $(TRACE_OBJ)
+	$(CC) $(CFLAGS) -o $@ wifi_detector.o $(TRACE_OBJ) $(LDFLAGS) -lrt
 
-process_detector: process_detector.o
-	$(CC) $(CFLAGS) -o $@ process_detector.o $(LDFLAGS)
+process_detector: process_detector.o $(TRACE_OBJ)
+	$(CC) $(CFLAGS) -o $@ process_detector.o $(TRACE_OBJ) $(LDFLAGS) -lrt
 
-gateway_detector: gateway_detector.o
-	$(CC) $(CFLAGS) -o $@ gateway_detector.o $(LDFLAGS)
+gateway_detector: gateway_detector.o $(TRACE_OBJ)
+	$(CC) $(CFLAGS) -o $@ gateway_detector.o $(TRACE_OBJ) $(LDFLAGS) -lrt
 
-dev_detector: dev_detector.o
-	$(CC) $(CFLAGS) -o $@ dev_detector.o $(LDFLAGS) $(LDFLAGS_UDEV)
+dev_detector: dev_detector.o $(TRACE_OBJ)
+	$(CC) $(CFLAGS) -o $@ dev_detector.o $(TRACE_OBJ) $(LDFLAGS) $(LDFLAGS_UDEV) -lrt
+
+$(TRACE_OBJ): $(TRACE_SRC)
+	$(CC) $(CFLAGS) -c -o $@ $(TRACE_SRC)
 
 %.o:%.c
 	$(CC) $(CFLAGS) -c -o $@ $<

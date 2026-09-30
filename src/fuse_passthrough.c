@@ -36,6 +36,7 @@
 #include "caafs_socket.h"
 #include "caafs_struct.h"
 #include "policy_eval.h"
+#include "tail_latency_trace.h"
 
 /*=========================== 기타 함수 =================================*/
 
@@ -286,6 +287,20 @@ static void write_policy_trace(const char *fmt, ...)
 static Context *shm_context = NULL;
 static sem_t *shm_sema = NULL;
 
+/* FUSE worker마다 open 1건의 판정 구간을 보관한다. 다중 worker가 서로 덮어쓰지 않는다. */
+struct policy_trace_scope {
+    int active;
+    int has_state;
+    uint64_t start_monotonic_ns;
+    uint64_t semaphore_wait_ns;
+    TailTraceState state;
+    char path[PATH_MAX];
+};
+
+static __thread struct policy_trace_scope policy_trace_scope;
+static __thread TailTraceState last_snapshot_trace_state;
+static __thread int last_snapshot_trace_valid = 0;
+
 static int external_fd = -1;
 static struct sockaddr_un external_dst_addr;
 
@@ -374,14 +389,36 @@ static int shm_snapshot(Context *out_context)
         return -1;
     }
 
+    int trace_active = tail_trace_enabled();
+    uint64_t wait_start = trace_active ? tail_trace_monotonic_ns() : 0;
+
     if (sem_wait(shm_sema) == -1) {
         return -1;
     }
 
+    uint64_t acquired_at = trace_active ? tail_trace_monotonic_ns() : 0;
+
     memcpy(out_context, shm_context, sizeof(Context));
+
+    TailTraceState trace_state;
+    int trace_state_valid = trace_active &&
+        tail_trace_snapshot_shared(&trace_state) == 0;
 
     if (sem_post(shm_sema) == -1) {
         return -1;
+    }
+
+    last_snapshot_trace_valid = trace_state_valid;
+    if (trace_state_valid) {
+        last_snapshot_trace_state = trace_state;
+        if (policy_trace_scope.active && !policy_trace_scope.has_state) {
+            policy_trace_scope.state = trace_state;
+            policy_trace_scope.has_state = 1;
+            policy_trace_scope.semaphore_wait_ns = acquired_at - wait_start;
+            tail_trace_emit_at("fuse_context_change_detected", &trace_state,
+                               policy_trace_scope.path, -1, "observed", 0,
+                               "source=request_snapshot", acquired_at);
+        }
     }
 
     return 0;
@@ -390,6 +427,49 @@ static int shm_snapshot(Context *out_context)
 /* 문맥이 바뀔 때마다 ctx_watch() 가 1 올린다. read 판정 캐시의 유효성 판단용. */
 static _Atomic unsigned long ctx_generation = 0;
 static _Atomic unsigned long policy_generation = 1;
+
+static void tail_policy_trace_begin(const char *path)
+{
+    if (!tail_trace_enabled()) {
+        return;
+    }
+
+    memset(&policy_trace_scope, 0, sizeof(policy_trace_scope));
+    policy_trace_scope.active = 1;
+    policy_trace_scope.start_monotonic_ns = tail_trace_monotonic_ns();
+    snprintf(policy_trace_scope.path, sizeof(policy_trace_scope.path), "%s",
+             path == NULL ? "" : path);
+}
+
+static void tail_policy_trace_finish(int policy_status)
+{
+    if (!policy_trace_scope.active) {
+        return;
+    }
+
+    const TailTraceState *state = policy_trace_scope.has_state
+        ? &policy_trace_scope.state : NULL;
+    char detail[96];
+    snprintf(detail, sizeof(detail), "semaphore_wait_ns=%llu",
+             (unsigned long long)policy_trace_scope.semaphore_wait_ns);
+    tail_trace_emit_at("policy_resolution_start", state, policy_trace_scope.path,
+                       -1, "started", 0, detail,
+                       policy_trace_scope.start_monotonic_ns);
+    tail_trace_emit("policy_resolution_end", state, policy_trace_scope.path,
+                    policy_status, "resolved", 0, detail);
+}
+
+static void tail_policy_trace_eacces(int policy_status)
+{
+    if (!policy_trace_scope.active) {
+        return;
+    }
+
+    tail_trace_emit("fuse_open_returns_EACCES",
+                    policy_trace_scope.has_state ? &policy_trace_scope.state : NULL,
+                    policy_trace_scope.path, policy_status, "EACCES", EACCES, "");
+    policy_trace_scope.active = 0;
+}
 
 static int notify_external(const char *opcode, const char *path)
 {
@@ -469,6 +549,11 @@ static void *ctx_watch(void *arg)
 
             if (value_changed) {
                 prev = current;
+                if (last_snapshot_trace_valid) {
+                    tail_trace_emit("fuse_context_change_detected",
+                                    &last_snapshot_trace_state, NULL, -1,
+                                    "observed", 0, "source=watcher");
+                }
             }
 
             prev_stale = stale;
@@ -1932,6 +2017,10 @@ static void *caf_init(struct fuse_conn_info *conn,
 
     shm_attach();
 
+    if (tail_trace_attach_shared_reader() != 0 && tail_trace_enabled()) {
+        write_log("[TRACE] trace shared memory attach failed; trace is incomplete");
+    }
+
     int thread_result = pthread_create(&ctx_watch_tid,
                                        NULL,
                                        ctx_watch,
@@ -1979,6 +2068,7 @@ static void caf_destroy(void *private_data)
         shm_sema = NULL;
     }
 
+    tail_trace_close();
     policy_cache_destroy();
 
     write_log("op=destroy path=/ result=0");
@@ -2608,10 +2698,14 @@ static int caf_open(const char *path,
     char action[64];
     memset(action, 0, sizeof(action));
 
+    tail_policy_trace_begin(path);
+
     int policy_status =
         resolve_policy(path,
                        action,
                        NULL);
+
+    tail_policy_trace_finish(policy_status);
 
     if (policy_status == POLICY_DENY ||
         policy_status == POLICY_DENY_HIDE) {
@@ -2623,6 +2717,8 @@ static int caf_open(const char *path,
 
         notify_external(action[0] != '\0' ? action : "DENY_ACCESS", path);
 
+        tail_policy_trace_eacces(policy_status);
+
         return -EACCES;
     }
 
@@ -2632,6 +2728,8 @@ static int caf_open(const char *path,
                       path);
 
             notify_external("read_only_BLOCK", path);
+
+            tail_policy_trace_eacces(policy_status);
 
             return -EACCES;
         }
@@ -2669,6 +2767,8 @@ static int caf_open(const char *path,
     write_log("op=open path=%s flags=%d result=0",
               path,
               fi->flags);
+
+    policy_trace_scope.active = 0;
 
     return 0;
 }
@@ -3341,6 +3441,7 @@ int main(int argc, char *argv[])
     /* fuse_main 안에서 chdir("/") 이 일어나기 전에 로그 경로를 굳힌다 */
     init_log_path();
     init_policy_runtime_options();
+    tail_trace_init("fuse");
 
     /* 공유 메모리 크기가 어긋났으면 마운트하지 않고 끝낸다.
        fuse_main 이후(caf_init)에 끝내면 마운트가 반쯤 걸린 채 죽으므로 여기서 한다. */

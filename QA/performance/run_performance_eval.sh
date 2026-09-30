@@ -24,6 +24,7 @@ RUNS=100
 LARGE_MIB=64
 OUTPUT_ROOT="$REPO_ROOT/QA/.artifacts/performance"
 QUICK=0
+TRACE_TAIL_LATENCY=0
 WARMUP=0
 POLICY_CACHE="on"
 POLICY_CACHE_PROFILE=0
@@ -49,6 +50,7 @@ usage() {
   --profile-ptrace-wrapper PATH
                   별도 진단 daemon wrapper를 사용하고 gdb로 실제 카운터를 읽음
   --quick         사전 점검용: 10회, 8 MiB. 결과 보고서에 비공식으로 표기됨
+  --trace-tail-latency  꼬리 지연 원인 추적 CSV를 별도 생성(공식 수치 비교용 아님)
   -h, --help      이 도움말 표시
 
 사전 조건:
@@ -102,6 +104,10 @@ while [ "$#" -gt 0 ]; do
             QUICK=1
             RUNS=10
             LARGE_MIB=8
+            shift
+            ;;
+        --trace-tail-latency)
+            TRACE_TAIL_LATENCY=1
             shift
             ;;
         -h|--help)
@@ -184,8 +190,14 @@ OUT_DIR="$OUTPUT_ROOT/$RUN_ID"
 RAW_DIR="$OUT_DIR/raw"
 WARMUP_DIR="$OUT_DIR/warmup"
 CHART_DIR="$OUT_DIR/charts"
-POLICY_GENERATION_FILE="$OUT_DIR/policy-generation"
 mkdir -p "$RAW_DIR" "$WARMUP_DIR" "$CHART_DIR"
+# FUSE daemon은 결과 폴더로 chdir하므로, 자식에게 전달할 trace 출력 경로는
+# 반드시 절대 경로여야 한다. 상대 경로면 daemon이 다른 위치를 찾아 CSV를 못 연다.
+OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
+RAW_DIR="$OUT_DIR/raw"
+WARMUP_DIR="$OUT_DIR/warmup"
+CHART_DIR="$OUT_DIR/charts"
+POLICY_GENERATION_FILE="$OUT_DIR/policy-generation"
 
 EXEC_LOG="$OUT_DIR/execution.log"
 exec > >(tee "$EXEC_LOG") 2>&1
@@ -201,6 +213,7 @@ IPC_CREATED=0
 FS_RAW="$RAW_DIR/filesystem_operations.csv"
 TRANSITION_RAW="$RAW_DIR/context_to_block.csv"
 SCALABILITY_RAW="$RAW_DIR/scalability.csv"
+TRACE_MEASUREMENT_RAW="$RAW_DIR/tail_latency_trace.measurement.csv"
 SCALABILITY_WARMUP_RAW="$WARMUP_DIR/inheritance_depth.csv"
 
 cleanup() {
@@ -239,6 +252,15 @@ cleanup() {
     if [ "$IPC_CREATED" -eq 1 ]; then
         python3 "$REPO_ROOT/QA/tools/fake_context.py" --unlink >>"$EXEC_LOG" 2>&1 || true
     fi
+    if [ "$TRACE_TAIL_LATENCY" -eq 1 ]; then
+        python3 - <<'PY' >>"$EXEC_LOG" 2>&1 || true
+import posix_ipc
+try:
+    posix_ipc.unlink_shared_memory('/caafs_tail_latency_trace')
+except posix_ipc.ExistentialError:
+    pass
+PY
+    fi
     exit "$status"
 }
 trap cleanup EXIT INT TERM
@@ -256,6 +278,7 @@ write_environment() {
         printf '%-22s %s\n' '상속 깊이만 측정' "$ONLY_INHERITANCE_DEPTH"
         printf '%-22s %s MiB\n' '대용량 파일' "$LARGE_MIB"
         printf '%-22s %s\n' '공식 평가 가능' "$([ "$RUNS" -ge 100 ] && [ "$QUICK" -eq 0 ] && printf yes || printf no)"
+        printf '%-22s %s\n' '꼬리 지연 trace' "$([ "$TRACE_TAIL_LATENCY" -eq 1 ] && printf enabled || printf disabled)"
         printf '\n## 시스템\n\n```text\n'
         uname -a
         printf '\n## CPU\n\n'
@@ -531,7 +554,7 @@ measure_context_to_block() {
     set_policy_blob "$target_backing" \
         'transition|X|X|AA:BB:CC:DD:EE:FF|X|X|X|X|deny'
 
-    python3 - "$REPO_ROOT" "$VIEW_DIR/data/context_transition_target.txt" "$TRANSITION_RAW" "$RUNS" <<'PY'
+    python3 - "$REPO_ROOT" "$VIEW_DIR/data/context_transition_target.txt" "$TRANSITION_RAW" "$RUNS" "$TRACE_TAIL_LATENCY" "$TRACE_MEASUREMENT_RAW" "$RUN_ID" <<'PY'
 import argparse
 import csv
 import ctypes
@@ -540,10 +563,46 @@ import os
 import sys
 import time
 
-repo, target, output, runs = sys.argv[1:]
+repo, target, output, runs, trace_enabled, trace_output, run_id = sys.argv[1:]
 runs = int(runs)
+trace_enabled = trace_enabled == "1"
 sys.path.insert(0, os.path.join(repo, "QA", "tools"))
 import fake_context as fc
+
+TRACE_MAGIC = 0x4341414653545243
+TRACE_SHM_NAME = "/caafs_tail_latency_trace"
+
+class TailTraceState(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_uint64), ("version", ctypes.c_uint32),
+        ("size", ctypes.c_uint32), ("generation", ctypes.c_uint64),
+        ("event_id", ctypes.c_uint64),
+        ("iteration", ctypes.c_uint64),
+        ("detector_event_monotonic_ns", ctypes.c_uint64),
+        ("detector_dgram_monotonic_ns", ctypes.c_uint64),
+        ("aggregator_receive_monotonic_ns", ctypes.c_uint64),
+        ("shm_write_start_monotonic_ns", ctypes.c_uint64),
+        ("shm_write_end_monotonic_ns", ctypes.c_uint64),
+        ("detector_type", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+    ]
+
+trace_fp = None
+trace_writer = None
+trace_generation = 0
+trace_sequence = 0
+
+def trace_emit(event_type, event_id, generation, iteration, timestamp, result, detail=""):
+    if trace_writer is not None:
+        trace_writer.writerow([event_type, event_id, run_id, iteration, timestamp,
+                               os.getpid(), 0, "", generation, -1,
+                               result, 0, detail])
+
+if trace_enabled:
+    trace_fp = open(trace_output, "w", newline="", encoding="utf-8")
+    trace_writer = csv.writer(trace_fp)
+    trace_writer.writerow(["event_type", "event_id", "run_id", "iteration", "monotonic_ns",
+                           "process_id", "thread_id", "path_id", "context_generation",
+                           "policy_status", "result", "errno", "detail"])
 
 def context_args(wifi):
     return argparse.Namespace(
@@ -553,7 +612,8 @@ def context_args(wifi):
         device="", process="",
     )
 
-def write_context(wifi):
+def write_context(wifi, iteration):
+    global trace_generation, trace_sequence
     context = fc.build_context(context_args(wifi))
     shm, sem = fc.open_shared_memory(create=True)
     mapped = mmap.mmap(shm.fd, shm.size)
@@ -566,7 +626,31 @@ def write_context(wifi):
         start = time.monotonic_ns()
         mapped[:ctypes.sizeof(fc.Context)] = bytes(context)
         end = time.monotonic_ns()
-        return start, end
+        event_id, generation = 0, 0
+        if trace_enabled:
+            trace_sequence += 1
+            trace_generation += 1
+            event_id = (os.getpid() << 32) | trace_sequence
+            generation = trace_generation
+            trace_shm = fc.posix_ipc.SharedMemory(TRACE_SHM_NAME)
+            trace_mapped = mmap.mmap(trace_shm.fd, trace_shm.size)
+            trace_shm.close_fd()
+            try:
+                state = TailTraceState()
+                state.magic = TRACE_MAGIC
+                state.version = 1
+                state.size = ctypes.sizeof(TailTraceState)
+                state.generation = generation
+                state.event_id = event_id
+                state.iteration = iteration
+                state.shm_write_start_monotonic_ns = start
+                state.shm_write_end_monotonic_ns = end
+                trace_mapped[:ctypes.sizeof(TailTraceState)] = bytes(state)
+            finally:
+                trace_mapped.close()
+            trace_emit("shared_memory_write_start", event_id, generation, iteration, start, "started")
+            trace_emit("shared_memory_write_end", event_id, generation, iteration, end, "written")
+        return start, end, event_id, generation
     finally:
         if acquired:
             sem.release()
@@ -585,10 +669,10 @@ with open(output, "a", newline="", encoding="utf-8") as fp:
 
     for iteration in range(1, runs + 1):
         # 이전 반복의 deny 문맥을 비운 뒤 watcher가 허용 상태를 볼 시간을 준다.
-        write_context("")
+        write_context("", iteration)
         time.sleep(0.30)
 
-        start, write_end = write_context("AA:BB:CC:DD:EE:FF")
+        start, write_end, event_id, generation = write_context("AA:BB:CC:DD:EE:FF", iteration)
         deadline = start + 5_000_000_000
         attempts = 0
         status, detail, denied_at = "timeout", "5초 안에 EACCES를 관측하지 못함", 0
@@ -600,6 +684,8 @@ with open(output, "a", newline="", encoding="utf-8") as fp:
             except PermissionError:
                 denied_at = time.monotonic_ns()
                 status, detail = "ok", "EACCES observed"
+                trace_emit("measurement_open_observed", event_id, generation, iteration,
+                           denied_at, "EACCES")
                 break
             except OSError as exc:
                 detail = f"unexpected OSError: {exc}"
@@ -609,6 +695,8 @@ with open(output, "a", newline="", encoding="utf-8") as fp:
         delay = denied_at - write_end if denied_at else 0
         writer.writerow(["shared_memory_to_access_denied", iteration, start, write_end,
                          denied_at, delay, attempts, status, detail])
+if trace_fp is not None:
+    trace_fp.close()
 PY
 }
 
@@ -974,6 +1062,28 @@ write_intro_files
 write_environment
 
 log "결과 폴더: $OUT_DIR"
+if [ "$TRACE_TAIL_LATENCY" -eq 1 ]; then
+    export CAAFS_TAIL_LATENCY_TRACE=1
+    export CAAFS_TAIL_LATENCY_TRACE_DIR="$RAW_DIR"
+    export CAAFS_TAIL_LATENCY_RUN_ID="$RUN_ID"
+    # FUSE가 attach하기 전에 trace metadata shm을 만든다. Context ABI는 건드리지 않는다.
+    python3 - <<'PY'
+import mmap
+import posix_ipc
+import struct
+
+name = '/caafs_tail_latency_trace'
+# TailTraceState와 같은 native ABI: Q, I, I, Q x 8, I, I = 88 bytes.
+# 이 별도 trace metadata shm은 Context ABI와 독립적이다.
+size = struct.calcsize('=QIIQQQQQQQQII')
+shm = posix_ipc.SharedMemory(name, flags=posix_ipc.O_CREAT, mode=0o600, size=size)
+mapped = mmap.mmap(shm.fd, shm.size)
+shm.close_fd()
+mapped[:] = b'\0' * size
+mapped[:16] = struct.pack('=QII', 0x4341414653545243, 1, size)
+mapped.close()
+PY
+fi
 log '공유 메모리 초기화'
 python3 "$REPO_ROOT/QA/tools/fake_context.py" --clear >/dev/null
 IPC_CREATED=1

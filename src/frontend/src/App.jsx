@@ -25,6 +25,10 @@ import {
   X
 } from "lucide-react";
 import {
+  consumeAdminTokenFromFragment,
+  exchangeInitialAdminTokenOnce
+} from "./adminAuthBootstrap";
+import {
   EMPTY_CONTEXT_VALUE,
   formatContextCondition,
   parseContextCondition,
