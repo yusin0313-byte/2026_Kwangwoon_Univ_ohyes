@@ -1,12 +1,40 @@
 import ctypes
+import errno
 import mmap
 import os
 import threading
 from datetime import datetime
 
 import posix_ipc
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_cors import CORS
+
+try:
+    # 패키지 import와 `python3 src/backend/api_server.py` 직접 실행을 모두 지원한다.
+    from .admin_auth import (
+        AdminAuthManager,
+        AuthError,
+        SESSION_COOKIE_NAME,
+        admin_required,
+        auth_error_response,
+    )
+except ImportError:
+    try:
+        from src.backend.admin_auth import (
+            AdminAuthManager,
+            AuthError,
+            SESSION_COOKIE_NAME,
+            admin_required,
+            auth_error_response,
+        )
+    except ImportError:
+        from admin_auth import (
+            AdminAuthManager,
+            AuthError,
+            SESSION_COOKIE_NAME,
+            admin_required,
+            auth_error_response,
+        )
 
 
 # --- C header-compatible constants ---
@@ -23,6 +51,11 @@ PROCESS_PATH_SIZE = 256
 SHM_NAME = "/caafs_context"
 SEM_NAME = "/caafs_sema"
 XATTR_KEY = "user.cafs.policy"
+# 정책 blob 의 상한(바이트). ext4 는 xattr 값 하나가 한 블록(4096B)을 못 넘고,
+# 헤더·엔트리·이름 몫을 빼면 실제 최대는 4032 언저리다. 거기서 규칙 한 줄 남짓을
+# 더 뺀 값. C 쪽이 blob 을 고정 버퍼로 받는 경로가 있어(fuse_passthrough.c 의
+# COPY_HINT_MAX 4096) 그보다도 낮게 잡는다.
+MAX_POLICY_BLOB_BYTES = 3900
 POLICY_SEPARATOR = "\n"
 FILE_BROWSER_ROOT_ENV = "CAAFS_FILE_ROOT"
 DEFAULT_FILE_BROWSER_ROOT = "/tmp/fuse_mount"
@@ -298,9 +331,39 @@ def get_current_context():
             shm.close_fd()
 
 
-def create_app():
+def create_app(config=None):
     app = Flask(__name__)
-    CORS(app)
+    app.config.update({
+        "CAAFS_POLICY_MANAGER_PUBLIC_KEY": os.environ.get(
+            "CAAFS_POLICY_MANAGER_PUBLIC_KEY",
+            "/etc/caafs/policy-manager-public.pem",
+        ),
+        "CAAFS_ADMIN_COOKIE_SECURE": os.environ.get(
+            "CAAFS_ADMIN_COOKIE_SECURE", "false"
+        ).lower() in {"1", "true", "yes", "on"},
+        "CAAFS_ADMIN_ALLOWED_ORIGINS": os.environ.get(
+            "CAAFS_ADMIN_ALLOWED_ORIGINS",
+            "http://127.0.0.1:5173,http://localhost:5173",
+        ),
+    })
+    if config:
+        app.config.update(config)
+
+    auth_manager = AdminAuthManager(app.config)
+    app.extensions["caafs_admin_auth"] = auth_manager
+    # 전체 허용 CORS 대신 로컬 정책 설정기 origin과 자격 증명만 허용한다.
+    CORS(
+        app,
+        resources={r"/api/*": {"origins": sorted(auth_manager.allowed_origins)}},
+        supports_credentials=True,
+        allow_headers=["Content-Type", "X-CSRF-Token"],
+        methods=["GET", "POST", "DELETE", "OPTIONS"],
+    )
+
+    @app.before_request
+    def cleanup_expired_auth_state():
+        # 프론트엔드의 주기적 요청을 이용해 별도 root/background 서비스 없이 정리한다.
+        auth_manager.cleanup()
 
     @app.errorhandler(400)
     def bad_request(error):
@@ -314,6 +377,22 @@ def create_app():
     def internal_error(error):
         return jsonify({"error": "internal_server_error", "message": str(error)}), 500
 
+    @app.after_request
+    def refresh_admin_cookie(response):
+        """정상 인증 활동에서 서버 세션과 브라우저 쿠키 만료를 함께 갱신한다."""
+        session_id = getattr(g, "caafs_admin_session_id", None)
+        if session_id:
+            response.set_cookie(
+                SESSION_COOKIE_NAME,
+                session_id,
+                max_age=int(app.config.get("CAAFS_ADMIN_SESSION_SECONDS", 30 * 60)),
+                httponly=True,
+                secure=bool(app.config["CAAFS_ADMIN_COOKIE_SECURE"]),
+                samesite="Strict",
+                path="/api",
+            )
+        return response
+
     @app.get("/api/context")
     def api_context():
         context = get_current_context()
@@ -321,7 +400,78 @@ def create_app():
             return jsonify(context), 500
         return jsonify(context), 200
 
+    @app.get("/api/auth/status")
+    def api_auth_status():
+        session = auth_manager.get_session(
+            request.cookies.get(SESSION_COOKIE_NAME), touch=False
+        )
+        return jsonify({
+            "authenticated": session is not None,
+            "manager_configured": auth_manager.manager_configured(),
+            "expires_at": session.expires_at if session else None,
+            # HttpOnly 세션 쿠키를 가진 동일 브라우저만 이 값을 받을 수 있다.
+            "csrf_token": session.csrf_token if session else None,
+            "active_sessions": auth_manager.active_session_count(),
+            # 비밀이 아닌 challenge 값이며 root 서명 없이는 권한으로 사용할 수 없다.
+            "server_instance": auth_manager.instance_id,
+        }), 200
+
+    @app.post("/api/auth/exchange")
+    def api_auth_exchange():
+        try:
+            auth_manager.require_allowed_origin()
+            payload = request.get_json(silent=True) or {}
+            session_id, csrf_token, expires_at = auth_manager.exchange(payload.get("token"))
+        except AuthError as error:
+            return auth_error_response(error)
+
+        response = jsonify({
+            "authenticated": True,
+            "csrf_token": csrf_token,
+            "expires_at": expires_at,
+        })
+        response.set_cookie(
+            SESSION_COOKIE_NAME,
+            session_id,
+            max_age=int(app.config.get("CAAFS_ADMIN_SESSION_SECONDS", 30 * 60)),
+            httponly=True,
+            secure=bool(app.config["CAAFS_ADMIN_COOKIE_SECURE"]),
+            samesite="Strict",
+            path="/api",
+        )
+        return response, 200
+
+    @app.post("/api/auth/logout")
+    @admin_required(auth_manager, require_csrf=True, require_origin=True)
+    def api_auth_logout():
+        auth_manager.logout(request.cookies.get(SESSION_COOKIE_NAME))
+        # after_request의 sliding cookie 갱신보다 logout 삭제가 우선해야 한다.
+        g.caafs_admin_session_id = None
+        response = jsonify({"authenticated": False, "message": "로그아웃되었습니다."})
+        response.delete_cookie(
+            SESSION_COOKIE_NAME,
+            secure=bool(app.config["CAAFS_ADMIN_COOKIE_SECURE"]),
+            httponly=True,
+            samesite="Strict",
+            path="/api",
+        )
+        return response, 200
+
+    @app.post("/api/auth/revoke")
+    def api_auth_revoke():
+        """브라우저 세션이 아니라 root 서명 capability만 받는 로컬 CLI 전용 경로."""
+        try:
+            payload = request.get_json(silent=True) or {}
+            revoked_count = auth_manager.revoke_all(payload.get("token"))
+        except AuthError as error:
+            return auth_error_response(error)
+        return jsonify({
+            "revoked": True,
+            "revoked_sessions": revoked_count,
+        }), 200
+
     @app.get("/api/files")
+    @admin_required(auth_manager)
     def api_files():
         requested_path = request.args.get("path", "")
 
@@ -375,6 +525,7 @@ def create_app():
         }), 200
 
     @app.get("/api/policies")
+    @admin_required(auth_manager)
     def api_policies():
         directory_path = request.args.get("path", "").strip()
         if not directory_path:
@@ -407,7 +558,7 @@ def create_app():
                     "is_scan_root": is_scan_root,
                     "policy_state": "direct",
                     "raw_policy": raw_policy,
-                    "parse_error": "Expected 4, 6, 7, 8, 9, or 10 policy fields."
+                    "parse_error": "Expected a supported 4-11 field policy format."
                 })
                 return True
 
@@ -453,7 +604,8 @@ def create_app():
 
         context = get_current_context()
         if "error" not in context:
-            annotate_priority_preview(policies, context, datetime.now().hour)
+            now = datetime.now()
+            annotate_priority_preview(policies, context, now.hour, now.minute, now.isoweekday())
 
         scan_root_effective_policy = None
         for policy in policies:
@@ -503,11 +655,14 @@ def create_app():
         }), 200
 
     @app.post("/api/policy")
+    @admin_required(auth_manager, require_csrf=True, require_origin=True)
     def api_set_policy():
         payload = request.get_json(silent=True) or {}
         payload.setdefault("process", "X")
         payload.setdefault("network", "X")
         payload.setdefault("device", "X")
+        payload.setdefault("weekdays", "X")
+        payload.setdefault("mode", "match")
         required_fields = ["target_file", "policy_root", "rule_id", "start", "end", "wifi", "bt", "process", "network", "device", "action"]
         missing_fields = [field for field in required_fields if field not in payload]
         if missing_fields:
@@ -552,6 +707,25 @@ def create_app():
         if not rule_id:
             return jsonify({"error": "invalid_rule_id", "message": "Rule ID must not be empty."}), 400
 
+        try:
+            payload["weekdays"] = normalize_weekdays(payload.get("weekdays"))
+            validate_time_ranges(payload["start"], payload["end"])
+        except ValueError as e:
+            return jsonify({"error": "invalid_schedule", "message": str(e)}), 400
+
+        try:
+            for field in CONTEXT_CONDITION_FIELDS:
+                payload[field] = normalize_context_condition(payload.get(field))
+            payload["mode"] = normalize_policy_mode(payload.get("mode"))
+        except ValueError as e:
+            return jsonify({"error": "invalid_policy_condition", "message": str(e)}), 400
+
+        if payload["mode"] == "mismatch" and not policy_has_configured_condition(payload):
+            return jsonify({
+                "error": "invalid_policy_condition",
+                "message": "At least one time, weekday, or context condition is required for mismatch mode."
+            }), 400
+
         policy_string = format_policy_string(payload)
         with POLICY_WRITE_LOCK:
             conflicting_target = find_rule_id_conflict(storage_policy_root, target_realpath, rule_id)
@@ -577,9 +751,37 @@ def create_app():
                 ]
                 existing_policies.append(parse_policy_string(policy_string))
                 next_policy_blob = format_policy_blob(existing_policies)
-                os.setxattr(storage_target_file, XATTR_KEY, next_policy_blob.encode("utf-8"))
+                encoded_blob = next_policy_blob.encode("utf-8")
+                # 정책은 파일 하나에 blob 으로 모여 저장된다. 한도를 넘으면 setxattr 이
+                # 통째로 실패하므로(원자적이라 기존 값은 남는다) 먼저 이유를 알려준다.
+                if len(encoded_blob) > MAX_POLICY_BLOB_BYTES:
+                    return jsonify({
+                        "error": "policy_too_long",
+                        "message": (
+                            f"이 파일에 걸 수 있는 정책 용량을 넘었습니다 "
+                            f"({len(encoded_blob)}B / 한도 {MAX_POLICY_BLOB_BYTES}B, "
+                            f"현재 규칙 {len(existing_policies)}개). "
+                            f"쓰지 않는 규칙을 지우고 다시 시도하세요."
+                        )
+                    }), 400
+                os.setxattr(storage_target_file, XATTR_KEY, encoded_blob)
             except OSError as e:
-                return jsonify({"error": "setxattr_failed", "message": str(e)}), 500
+                # 사전 검사를 통과해도 같은 파일에 다른 xattr 이 있으면 블록을 나눠 쓰므로
+                # 한도가 더 낮아진다. 그 구간은 여기서 잡는다. errno 는 파일시스템마다 다르다.
+                if e.errno in (errno.ENOSPC, errno.E2BIG, errno.ERANGE):
+                    return jsonify({
+                        "error": "policy_too_long",
+                        "message": (
+                            f"파일시스템이 이 크기의 정책을 더 받지 못합니다 "
+                            f"({len(encoded_blob)}B). 쓰지 않는 규칙을 지우고 다시 시도하세요."
+                        ),
+                        "detail": str(e)
+                    }), 400
+                return jsonify({
+                    "error": "setxattr_failed",
+                    "message": "정책 저장에 실패했습니다.",
+                    "detail": str(e)
+                }), 500
 
         return jsonify({
             "message": "Policy applied successfully.",
@@ -590,6 +792,7 @@ def create_app():
         }), 200
 
     @app.delete("/api/policy")
+    @admin_required(auth_manager, require_csrf=True, require_origin=True)
     def api_delete_policy():
         payload = request.get_json(silent=True) or {}
         target_file = (payload.get("target_file") or request.args.get("target_file") or "").strip()
@@ -878,6 +1081,14 @@ def parse_policy_string(policy_string):
     parts = policy_string.split("|")
     option_enabled = False
     network = device = "X"
+    weekdays = "X"
+    mode = "match"
+    if parts and parts[-1].strip().startswith("mode:"):
+        try:
+            mode = normalize_policy_mode(parts[-1].strip()[5:])
+        except ValueError:
+            return None
+        parts = parts[:-1]
     if len(parts) == 4:
         rule_id, start, end, action = parts
         wifi = bt = process = "X"
@@ -897,7 +1108,15 @@ def parse_policy_string(policy_string):
     elif len(parts) == 9:
         rule_id, start, end, wifi, bt, process, network, device, action = parts
     elif len(parts) == 10:
-        rule_id, start, end, wifi, bt, process, network, device, action, option = parts
+        rule_id, start, end, wifi, bt, process, network, device, action, trailing = parts
+        if trailing.strip().lower() in ("true", "false"):
+            option_enabled = trailing.strip().lower() == "true"
+        else:
+            weekdays = trailing
+    elif len(parts) == 11:
+        rule_id, start, end, wifi, bt, process, network, device, action, option, weekdays = parts
+        if option.strip().lower() not in ("true", "false"):
+            return None
         option_enabled = option.strip().lower() == "true"
     else:
         return None
@@ -906,8 +1125,17 @@ def parse_policy_string(policy_string):
         value.strip()
         for value in (rule_id, start, end, wifi, bt, process, network, device, action)
     )
+    try:
+        weekdays = normalize_weekdays(weekdays)
+        validate_time_ranges(start, end, allow_legacy=True)
+        wifi, bt, process, network, device = (
+            normalize_context_condition(value)
+            for value in (wifi, bt, process, network, device)
+        )
+    except ValueError:
+        return None
     action = "deny" if raw_action == "hide" else raw_action
-    return {
+    parsed_policy = {
         "rule_id": rule_id,
         "start": start,
         "end": end,
@@ -916,21 +1144,31 @@ def parse_policy_string(policy_string):
         "process": process,
         "network": network,
         "device": device,
+        "weekdays": weekdays,
+        "mode": mode,
         "action": action,
         "hide": raw_action == "hide" or (action == "deny" and option_enabled),
         "auto_close": action.strip() == "auto_run" and option_enabled
     }
+    if mode == "mismatch" and not policy_has_configured_condition(parsed_policy):
+        return None
+    return parsed_policy
 
 
 def format_policy_string(payload):
     fields = [
         normalize_policy_value(payload[field])
+        if field not in CONTEXT_CONDITION_FIELDS else normalize_context_condition(payload[field])
         for field in ["rule_id", "start", "end", "wifi", "bt", "process", "network", "device", "action"]
     ]
     if fields[-1] == "deny":
         fields.append("true" if payload.get("hide") is True else "false")
     elif fields[-1] == "auto_run":
         fields.append("true" if payload.get("auto_close") is True else "false")
+    weekdays = normalize_weekdays(payload.get("weekdays"))
+    if weekdays != "X":
+        fields.append(weekdays)
+    fields.append(f"mode:{normalize_policy_mode(payload.get('mode'))}")
     return "|".join(fields)
 
 
@@ -958,6 +1196,85 @@ def normalize_policy_value(value):
     return text_value if text_value else "X"
 
 
+CONTEXT_CONDITION_FIELDS = ("wifi", "bt", "process", "network", "device")
+
+
+def normalize_policy_mode(value):
+    mode = str(value or "match").strip().lower()
+    if mode not in ("match", "mismatch"):
+        raise ValueError("Policy mode must be match or mismatch.")
+    return mode
+
+
+def policy_has_configured_condition(policy):
+    """Return whether the policy has a real schedule or context predicate."""
+    try:
+        weekdays = normalize_weekdays(policy.get("weekdays"))
+        schedule_restricted = (
+            normalize_policy_value(policy.get("start")) != "X" or
+            normalize_policy_value(policy.get("end")) != "X" or
+            weekdays != "X"
+        )
+        if schedule_restricted:
+            return True
+        return any(parse_context_condition(policy.get(field)) not in ([], None)
+                   for field in CONTEXT_CONDITION_FIELDS)
+    except ValueError:
+        return False
+
+
+def normalize_context_condition(value):
+    """Validate and normalize a positive CSV (A,B) or X."""
+    if isinstance(value, list):
+        if not value:
+            return "X"
+        text_value = ",".join(str(item) for item in value)
+    else:
+        text_value = str(value).strip() if value is not None else ""
+    if text_value.upper() == "X":
+        return "X"
+    if not text_value:
+        raise ValueError("Context conditions must be X or A,B with no empty values.")
+
+    values = [item.strip() for item in text_value.split(",")]
+    if (any(not item for item in values) or any("!" in item for item in values) or
+            any(item.upper() == "X" for item in values)):
+        raise ValueError("Context conditions must be X or A,B with no empty or mixed values.")
+    return ",".join(values)
+
+
+def parse_context_condition(raw_value):
+    """Return CSV values, or None for a malformed stored xattr field."""
+    try:
+        normalized = normalize_context_condition(raw_value)
+    except ValueError:
+        return None
+    if normalized == "X":
+        return []
+    return normalized.split(",")
+
+
+def normalize_weekdays(value):
+    """Return ISO weekday CSV (Monday=1 ... Sunday=7), or X when unrestricted."""
+    if value is None or value == "":
+        return "X"
+    raw_value = ",".join(str(item) for item in value) if isinstance(value, list) else str(value)
+    raw_value = raw_value.strip()
+    if raw_value.upper() == "X":
+        return "X"
+    raw_values = raw_value.split(",")
+    days = []
+    for raw_value in raw_values:
+        text = str(raw_value).strip()
+        if not text.isdigit() or not 1 <= int(text) <= 7:
+            raise ValueError("Weekdays must be a CSV of ISO values 1 through 7.")
+        day = int(text)
+        if day not in days:
+            days.append(day)
+    normalized = ",".join(str(day) for day in sorted(days)) if days else "X"
+    return normalized
+
+
 # ============================================================================
 # Priority preview (UI display only)
 #
@@ -983,49 +1300,128 @@ def _values_match(condition_values, available_values):
     return bool(set(condition_values) & set(available_values))
 
 
-def _time_matches(start_raw, end_raw, current_hour):
+def _context_condition_matches(raw_value, available_values):
+    values = parse_context_condition(raw_value)
+    if values is None:
+        return False
+    if not values:
+        return True
+    return bool(set(values) & set(available_values))
+def _parse_time_token(raw_value, allow_legacy=True):
+    text = str(raw_value).strip()
+    # 분을 안 적은 옛 값(H / HH)은 00분으로 읽는다 — 시작·끝이 같은 규칙이다.
+    if allow_legacy and text.isdigit() and len(text) <= 2:
+        hour = int(text)
+        return hour * 60 if 0 <= hour <= 23 else None
+    # H:MM / HH:MM — 분은 1분 단위로 0~59 를 모두 받는다.
+    parts = text.split(":")
+    if len(parts) != 2:
+        return None
+    hour_text, minute_text = parts
+    if not (hour_text.isdigit() and 1 <= len(hour_text) <= 2):
+        return None
+    if not (minute_text.isdigit() and len(minute_text) == 2):
+        return None
+    hour, minute = int(hour_text), int(minute_text)
+    return hour * 60 + minute if 0 <= hour <= 23 and 0 <= minute <= 59 else None
+
+
+def validate_time_ranges(start_raw, end_raw, allow_legacy=False):
+    starts = _condition_values(start_raw)
+    ends = _condition_values(end_raw)
+    if starts is None and ends is None:
+        return
+    if starts is None or ends is None or len(starts) != len(ends):
+        raise ValueError("Start and end times must be paired.")
+    if any(_parse_time_token(start, allow_legacy=allow_legacy) is None or
+           _parse_time_token(end, allow_legacy=allow_legacy) is None
+           for start, end in zip(starts, ends)):
+        raise ValueError("Times must use HH:MM with minutes 00 or 30.")
+
+
+def _time_matches(start_raw, end_raw, current_minute):
+    """테스트용 헬퍼다. 하루 기준 분(0~1439)을 받는다 — 시(hour)가 아니다.
+    실제 판정은 요일까지 함께 보는 _schedule_matches() 가 한다."""
     starts = _condition_values(start_raw)
     ends = _condition_values(end_raw)
     if starts is None:
-        return True
+        return ends is None
     if ends is None:
+        return False
+    if len(starts) != len(ends):
         return False
 
     for start_text, end_text in zip(starts, ends):
-        if not (start_text.isdigit() and end_text.isdigit()):
-            continue
-        start, end = int(start_text), int(end_text)
+        start = _parse_time_token(start_text)
+        end = _parse_time_token(end_text)
+        if start is None or end is None:
+            return False
+        now = current_minute
         if start <= end:
-            if start <= current_hour <= end:
+            if start <= now <= end:
                 return True
         else:
-            if current_hour >= start or current_hour <= end:
+            if now >= start or now <= end:
                 return True
     return False
 
 
-def policy_matches_now(policy, context, current_hour):
-    if not _time_matches(policy.get("start"), policy.get("end"), current_hour):
+def _schedule_matches(policy, current_hour, current_minute=0, iso_weekday=None):
+    iso_weekday = datetime.now().isoweekday() if iso_weekday is None else iso_weekday
+    try:
+        normalized_weekdays = normalize_weekdays(policy.get("weekdays"))
+    except ValueError:
+        return False
+    weekday_set = None if normalized_weekdays == "X" else {int(value) for value in normalized_weekdays.split(",")}
+
+    starts = _condition_values(policy.get("start"))
+    ends = _condition_values(policy.get("end"))
+    if starts is None:
+        if ends is not None:
+            return False
+        if weekday_set is None:
+            return True
+        return iso_weekday in weekday_set
+    if ends is None:
+        return False
+    if len(starts) != len(ends):
         return False
 
+    now = current_hour * 60 + current_minute
+    schedule_matches = False
+    for start_text, end_text in zip(starts, ends):
+        start = _parse_time_token(start_text)
+        end = _parse_time_token(end_text)
+        if start is None or end is None:
+            return False
+        anchor_weekday = iso_weekday
+        if start <= end:
+            matches = start <= now <= end
+        elif now >= start:
+            matches = True
+        elif now <= end:
+            matches = True
+            anchor_weekday = 7 if iso_weekday == 1 else iso_weekday - 1
+        else:
+            matches = False
+        if matches and (weekday_set is None or anchor_weekday in weekday_set):
+            schedule_matches = True
+            break
+    return schedule_matches
+
+
+def policy_matches_now(policy, context, current_hour, current_minute=0, iso_weekday=None):
     wifi_values = [item.get("bssid", "") for item in context.get("wifi", [])]
     connected_wifi = context.get("connected_wifi") or {}
     if connected_wifi.get("bssid"):
         wifi_values.append(connected_wifi["bssid"])
-    if not _values_match(_condition_values(policy.get("wifi")), wifi_values):
-        return False
-
     bt_values = [item.get("mac", "") for item in context.get("bt", [])]
-    bt_values.extend(item.get("mac", "") for item in context.get("connected_bt", []))
-    if not _values_match(_condition_values(policy.get("bt")), bt_values):
-        return False
+    # 연결된 BT 는 여기 섞지 않는다 — network 의 connected_bt: 조건이 따로 본다.
 
     process_values = [
         item.get("path", "")
         for item in context.get("all_processes", context.get("process", []))
     ]
-    if not _values_match(_condition_values(policy.get("process")), process_values):
-        return False
 
     network_values = []
     gateway = context.get("gateway") or {}
@@ -1036,8 +1432,9 @@ def policy_matches_now(policy, context, current_hour):
     network_values.append(f"vpn:{'on' if gateway.get('tun0') else 'off'}")
     if connected_wifi.get("bssid"):
         network_values.append(f"connected_wifi:{connected_wifi['bssid']}")
-    if not _values_match(_condition_values(policy.get("network")), network_values):
-        return False
+    for item in context.get("connected_bt", []):
+        if item.get("mac"):
+            network_values.append(f"connected_bt:{item['mac']}")
 
     device_values = [
         "device:{subsystem}:{model}:{serial}:{name}".format(
@@ -1048,10 +1445,21 @@ def policy_matches_now(policy, context, current_hour):
         )
         for item in context.get("devices", [])
     ]
-    if not _values_match(_condition_values(policy.get("device")), device_values):
+    all_conditions_match = all((
+        _schedule_matches(policy, current_hour, current_minute, iso_weekday),
+        _context_condition_matches(policy.get("wifi"), wifi_values),
+        _context_condition_matches(policy.get("bt"), bt_values),
+        _context_condition_matches(policy.get("process"), process_values),
+        _context_condition_matches(policy.get("network"), network_values),
+        _context_condition_matches(policy.get("device"), device_values),
+    ))
+    try:
+        mode = normalize_policy_mode(policy.get("mode"))
+    except ValueError:
         return False
-
-    return True
+    if mode == "mismatch":
+        return policy_has_configured_condition(policy) and not all_conditions_match
+    return all_conditions_match
 
 
 def _policy_severity(policy):
@@ -1065,7 +1473,7 @@ def _policy_severity(policy):
     return 0
 
 
-def annotate_priority_preview(rows, context, current_hour):
+def annotate_priority_preview(rows, context, current_hour, current_minute=0, iso_weekday=None):
     """Mark each row as matching-now / winning-now among same-target rows.
 
     Cross-target precedence (a file's own rule beating its parent folder's rule)
@@ -1077,7 +1485,9 @@ def annotate_priority_preview(rows, context, current_hour):
     by_target = {}
     for row in rows:
         row["context_match_now"] = (
-            False if "parse_error" in row else policy_matches_now(row, context, current_hour)
+            False if "parse_error" in row else policy_matches_now(
+                row, context, current_hour, current_minute, iso_weekday
+            )
         )
         row["effective_now"] = False
         row["overridden_by"] = None
@@ -1109,4 +1519,8 @@ app = create_app()
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
+    # 외부 노출은 명시적 환경 변수 설정이 있을 때만 허용한다.
+    app.run(
+        host=os.environ.get("CAAFS_API_HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "5000")),
+    )

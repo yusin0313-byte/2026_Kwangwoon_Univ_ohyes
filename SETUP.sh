@@ -21,9 +21,17 @@ echo "== 2/7 시스템 패키지 =="
 # python3-nautilus 는 universe 섹션 → 최소 설치본 대비
 sudo add-apt-repository -y universe
 sudo apt update
+# python3-uno: .pptx/.docx 를 auto_close 할 때 LibreOffice 를 UNO 로 조종해 저장 후 닫는다.
+#              없으면 wmctrl 로 닫으려다 저장 대화상자에 막혀 창이 안 닫힌다.
+# fio        : mem/ 의 메모리 측정에서 파일 I/O 부하를 만든다(없으면 dd 로 대체됨).
 sudo apt install -y build-essential pkg-config libglib2.0-dev libfuse3-dev \
   fuse3 libudev-dev libncurses-dev wpasupplicant iw network-manager wmctrl \
-  gnome-terminal python3-tk python3-nautilus attr
+  gnome-terminal python3-tk python3-nautilus attr python3-uno fio
+
+# LibreOffice 본체(soffice)는 우분투 데스크톱에 기본으로 있지만, 최소 설치본에는 없다.
+# auto_close 가 UNO 로 붙을 대상이므로 없으면 알려만 준다(수백 MB 라 자동 설치는 안 한다).
+command -v soffice >/dev/null 2>&1 \
+  || echo "[WARN] soffice 없음 — .pptx/.docx auto_close 를 쓰려면 libreoffice 설치 필요"
 
 echo "== 3/7 Node.js 22 =="
 # Vite 6 요구: Node 18 / 20 / 22+
@@ -45,6 +53,8 @@ echo "== 5/7 Python 패키지 =="
 pip3 install --user -r "$ROOT/requirements.txt"
 [[ -e "$ROOT/src/requirements.txt" ]] \
   && pip3 install --user -r "$ROOT/src/requirements.txt"
+# root 승인 CLI는 저장소에서 직접 실행하므로 실행 비트를 보장한다.
+chmod 0755 "$ROOT/policy-manager/caafs-policy-manager"
 
 echo "== 6/7 프론트엔드 =="
 ( cd "$ROOT/src/frontend" && npm install )

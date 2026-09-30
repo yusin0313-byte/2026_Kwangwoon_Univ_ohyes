@@ -115,6 +115,21 @@ if [ "$MODE" != "unit" ] \
     preflight_failed=1
 fi
 
+
+# 윈도우에서 복사해 오면 .sh 가 CRLF 가 된다. bash 가 \r 을 명령의 일부로 읽어
+# 스크립트가 통째로 깨지는데, e2e 는 qa_lib.sh 를 source 하므로 한 파일만
+# CRLF 여도 7개가 전부 죽는다(종료 코드 127). 증상이 원인을 안 가리키므로 여기서 잡는다.
+if [ "$MODE" != "unit" ]; then
+    crlf_files=$(grep -rlU $'\r' "$QA_DIR" --include='*.sh' 2>/dev/null)
+    if [ -n "$crlf_files" ]; then
+        only_screen "  [CRLF] 셸 스크립트에 윈도우 줄바꿈이 섞여 있습니다:"
+        while IFS= read -r crlf_file; do
+            only_screen "         ${crlf_file#$REPO_ROOT/}"
+        done <<<"$crlf_files"
+        only_screen "         고치기:  find . -name '*.sh' -exec sed -i 's/\r\$//' {} +"
+        preflight_failed=1
+    fi
+fi
 if [ "$preflight_failed" -ne 0 ]; then
     only_screen ""
     only_screen "사전 점검 실패. 위 항목을 해결한 뒤 다시 실행하세요."

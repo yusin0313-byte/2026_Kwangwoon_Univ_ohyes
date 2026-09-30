@@ -1,0 +1,6 @@
+# 셸 스크립트는 리눅스에서 실행된다. 윈도우에서 편집해도 LF 를 유지한다.
+*.sh text eol=lf
+
+# Makefile 도 탭·줄바꿈에 민감하다.
+Makefile text eol=lf
+*.mk text eol=lf

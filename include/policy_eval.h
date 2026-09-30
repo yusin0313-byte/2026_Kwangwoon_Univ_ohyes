@@ -5,6 +5,10 @@
 
 #include "caafs_struct.h"
 
+/* 정책이 참조하는 문맥의 갱신이 임계를 넘겼을 때 붙는 액션 문자열.
+   팝업 메시지의 액션 칸(DGRAM_External.ops)이 20바이트라 그보다 짧아야 한다. */
+#define POLICY_ACTION_CONTEXT_TIMEOUT "CONTEXT_TIMEOUT"
+
 enum PolicyStatus {
     POLICY_ALLOW = 0,
     POLICY_HIDE = 1,
@@ -15,11 +19,39 @@ enum PolicyStatus {
     POLICY_AUTO_RUN = 6
 };
 
+/* 문맥 축별 "낡음"(갱신시간 초과) 비트.
+ * 판정(policy_eval_line_at)은 그 정책이 참조하는 축만 보지만, 이 마스크는
+ * 정책과 무관하게 7축을 모두 계산한다 — 호출자가 "신선도 상태가 바뀌었나"만
+ * 알면 되는 경우(FUSE 데몬의 read 판정 캐시 무효화)를 위한 것이다. */
+#define CTX_STALE_WIFI           (1u << 0)
+#define CTX_STALE_BT             (1u << 1)
+#define CTX_STALE_PROCESS        (1u << 2)
+#define CTX_STALE_DEVICE         (1u << 3)
+#define CTX_STALE_GATEWAY        (1u << 4)
+#define CTX_STALE_CONNECTED_WIFI (1u << 5)
+#define CTX_STALE_CONNECTED_BT   (1u << 6)
+#define CTX_STALE_ALL            0x7Fu
+
+/* 각 축의 *_updated_at 을 now 와 비교해 낡은 축의 비트를 세운 값을 돌려준다.
+ * 임계는 판정이 쓰는 것과 같다(policy_eval.c). 갱신시각이 0(감지기가 한 번도
+ * 안 뜸)이거나 미래인 것, now 를 못 읽은 것도 낡음으로 친다(fail-close).
+ * context 가 NULL 이면 CTX_STALE_ALL 이다. */
+unsigned int policy_context_stale_mask(const Context *context, time_t now);
+
 /* Evaluate one serialized policy line against a context snapshot.
+ * current_minute 은 하루 기준 분(0~1439) 이다 — 시(hour)가 아니다.
+ * 정책의 시간 값은 "H" 또는 "H:M" 이며, 분을 안 적으면 00분이다.
  * A NULL context is valid: policies containing only time/action fields can
  * still match, while an explicit context condition cannot. */
-int policy_eval_line(const char *policy_line, int current_hour,
+int policy_eval_line(const char *policy_line, int current_minute,
                      const Context *context, char *out_action,
                      size_t out_action_size);
+
+/* Minute-accurate variant used by the FUSE daemon. iso_weekday follows
+ * ISO-8601 (Monday=1 ... Sunday=7). */
+int policy_eval_line_at(const char *policy_line, int current_hour,
+                        int current_minute, int iso_weekday,
+                        const Context *context, char *out_action,
+                        size_t out_action_size);
 
 #endif
