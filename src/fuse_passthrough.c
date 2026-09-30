@@ -1565,6 +1565,15 @@ static int evaluate_policy_node_cached(
             int status = policy_eval_parsed_line_at(
                 &data->rules[i], current_hour, current_minute, iso_weekday,
                 context, local_action, sizeof(local_action));
+
+            /* 문맥 갱신시간 초과는 SHOW/HIDE 등의 일반 정책 우선순위보다 먼저 적용한다. */
+            if (status == POLICY_DENY &&
+                strcmp(local_action, POLICY_ACTION_CONTEXT_TIMEOUT) == 0) {
+                snprintf(out_action, 64, "%s", local_action);
+                write_log("[POLICY_NODE] context timeout path=%s", path);
+                cached_policy_data_release(data);
+                return POLICY_DENY;
+            }
             int rank = policy_severity(status);
 
             if (status != POLICY_ALLOW &&
@@ -1600,6 +1609,14 @@ static int evaluate_policy_node_cached(
             int status = policy_eval_line_at(line, current_hour, current_minute,
                                              iso_weekday, context, local_action,
                                              sizeof(local_action));
+            if (status == POLICY_DENY &&
+                strcmp(local_action, POLICY_ACTION_CONTEXT_TIMEOUT) == 0) {
+                snprintf(out_action, 64, "%s", local_action);
+                write_log("[POLICY_NODE] context timeout path=%s", path);
+                free(policy_buf);
+                cached_policy_data_release(data);
+                return POLICY_DENY;
+            }
             int rank = policy_severity(status);
             if (status != POLICY_ALLOW && rank > best_rank) {
                 best_status = status;
@@ -2773,11 +2790,8 @@ static int caf_open(const char *path,
     return 0;
 }
 
-/* read 판정 캐시. 같은 경로·문맥·정책 세대·시간대가 유지되는 동안에만 재사용한다.
-   스레드마다 한 칸씩 둔다. FUSE 는 멀티스레드로 콜백을 부른다.
-   캐시는 같은 초 안에서만 쓴다(TTL 1초). 세대만으로는 부족한 경우가 둘 있다 —
-   정책은 api_server.py 가 백킹 파일에 직접 써서 데몬이 바뀐 줄 모르고,
-   ctx_watch 가 멈추면 세대가 영영 안 올라 첫 판정이 굳는다(fail-open).
+/* read 판정. 문맥이 안 바뀌어도 갱신시간이 만료될 수 있으므로 매번 재평가한다.
+   스레드별 동적 판정 결과 캐시는 사용하지 않는다. 정적 정책 파싱 캐시는 유지한다.
    path: 마운트 기준 경로
    out_action: 판정 액션 문자열을 받을 버퍼(NULL 가능). 문맥 갱신시간 초과로 막힌 것과
                정책에 걸린 것을 로그·팝업에서 갈라 보이기 위해 같이 캐시한다.
@@ -2786,47 +2800,13 @@ static int read_policy_status(const char *path,
                               char *out_action,
                               size_t out_action_size)
 {
-    static __thread unsigned long cached_generation = 0;
-    static __thread unsigned long cached_policy_generation = 0;
-    static __thread time_t cached_at = 0;          /* 캐시한 시각(초) */
-    static __thread char cached_path[PATH_MAX] = {0};
-    static __thread int cached_status = POLICY_ALLOW;
-    static __thread char cached_action[64] = {0};
-
     bool use_cache = policy_cache_sync_external_generation();
-    unsigned long now_generation = ctx_generation;
-    unsigned long now_policy_generation =
-        atomic_load_explicit(&policy_generation, memory_order_acquire);
-    time_t now = time(NULL);
-
-    /* 시각을 못 읽으면(-1) 캐시를 안 쓰고 다시 판정한다 */
-    if (use_cache &&
-        now != (time_t)-1 &&
-        now == cached_at &&
-        cached_generation == now_generation &&
-        cached_policy_generation == now_policy_generation &&
-        cached_path[0] != '\0' &&
-        strcmp(cached_path, path) == 0) {
-        if (out_action != NULL && out_action_size > 0) {
-            snprintf(out_action, out_action_size, "%s", cached_action);
-        }
-
-        return cached_status;
-    }
-
     char action[64];
     memset(action, 0, sizeof(action));
 
     int status = use_cache
         ? resolve_policy(path, action, NULL)
         : resolve_policy_with_context(path, action, NULL, NULL, true);
-
-    cached_generation = now_generation;
-    cached_policy_generation = now_policy_generation;
-    cached_at = now;
-    snprintf(cached_path, sizeof(cached_path), "%s", path);
-    cached_status = status;
-    snprintf(cached_action, sizeof(cached_action), "%s", action);
 
     if (out_action != NULL && out_action_size > 0) {
         snprintf(out_action, out_action_size, "%s", action);
