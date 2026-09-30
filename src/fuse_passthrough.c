@@ -120,6 +120,26 @@ static void make_fullpath(char fullpath[PATH_MAX], const char *path)
 
 static char log_path[PATH_MAX] = "fuse_log.txt";
 
+/* 정책 원문과 항목별 판정은 민감하고 양이 많다. 기본 감사 로그에는 오류·차단·문맥
+   변경만 남기고, 원인이 필요할 때만 환경 변수로 상세 추적을 켠다. */
+static int policy_trace_enabled = 0;
+static int readdir_profile_enabled = 0;
+
+/* L1 통합 테스트에서만 첫 실제 항목 처리 직후 문맥 세대를 바꾼다. 운영 바이너리에는
+   포함되지 않아 readdir의 일반 경로와 정책 의미에 영향을 주지 않는다. */
+#ifdef CAAFS_TESTING
+static void (*readdir_after_first_entry_hook)(void);
+#endif
+
+static void init_policy_runtime_options(void)
+{
+    const char *trace = getenv("CAAFS_POLICY_TRACE");
+    const char *profile = getenv("CAAFS_READDIR_PROFILE");
+
+    policy_trace_enabled = trace != NULL && strcmp(trace, "1") == 0;
+    readdir_profile_enabled = profile != NULL && strcmp(profile, "1") == 0;
+}
+
 static void init_log_path(void)
 {
     const char *env = getenv("CAAFS_LOG_FILE");
@@ -217,6 +237,22 @@ static void log_result(const char *op, const char *path, int result)
                   path,
                   result);
     }
+}
+
+/* 성공 항목의 상세 추적은 성능 측정 때 기본적으로 파일 I/O를 만들지 않는다. */
+static void write_policy_trace(const char *fmt, ...)
+{
+    if (!policy_trace_enabled) {
+        return;
+    }
+
+    char message[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(message, sizeof(message), fmt, ap);
+    va_end(ap);
+
+    write_log("%s", message);
 }
 
 /*===========================================================================
@@ -527,14 +563,104 @@ static int policy_severity(int status)
  * 정책 평가 엔진
  *===========================================================================*/
 
+/* readdir 중에만 쓰는 카운터다. 환경 변수가 꺼져 있으면 profile 포인터가 NULL 이라
+   일반 경로에는 조건 분기 하나 외의 계측 비용이 없다. */
+struct readdir_profile {
+    unsigned long entries;
+    unsigned long emitted;
+    unsigned long hidden;
+    unsigned long node_evaluations;
+    unsigned long resolve_nodes;
+    unsigned long xattr_size_lookups;
+    unsigned long xattr_value_reads;
+    unsigned long policy_lines;
+    unsigned long snapshot_attempts;
+    unsigned long context_refreshes;
+    /* 같은 항목 구성을 기존 "자식마다 부모까지 resolve" 방식으로 처리했을 때의
+       동등 호출 수다. profile 모드에서만 계산해 현재 수치와 바로 비교한다. */
+    unsigned long legacy_xattr_size_lookups;
+    unsigned long legacy_xattr_value_reads;
+    unsigned long legacy_policy_lines;
+    unsigned long legacy_snapshot_attempts;
+    unsigned long legacy_parent_resolve_nodes;
+};
+
+/* 한 readdir 안에서 일관된 문맥으로 부모와 자식 정책을 평가한다. 문맥 세대가
+   달라지면 이 구조체와 부모 경로 결과를 함께 버려 다음 항목부터 재평가한다. */
+struct policy_eval_context {
+    Context context_snapshot;
+    const Context *context;
+    int current_hour;
+    int current_minute;
+    int iso_weekday;
+    bool snapshot_attempted;
+    bool time_attempted;
+    struct readdir_profile *profile;
+};
+
+static void policy_eval_context_reset(struct policy_eval_context *eval_context,
+                                      struct readdir_profile *profile)
+{
+    memset(eval_context, 0, sizeof(*eval_context));
+    eval_context->iso_weekday = 1;
+    eval_context->profile = profile;
+}
+
+static const Context *policy_eval_context_snapshot(
+    struct policy_eval_context *eval_context)
+{
+    if (!eval_context->snapshot_attempted) {
+        eval_context->snapshot_attempted = true;
+        if (eval_context->profile != NULL) {
+            eval_context->profile->snapshot_attempts++;
+        }
+        if (shm_snapshot(&eval_context->context_snapshot) == 0) {
+            eval_context->context = &eval_context->context_snapshot;
+        }
+    }
+
+    return eval_context->context;
+}
+
+static int policy_eval_context_time(struct policy_eval_context *eval_context,
+                                    int *hour,
+                                    int *minute,
+                                    int *iso_weekday)
+{
+    if (eval_context == NULL) {
+        return get_current_time(hour, minute, iso_weekday);
+    }
+
+    if (!eval_context->time_attempted) {
+        eval_context->time_attempted = true;
+        if (get_current_time(&eval_context->current_hour,
+                             &eval_context->current_minute,
+                             &eval_context->iso_weekday) != 0) {
+            return -1;
+        }
+    }
+
+    *hour = eval_context->current_hour;
+    *minute = eval_context->current_minute;
+    *iso_weekday = eval_context->iso_weekday;
+    return 0;
+}
+
 /*
  * 하나의 파일 또는 폴더 노드에 직접 등록된 정책만 평가한다.
  * 같은 노드에 여러 정책이 존재하면 우선순위가 높은 정책을 반환한다.
+ * eval_context 가 있으면 같은 readdir 의 snapshot·시간·계측기를 공유한다.
  */
-static int evaluate_policy_node(const char *path, char *out_action)
+static int evaluate_policy_node_with_context(
+    const char *path, char *out_action, struct policy_eval_context *eval_context)
 {
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
+
+    if (eval_context != NULL && eval_context->profile != NULL) {
+        eval_context->profile->node_evaluations++;
+        eval_context->profile->xattr_size_lookups++;
+    }
 
     /* 크기를 먼저 물어보고 그만큼만 잡는다. 정책 길이에 상한이 없다. */
     errno = 0;
@@ -566,6 +692,10 @@ static int evaluate_policy_node(const char *path, char *out_action)
         return POLICY_DENY;
     }
 
+    if (eval_context != NULL && eval_context->profile != NULL) {
+        eval_context->profile->xattr_value_reads++;
+    }
+
     ssize_t result = lgetxattr(fullpath,
                                POLICY_XATTR_NAME,
                                policy_buf,
@@ -585,24 +715,31 @@ static int evaluate_policy_node(const char *path, char *out_action)
     int current_minute = 0;
     int iso_weekday = 1;
 
-    if (get_current_time(&current_hour, &current_minute, &iso_weekday) != 0) {
+    if (policy_eval_context_time(eval_context,
+                                 &current_hour,
+                                 &current_minute,
+                                 &iso_weekday) != 0) {
         write_log("[POLICY_NODE] time lookup failed path=%s", path);
     }
 
-    write_log("[POLICY_NODE] path=%s time=%02d:%02d weekday=%d raw_xattr=%s",
-              path,
-              current_hour,
-              current_minute,
-              iso_weekday,
-              policy_buf);
+    write_policy_trace("[POLICY_NODE] path=%s time=%02d:%02d weekday=%d raw_xattr=%s",
+                       path,
+                       current_hour,
+                       current_minute,
+                       iso_weekday,
+                       policy_buf);
 
-    /* 문맥은 노드당 한 번만 뜬다. 줄마다 다시 읽으면 줄별로 문맥이 달라진다. */
-    Context context_snapshot;
+    /* 문맥은 노드당 한 번만 뜬다. readdir 은 eval_context 로 항목 전체에 재사용한다. */
+    Context local_context_snapshot;
     const Context *context = NULL;
 
-    if (shm_snapshot(&context_snapshot) == 0) {
-        context = &context_snapshot;
-    } else {
+    if (eval_context != NULL) {
+        context = policy_eval_context_snapshot(eval_context);
+    } else if (shm_snapshot(&local_context_snapshot) == 0) {
+        context = &local_context_snapshot;
+    }
+
+    if (context == NULL) {
         write_log("[POLICY_NODE] context snapshot failed path=%s", path);
     }
 
@@ -621,6 +758,10 @@ static int evaluate_policy_node(const char *path, char *out_action)
         line = trim_spaces(line);
 
         if (line[0] != '\0') {
+            if (eval_context != NULL && eval_context->profile != NULL) {
+                eval_context->profile->policy_lines++;
+            }
+
             char local_action[64] = {0};
             int status = policy_eval_line_at(line, current_hour, current_minute,
                                              iso_weekday, context, local_action,
@@ -640,8 +781,8 @@ static int evaluate_policy_node(const char *path, char *out_action)
         }
 
         line = strtok_r(NULL,
-                        "\n",
-                        &line_saveptr);
+                         "\n",
+                         &line_saveptr);
     }
 
     if (best_status != POLICY_ALLOW) {
@@ -650,10 +791,10 @@ static int evaluate_policy_node(const char *path, char *out_action)
                  "%s",
                  best_action);
 
-        write_log("[POLICY_NODE_RESULT] path=%s status=%d action=%s",
-                  path,
-                  best_status,
-                  best_action);
+        write_policy_trace("[POLICY_NODE_RESULT] path=%s status=%d action=%s",
+                           path,
+                           best_status,
+                           best_action);
     }
 
     free(policy_buf);
@@ -661,13 +802,19 @@ static int evaluate_policy_node(const char *path, char *out_action)
     return best_status;
 }
 
+static int evaluate_policy_node(const char *path, char *out_action)
+{
+    return evaluate_policy_node_with_context(path, out_action, NULL);
+}
+
 /*
  * 대상 경로부터 부모 경로, 루트 경로 순서로 정책을 탐색한다.
  * 가장 가까운 경로에서 발견된 유효 정책을 반환한다.
  */
-static int resolve_policy(const char *path,
-                          char *out_action,
-                          bool *matched_at_self)
+static int resolve_policy_with_context(const char *path,
+                                       char *out_action,
+                                       bool *matched_at_self,
+                                       struct policy_eval_context *eval_context)
 {
     if (path == NULL || path[0] != '/') {
         return POLICY_ALLOW;
@@ -688,8 +835,15 @@ static int resolve_policy(const char *path,
         char local_action[64];
         memset(local_action, 0, sizeof(local_action));
 
-        int status = evaluate_policy_node(current_path,
-                                          local_action);
+        if (eval_context != NULL && eval_context->profile != NULL) {
+            eval_context->profile->resolve_nodes++;
+        }
+
+        int status = eval_context != NULL
+            ? evaluate_policy_node_with_context(current_path,
+                                                local_action,
+                                                eval_context)
+            : evaluate_policy_node(current_path, local_action);
 
         if (status != POLICY_ALLOW) {
             snprintf(out_action,
@@ -701,13 +855,13 @@ static int resolve_policy(const char *path,
                 *matched_at_self = (depth == 0);
             }
 
-            write_log("[POLICY_RESOLVE] target=%s matched=%s "
-                      "depth=%d status=%d action=%s",
-                      path,
-                      current_path,
-                      depth,
-                      status,
-                      local_action);
+            write_policy_trace("[POLICY_RESOLVE] target=%s matched=%s "
+                               "depth=%d status=%d action=%s",
+                               path,
+                               current_path,
+                               depth,
+                               status,
+                               local_action);
 
             return status;
         }
@@ -729,10 +883,17 @@ static int resolve_policy(const char *path,
         }
     }
 
-    write_log("[POLICY_RESOLVE] target=%s matched=none status=0",
-              path);
+    write_policy_trace("[POLICY_RESOLVE] target=%s matched=none status=0",
+                       path);
 
     return POLICY_ALLOW;
+}
+
+static int resolve_policy(const char *path,
+                          char *out_action,
+                          bool *matched_at_self)
+{
+    return resolve_policy_with_context(path, out_action, matched_at_self, NULL);
 }
 
 static int policy_blocks_modification(int status)
@@ -1102,6 +1263,30 @@ static int caf_readdir(const char *path,
     }
 
     struct dirent *entry;
+    struct readdir_profile profile;
+    struct readdir_profile *profile_ptr = NULL;
+
+    if (readdir_profile_enabled) {
+        memset(&profile, 0, sizeof(profile));
+        profile_ptr = &profile;
+    }
+
+    /* 이 캐시는 FUSE readdir 호출을 벗어나지 않는다. 따라서 다음 호출은 파일 생성·삭제·
+       rename·백업 경로 xattr 변경을 항상 다시 관측한다. */
+    struct policy_eval_context eval_context;
+    policy_eval_context_reset(&eval_context, profile_ptr);
+
+    unsigned long cached_generation = ctx_generation;
+    bool parent_policy_cached = false;
+    int parent_status = POLICY_ALLOW;
+    char parent_action[64] = {0};
+    unsigned long cached_parent_xattr_size = 0;
+    unsigned long cached_parent_xattr_read = 0;
+    unsigned long cached_parent_policy_lines = 0;
+    unsigned long cached_parent_resolve_nodes = 0;
+#ifdef CAAFS_TESTING
+    bool readdir_test_hook_pending = true;
+#endif
 
     while ((entry = readdir(directory)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 ||
@@ -1123,6 +1308,10 @@ static int caf_readdir(const char *path,
             continue;
         }
 
+        if (profile_ptr != NULL) {
+            profile_ptr->entries++;
+        }
+
         char childpath[PATH_MAX];
 
         if (strcmp(path, "/") == 0) {
@@ -1139,13 +1328,121 @@ static int caf_readdir(const char *path,
         }
 
         char action[64];
-        memset(action, 0, sizeof(action));
-
         bool matched_at_self = false;
+        int status = POLICY_ALLOW;
 
-        int status = resolve_policy(childpath,
-                                    action,
-                                    &matched_at_self);
+        /* 문맥 감시 스레드가 세대를 올린 순간에는 부모 캐시·snapshot·시간을 함께
+           버리고 현재 항목을 처음부터 다시 판단한다. */
+        for (;;) {
+            unsigned long observed_generation = ctx_generation;
+
+            if (observed_generation != cached_generation) {
+                cached_generation = observed_generation;
+                parent_policy_cached = false;
+                memset(parent_action, 0, sizeof(parent_action));
+                policy_eval_context_reset(&eval_context, profile_ptr);
+
+                if (profile_ptr != NULL) {
+                    profile_ptr->context_refreshes++;
+                }
+            }
+
+            /* 시간 조건도 부모 정책 결과에 영향을 준다. 이미 시간 의존 정책을 한 번
+               평가했다면 시간 경계에서 부모 캐시만 즉시 다시 계산한다. */
+            if (eval_context.time_attempted) {
+                int observed_hour = 0;
+                int observed_minute = 0;
+                int observed_weekday = 1;
+
+                if (get_current_time(&observed_hour,
+                                     &observed_minute,
+                                     &observed_weekday) == 0 &&
+                    (observed_hour != eval_context.current_hour ||
+                     observed_minute != eval_context.current_minute ||
+                     observed_weekday != eval_context.iso_weekday)) {
+                    eval_context.current_hour = observed_hour;
+                    eval_context.current_minute = observed_minute;
+                    eval_context.iso_weekday = observed_weekday;
+                    parent_policy_cached = false;
+                    memset(parent_action, 0, sizeof(parent_action));
+                }
+            }
+
+            memset(action, 0, sizeof(action));
+            matched_at_self = false;
+
+            /* 자식 자신의 정책은 항상 먼저 평가한다. show·auto_run·hide·deny+hide
+               우선순위와 "자식이 조상 탐색을 끊는다"는 기존 규칙을 그대로 보존한다. */
+            struct readdir_profile before_child;
+            if (profile_ptr != NULL) {
+                before_child = *profile_ptr;
+            }
+            status = evaluate_policy_node_with_context(childpath,
+                                                       action,
+                                                       &eval_context);
+
+            if (profile_ptr != NULL) {
+                profile_ptr->legacy_xattr_size_lookups +=
+                    profile_ptr->xattr_size_lookups - before_child.xattr_size_lookups;
+                profile_ptr->legacy_xattr_value_reads +=
+                    profile_ptr->xattr_value_reads - before_child.xattr_value_reads;
+                profile_ptr->legacy_policy_lines +=
+                    profile_ptr->policy_lines - before_child.policy_lines;
+                /* 기존 경로는 정책 xattr 값을 읽은 노드마다 snapshot을 한 번 시도했다. */
+                profile_ptr->legacy_snapshot_attempts +=
+                    profile_ptr->xattr_value_reads - before_child.xattr_value_reads;
+            }
+
+            if (ctx_generation != cached_generation) {
+                continue;
+            }
+
+            if (status != POLICY_ALLOW) {
+                matched_at_self = true;
+            } else {
+                /* 자식에 맞는 정책이 없을 때만 디렉터리의 이미 해석된 상속 결과를 쓴다. */
+                if (!parent_policy_cached) {
+                    struct readdir_profile before_parent;
+                    if (profile_ptr != NULL) {
+                        before_parent = *profile_ptr;
+                    }
+                    parent_status = resolve_policy_with_context(path,
+                                                                parent_action,
+                                                                NULL,
+                                                                &eval_context);
+                    parent_policy_cached = true;
+
+                    if (profile_ptr != NULL) {
+                        cached_parent_xattr_size =
+                            profile_ptr->xattr_size_lookups - before_parent.xattr_size_lookups;
+                        cached_parent_xattr_read =
+                            profile_ptr->xattr_value_reads - before_parent.xattr_value_reads;
+                        cached_parent_policy_lines =
+                            profile_ptr->policy_lines - before_parent.policy_lines;
+                        cached_parent_resolve_nodes =
+                            profile_ptr->resolve_nodes - before_parent.resolve_nodes;
+                    }
+                }
+
+                if (profile_ptr != NULL) {
+                    profile_ptr->legacy_xattr_size_lookups += cached_parent_xattr_size;
+                    profile_ptr->legacy_xattr_value_reads += cached_parent_xattr_read;
+                    profile_ptr->legacy_policy_lines += cached_parent_policy_lines;
+                    profile_ptr->legacy_snapshot_attempts += cached_parent_xattr_read;
+                    profile_ptr->legacy_parent_resolve_nodes += cached_parent_resolve_nodes;
+                }
+
+                if (ctx_generation != cached_generation) {
+                    parent_policy_cached = false;
+                    continue;
+                }
+
+                status = parent_status;
+                snprintf(action, sizeof(action), "%s", parent_action);
+            }
+
+            break;
+        }
 
         bool is_directory = false;
 
@@ -1174,6 +1471,9 @@ static int caf_readdir(const char *path,
             !(is_directory && matched_at_self);
 
         if (hide_from_listing) {
+            if (profile_ptr != NULL) {
+                profile_ptr->hidden++;
+            }
             continue;
         }
 
@@ -1183,26 +1483,53 @@ static int caf_readdir(const char *path,
         st.st_ino = entry->d_ino;
         st.st_mode = entry->d_type << 12;
 
-        if (filler(buf,
-                   entry->d_name,
-                   &st,
-                   0,
-                   0)) {
+        if (profile_ptr != NULL) {
+            profile_ptr->emitted++;
+        }
+
+        int filler_result = filler(buf,
+                                   entry->d_name,
+                                   &st,
+                                   0,
+                                   0);
+
+#ifdef CAAFS_TESTING
+        if (readdir_test_hook_pending && readdir_after_first_entry_hook != NULL) {
+            readdir_test_hook_pending = false;
+            readdir_after_first_entry_hook();
+        }
+#endif
+
+        if (filler_result) {
             break;
         }
     }
 
     closedir(directory);
 
-    Context current_context;
-
-    fprintf(stdout, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
-
-    if (shm_snapshot(&current_context) == 0) {
-        print_context(&current_context);
+    if (profile_ptr != NULL) {
+        write_log("[READDIR_PROFILE] path=%s entries=%lu emitted=%lu hidden=%lu "
+                  "node_evals=%lu resolve_nodes=%lu xattr_size=%lu xattr_read=%lu "
+                  "policy_lines=%lu snapshots=%lu context_refreshes=%lu "
+                  "legacy_xattr_size=%lu legacy_xattr_read=%lu legacy_policy_lines=%lu "
+                  "legacy_snapshots=%lu legacy_parent_resolve_nodes=%lu",
+                  path,
+                  profile.entries,
+                  profile.emitted,
+                  profile.hidden,
+                  profile.node_evaluations,
+                  profile.resolve_nodes,
+                  profile.xattr_size_lookups,
+                  profile.xattr_value_reads,
+                  profile.policy_lines,
+                  profile.snapshot_attempts,
+                  profile.context_refreshes,
+                  profile.legacy_xattr_size_lookups,
+                  profile.legacy_xattr_value_reads,
+                  profile.legacy_policy_lines,
+                  profile.legacy_snapshot_attempts,
+                  profile.legacy_parent_resolve_nodes);
     }
-
-    fprintf(stdout, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
 
     return 0;
 }
@@ -2101,6 +2428,7 @@ int main(int argc, char *argv[])
 
     /* fuse_main 안에서 chdir("/") 이 일어나기 전에 로그 경로를 굳힌다 */
     init_log_path();
+    init_policy_runtime_options();
 
     /* 공유 메모리 크기가 어긋났으면 마운트하지 않고 끝낸다.
        fuse_main 이후(caf_init)에 끝내면 마운트가 반쯤 걸린 채 죽으므로 여기서 한다. */
