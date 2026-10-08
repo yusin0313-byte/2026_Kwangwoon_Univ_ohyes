@@ -4,6 +4,7 @@
 #include "shm_context.h"
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include "tail_latency_trace.h"
 
 DIR *POLICY_DIR = NULL;
 
@@ -81,6 +82,55 @@ static int set_socket_env(void)
 
 static sem_t *shm_sema = NULL;
 static Context *curr_context = NULL;
+
+/* event loop은 단일 thread라 수신 DGRAM 1건의 trace state를 다음 shm write까지 보관해도 안전하다. */
+static TailTraceState pending_trace_state;
+static uint64_t trace_generation = 0;
+static int pending_trace_active = 0;
+
+static void trace_event_received(const DGRAM_Event *event, uint64_t received_ns)
+{
+    if (!tail_trace_enabled() || event == NULL) {
+        pending_trace_active = 0;
+        return;
+    }
+
+    memset(&pending_trace_state, 0, sizeof(pending_trace_state));
+    pending_trace_state.event_id = event->event_id != 0
+        ? event->event_id : tail_trace_next_event_id();
+    pending_trace_state.detector_event_monotonic_ns = event->detector_event_monotonic_ns;
+    pending_trace_state.detector_dgram_monotonic_ns = event->detector_dgram_monotonic_ns;
+    pending_trace_state.aggregator_receive_monotonic_ns = received_ns;
+    pending_trace_state.detector_type = (uint32_t)event->type;
+    pending_trace_active = 1;
+    tail_trace_emit("aggregator_event_received", &pending_trace_state, NULL,
+                    -1, "received", 0, "");
+}
+
+static void trace_shm_write_start(void)
+{
+    if (!pending_trace_active) {
+        return;
+    }
+
+    pending_trace_state.generation = ++trace_generation;
+    pending_trace_state.shm_write_start_monotonic_ns = tail_trace_monotonic_ns();
+    tail_trace_emit("shared_memory_write_start", &pending_trace_state, NULL,
+                    -1, "started", 0, "");
+}
+
+static void trace_shm_write_end(void)
+{
+    if (!pending_trace_active) {
+        return;
+    }
+
+    pending_trace_state.shm_write_end_monotonic_ns = tail_trace_monotonic_ns();
+    tail_trace_publish_shared(&pending_trace_state);
+    tail_trace_emit("shared_memory_write_end", &pending_trace_state, NULL,
+                    -1, "written", 0, "");
+    pending_trace_active = 0;
+}
 
 static int shm_init(void)
 {
@@ -198,6 +248,7 @@ static void shm_update_bt(BTDevice *new_context_bt,
     if (new_context_bt == NULL || curr_context == NULL || shm_sema == NULL) {return;}
 
     sem_wait(shm_sema);
+    trace_shm_write_start();
 
     memcpy(curr_context->bt,
            new_context_bt,
@@ -220,6 +271,7 @@ static void shm_update_bt(BTDevice *new_context_bt,
 
     mvprintw(2 + MAX_BT_DEVICE, 0, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
 
+    trace_shm_write_end();
     sem_post(shm_sema);
     refresh();
 }
@@ -230,6 +282,7 @@ static void shm_update_connected_bt(BTDevice *new_connected_bt,
     if (new_connected_bt == NULL || curr_context == NULL || shm_sema == NULL) {return;}
 
     sem_wait(shm_sema);
+    trace_shm_write_start();
 
     memset(curr_context->connected_bt,
            0,
@@ -253,6 +306,7 @@ static void shm_update_connected_bt(BTDevice *new_connected_bt,
                  curr_context->connected_bt[i].mac,
                  curr_context->connected_bt[i].name);
     }
+    trace_shm_write_end();
     sem_post(shm_sema);
     refresh();
 }
@@ -266,6 +320,7 @@ static void shm_update_wifi(Wifi *new_context_wifi,
     if (new_context_wifi == NULL ||curr_context == NULL ||shm_sema == NULL) return;
 
     sem_wait(shm_sema);
+    trace_shm_write_start();
 
     memset(curr_context->Wifis,
            0,
@@ -310,6 +365,7 @@ static void shm_update_wifi(Wifi *new_context_wifi,
 
     mvprintw(3 + MAX_BT_DEVICE * 2, 0, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
 
+    trace_shm_write_end();
     sem_post(shm_sema);
     refresh();
 }
@@ -321,6 +377,7 @@ static void shm_update_connected_wifi(Wifi *connected_wifi,
         return;
 
     sem_wait(shm_sema);
+    trace_shm_write_start();
 
     memset(&curr_context->connected_Wifi,
            0,
@@ -347,6 +404,7 @@ static void shm_update_connected_wifi(Wifi *connected_wifi,
                  curr_context->connected_Wifi.ssid);
     }
 
+    trace_shm_write_end();
     sem_post(shm_sema);
 
     refresh();
@@ -364,6 +422,7 @@ static void shm_update_gateway(Gateway *gateway,
     }
 
     sem_wait(shm_sema);
+    trace_shm_write_start();
 
     memcpy(&curr_context->GW,
            gateway,
@@ -377,6 +436,7 @@ static void shm_update_gateway(Gateway *gateway,
              curr_context->GW.subnet,
              curr_context->GW.tun0);
 
+    trace_shm_write_end();
     sem_post(shm_sema);
     refresh();
 }
@@ -393,6 +453,7 @@ static void shm_update_device(DeviceTable *devices,
     }
 
     sem_wait(shm_sema);
+    trace_shm_write_start();
 
     memcpy(&curr_context->Devices,
            devices,
@@ -420,6 +481,7 @@ static void shm_update_device(DeviceTable *devices,
                  curr_context->Devices.list[i].serial);
     }
 
+    trace_shm_write_end();
     sem_post(shm_sema);
     refresh();
 }
@@ -436,6 +498,7 @@ static void shm_update_process(ProcessContext *new_context_process,
     }
 
     sem_wait(shm_sema);
+    trace_shm_write_start();
 
     if (new_context_process->start_index == 0) {
         memset(&curr_context->process,
@@ -448,6 +511,7 @@ static void shm_update_process(ProcessContext *new_context_process,
 
     if (start < 0 ||
         start >= MAX_PROCESS_CONTEXT) {
+        trace_shm_write_end();
         sem_post(shm_sema);
         return;
     }
@@ -515,6 +579,7 @@ static void shm_update_process(ProcessContext *new_context_process,
     mvprintw(3 + MAX_BT_DEVICE * 2 + 14, 0,
              "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
 
+    trace_shm_write_end();
     sem_post(shm_sema);
 
     refresh();
@@ -541,16 +606,22 @@ static void aggregator_destroy(void)
 
     unlink(AGGREGATOR_SOCKET);
 
+    /* trace shm은 Context ABI와 독립적이며 aggregator가 만든 경우에만 정리한다. */
+    tail_trace_unlink_shared();
+    tail_trace_close();
+
     printf("[AGGREGATOR] Ended.\n");
 }
 
 /*=========================== 이벤트 처리 ===========================*/
 
-static void handle_event(const DGRAM_Event *recv_data)
+static void handle_event(const DGRAM_Event *recv_data, uint64_t received_ns)
 {
     if (recv_data == NULL) {
         return;
     }
+
+    trace_event_received(recv_data, received_ns);
 
     switch (recv_data->type) {
         case BT:
@@ -615,6 +686,7 @@ static void handle_event(const DGRAM_Event *recv_data)
 
 int main(void)
 {
+    tail_trace_init("aggregator");
     if (aggregator_init() != 0) {
         return 1;
     }
@@ -646,6 +718,10 @@ int main(void)
 
         aggregator_destroy();
         return 1;
+    }
+
+    if (tail_trace_open_shared_writer() != 0 && tail_trace_enabled()) {
+        fprintf(stderr, "[TRACE] trace shared memory initialization failed; trace is incomplete.\n");
     }
 
     int fd_epoll = epoll_create1(0);
@@ -785,7 +861,7 @@ int main(void)
                 recv_data.timestamp = time(NULL);
             }
 
-            handle_event(&recv_data);
+            handle_event(&recv_data, tail_trace_monotonic_ns());
         }
     }
 

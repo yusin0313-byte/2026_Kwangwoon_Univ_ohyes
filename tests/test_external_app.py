@@ -719,5 +719,36 @@ class FetchContextTests(unittest.TestCase):
             self.assertIsNone(external_app.fetch_current_context())
 
 
+class PolicyGenerationTests(unittest.TestCase):
+    def test_restore_policy_xattr_commits_generation_after_write(self):
+        with mock.patch.object(
+            external_app, "begin_policy_cache_update", return_value="token"
+        ) as begin, mock.patch.object(
+            external_app.os, "setxattr", create=True
+        ) as setxattr, mock.patch.object(
+            external_app, "finish_policy_cache_update"
+        ) as finish:
+            external_app.restore_policy_xattr("/tmp/report.pdf", b"policy")
+
+        begin.assert_called_once_with()
+        setxattr.assert_called_once_with(
+            "/tmp/report.pdf", "user.cafs.policy", b"policy"
+        )
+        finish.assert_called_once_with("token", committed=True)
+
+    def test_restore_policy_xattr_aborts_generation_after_write_failure(self):
+        with mock.patch.object(
+            external_app, "begin_policy_cache_update", return_value="token"
+        ), mock.patch.object(
+            external_app.os, "setxattr", side_effect=OSError("failed"), create=True
+        ), mock.patch.object(
+            external_app, "finish_policy_cache_update"
+        ) as finish:
+            with self.assertRaises(OSError):
+                external_app.restore_policy_xattr("/tmp/report.pdf", b"policy")
+
+        finish.assert_called_once_with("token", committed=False)
+
+
 if __name__ == "__main__":
     unittest.main()

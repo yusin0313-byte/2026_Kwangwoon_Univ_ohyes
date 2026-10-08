@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""root 승인으로 CAAFS 정책 설정기 capability를 발급하는 관리 CLI."""
+
+import argparse
+import base64
+import json
+import os
+import secrets
+import stat
+import sys
+import time
+import urllib.error
+import urllib.request
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+
+AUDIENCE = "caafs-policy-manager"
+DEFAULT_CONFIG_DIR = "/etc/caafs"
+DEFAULT_FRONTEND_URL = "http://127.0.0.1:5173/"
+DEFAULT_API_URL = "http://127.0.0.1:5000"
+
+
+def require_root():
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        print("오류: 이 명령은 운영체제 관리자 권한이 필요합니다. sudo로 실행하세요.", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def config_paths():
+    # 테스트에서는 실제 /etc 대신 임시 경로를 주입할 수 있다.
+    config_dir = os.environ.get("CAAFS_POLICY_MANAGER_CONFIG_DIR", DEFAULT_CONFIG_DIR)
+    return (
+        config_dir,
+        os.path.join(config_dir, "policy-manager-private.pem"),
+        os.path.join(config_dir, "policy-manager-public.pem"),
+    )
+
+
+def setup_keys(_args):
+    require_root()
+    config_dir, private_path, public_path = config_paths()
+    existing = [path for path in (private_path, public_path) if os.path.exists(path)]
+    if existing:
+        print("오류: 정책 설정기 키가 이미 존재하므로 덮어쓰지 않았습니다.", file=sys.stderr)
+        print("기존 키를 교체하면 아직 교환하지 않은 URL은 무효가 됩니다.", file=sys.stderr)
+        print("이미 발급된 서버 세션은 revoke 또는 Flask 재시작 전까지 유지됩니다.", file=sys.stderr)
+        print("교체가 필요하면 먼저 revoke하고 기존 키를 별도로 백업한 뒤 명시적으로 제거하세요.", file=sys.stderr)
+        raise SystemExit(1)
+
+    os.makedirs(config_dir, mode=0o755, exist_ok=True)
+    os.chmod(config_dir, 0o755)
+    if hasattr(os, "chown"):
+        os.chown(config_dir, 0, 0)
+
+    private_key = Ed25519PrivateKey.generate()
+    private_bytes = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    public_bytes = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+
+    created = []
+    try:
+        private_fd = os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(private_fd, "wb") as private_file:
+            private_file.write(private_bytes)
+        created.append(private_path)
+
+        public_fd = os.open(public_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(public_fd, "wb") as public_file:
+            public_file.write(public_bytes)
+        created.append(public_path)
+
+        os.chmod(private_path, 0o600)
+        os.chmod(public_path, 0o644)
+        if hasattr(os, "chown"):
+            os.chown(private_path, 0, 0)
+            os.chown(public_path, 0, 0)
+    except Exception:
+        # 이 호출이 새로 만든 파일만 정리하며, 사전부터 있던 키는 절대 지우지 않는다.
+        for path in created:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
+
+    print("정책 설정기 Ed25519 키를 설치했습니다.")
+    print(f"공개키: {public_path} (일반 사용자는 읽기만 가능)")
+    print("개인키: root:root, 0600 (내용은 출력하지 않음)")
+    print("키를 재생성하면 미교환 URL은 무효가 되며, 기존 세션은 revoke 또는 서버 재시작이 필요합니다.")
+
+
+def determine_target_uid(explicit_uid):
+    raw_uid = explicit_uid
+    if raw_uid is None:
+        raw_uid = os.environ.get("SUDO_UID") or os.environ.get("CAAFS_FLASK_UID")
+    try:
+        target_uid = int(raw_uid)
+    except (TypeError, ValueError):
+        print(
+            "오류: Flask 실행 사용자를 결정할 수 없습니다. 일반 사용자에서 sudo로 실행하거나 "
+            "--target-uid UID를 지정하세요.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if target_uid <= 0:
+        print("오류: Flask API는 root가 아닌 일반 사용자 UID로 실행해야 합니다.", file=sys.stderr)
+        raise SystemExit(1)
+    return target_uid
+
+
+def load_private_key():
+    _config_dir, private_path, _public_path = config_paths()
+    try:
+        with open(private_path, "rb") as private_file:
+            # Ubuntu의 시스템 cryptography 구버전은 backend가 필수이고,
+            # 최신 버전도 이 호환 인자를 허용한다. sudo의 Python 환경이 일반
+            # 사용자의 pip --user 환경과 달라도 관리 CLI가 동작해야 한다.
+            key = serialization.load_pem_private_key(
+                private_file.read(), password=None, backend=default_backend()
+            )
+    except FileNotFoundError:
+        print("오류: 개인키가 없습니다. 먼저 setup을 실행하세요.", file=sys.stderr)
+        raise SystemExit(1)
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"오류: 개인키를 읽을 수 없습니다: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    if not isinstance(key, Ed25519PrivateKey):
+        print("오류: 설치된 개인키가 Ed25519 키가 아닙니다.", file=sys.stderr)
+        raise SystemExit(1)
+    return key
+
+
+def encode_capability(action, target_uid, lifetime_seconds, server_instance, private_key=None):
+    now = int(time.time())
+    payload = {
+        "jti": secrets.token_urlsafe(32),
+        "iat": now,
+        "exp": now + lifetime_seconds,
+        "aud": AUDIENCE,
+        "action": action,
+        "target_uid": target_uid,
+        "server_instance": server_instance,
+    }
+    payload_bytes = json.dumps(
+        payload, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    signature = (private_key or load_private_key()).sign(payload_bytes)
+    encoded_payload = base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii")
+    encoded_signature = base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
+    return f"{encoded_payload}.{encoded_signature}"
+
+
+def open_manager(args):
+    require_root()
+    target_uid = determine_target_uid(args.target_uid)
+    # 키 미설치 오류를 API 연결 오류보다 먼저 명확히 안내한다.
+    private_key = load_private_key()
+    server_instance = fetch_server_instance()
+    token = encode_capability("open", target_uid, 5 * 60, server_instance, private_key)
+    frontend_url = os.environ.get("CAAFS_POLICY_MANAGER_URL", DEFAULT_FRONTEND_URL).rstrip("/") + "/"
+    print("5분 동안 유효한 일회용 정책 설정기 URL입니다:")
+    print(f"{frontend_url}#admin-token={token}")
+    print("이 URL은 한 번 교환되면 다시 사용할 수 없습니다.")
+
+
+def post_json(url, payload):
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return response.status, json.loads(response.read().decode("utf-8"))
+
+
+def fetch_server_instance():
+    """토큰을 현재 Flask 프로세스에 묶어 서버 재시작 후 replay를 막는다."""
+    api_url = os.environ.get("CAAFS_POLICY_MANAGER_API", DEFAULT_API_URL).rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{api_url}/api/auth/status", timeout=3) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        print(f"오류: 로컬 Flask 인증 상태를 읽지 못했습니다: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    if not data.get("manager_configured"):
+        print(
+            "오류: Flask가 정책 설정기 공개키를 읽지 못합니다. setup 상태와 공개키 권한을 확인하세요.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    server_instance = data.get("server_instance")
+    if not isinstance(server_instance, str) or len(server_instance) < 32:
+        print("오류: Flask API가 유효한 인증 challenge를 반환하지 않았습니다.", file=sys.stderr)
+        raise SystemExit(1)
+    return server_instance
+
+
+def revoke_sessions(args):
+    require_root()
+    target_uid = determine_target_uid(args.target_uid)
+    private_key = load_private_key()
+    server_instance = fetch_server_instance()
+    token = encode_capability("revoke", target_uid, 60, server_instance, private_key)
+    api_url = os.environ.get("CAAFS_POLICY_MANAGER_API", DEFAULT_API_URL).rstrip("/")
+    try:
+        status_code, response = post_json(f"{api_url}/api/auth/revoke", {"token": token})
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        print(f"오류: 로컬 Flask API에 revoke 명령을 전달하지 못했습니다: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    if status_code != 200 or not response.get("revoked"):
+        print("오류: 관리자 세션 폐기에 실패했습니다.", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"관리자 세션 {response.get('revoked_sessions', 0)}개를 폐기했습니다.")
+
+
+def describe_file(path, expected_mode):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return "미설치"
+    mode = stat.S_IMODE(info.st_mode)
+    owner = f"uid={info.st_uid}, gid={info.st_gid}"
+    mode_state = "정상" if mode == expected_mode else "권한 확인 필요"
+    return f"설치됨 ({owner}, mode={mode:04o}, {mode_state})"
+
+
+def show_status(_args):
+    config_dir, private_path, public_path = config_paths()
+    print(f"설정 디렉터리: {config_dir}")
+    print(f"개인키 상태: {describe_file(private_path, 0o600)}")
+    print(f"공개키 상태: {describe_file(public_path, 0o644)}")
+
+    api_url = os.environ.get("CAAFS_POLICY_MANAGER_API", DEFAULT_API_URL).rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{api_url}/api/auth/status", timeout=3) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        print("Flask 인증 상태: 응답 중")
+        print(f"공개키 인식: {'예' if data.get('manager_configured') else '아니요'}")
+        print(f"활성 관리자 세션: {int(data.get('active_sessions', 0))}개")
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+        print("Flask 인증 상태: API에 연결할 수 없음")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="CAAFS 정책 설정기 관리자 승인 CLI")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    setup_parser = subparsers.add_parser("setup", help="Ed25519 키 쌍 설치")
+    setup_parser.set_defaults(handler=setup_keys)
+
+    open_parser = subparsers.add_parser("open", help="5분 유효 일회용 URL 발급")
+    open_parser.add_argument("--target-uid", type=int, help="Flask를 실행하는 일반 사용자 UID")
+    open_parser.set_defaults(handler=open_manager)
+
+    revoke_parser = subparsers.add_parser("revoke", help="현재 관리자 세션 전체 폐기")
+    revoke_parser.add_argument("--target-uid", type=int, help="Flask를 실행하는 일반 사용자 UID")
+    revoke_parser.set_defaults(handler=revoke_sessions)
+
+    status_parser = subparsers.add_parser("status", help="키 설치와 Flask 인증 상태 확인")
+    status_parser.set_defaults(handler=show_status)
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    args.handler(args)
+
+
+if __name__ == "__main__":
+    main()

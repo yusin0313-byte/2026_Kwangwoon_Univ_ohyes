@@ -10,6 +10,7 @@
 
 #include "caafs_socket.h" /*socket headers and name*/
 #include "caafs_struct.h" /*Wifi, Gateway*/
+#include "tail_latency_trace.h"
 
 #include <ncurses.h> /*모니터링용 출력*/
 
@@ -228,6 +229,7 @@ static int check_vpn() {
 /*============================================================ MAIN ======================================================*/
 int main ()
 {
+    tail_trace_init("detector_gateway");
     if (set_socket() == -1) { printf("[Gateway] socket setting failure.\n"); return 1; }
 
     //타이머 세팅
@@ -277,6 +279,7 @@ int main ()
             sent_data.type = GATEWAY;          // ← caafs_struct.h 확인 필요
             sent_data.timestamp = time(NULL);  // 이 게이트웨이 값을 보내는 시각
             sent_data.data.GW = gw;       // ← caafs_struct.h 확인 필요
+            tail_trace_prepare_dgram(&sent_data, tail_trace_monotonic_ns());
 
             ssize_t sent = sendto(aggregator_sock_fd, &sent_data, sizeof(DGRAM_Event), 0,
                                   (struct sockaddr*)&addr, sizeof(addr));

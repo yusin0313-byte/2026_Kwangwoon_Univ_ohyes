@@ -27,6 +27,8 @@
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <stdbool.h>
+#include <stdatomic.h>
+#include <stdint.h>
 
 /* 사용자 정의 헤더 */
 #include "shm_context.h"
@@ -34,6 +36,7 @@
 #include "caafs_socket.h"
 #include "caafs_struct.h"
 #include "policy_eval.h"
+#include "tail_latency_trace.h"
 #include "room_match.h"
 
 /*=========================== 기타 함수 =================================*/
@@ -107,9 +110,16 @@ static const char *rootdir = "/tmp/fuse_root";
 /* 정책을 담는 확장 속성 이름 */
 #define POLICY_XATTR_NAME "user.cafs.policy"
 
-static void make_fullpath(char fullpath[PATH_MAX], const char *path)
+static int make_fullpath(char fullpath[PATH_MAX], const char *path)
 {
-    snprintf(fullpath, PATH_MAX, "%s%s", rootdir, path);
+    int written = snprintf(fullpath, PATH_MAX, "%s%s", rootdir, path);
+
+    if (written < 0 || written >= PATH_MAX) {
+        fullpath[0] = '\0';
+        return written < 0 ? -EIO : -ENAMETOOLONG;
+    }
+
+    return 0;
 }
 
 /* 로그 파일 경로.
@@ -120,6 +130,41 @@ static void make_fullpath(char fullpath[PATH_MAX], const char *path)
 #define PREV_SUFFIX   ".1"              /* 직전 실행 로그에 붙일 꼬리 */
 
 static char log_path[PATH_MAX] = "fuse_log.txt";
+
+/* 정책 원문과 항목별 판정은 민감하고 양이 많다. 기본 감사 로그에는 오류·차단·문맥
+   변경만 남기고, 원인이 필요할 때만 환경 변수로 상세 추적을 켠다. */
+static int policy_trace_enabled = 0;
+static int readdir_profile_enabled = 0;
+static int policy_cache_enabled = 1;
+static int policy_cache_profile_enabled = 0;
+static char policy_generation_file[PATH_MAX] = "/tmp/caafs-policy-generation";
+
+/* L1 통합 테스트에서만 첫 실제 항목 처리 직후 문맥 세대를 바꾼다. 운영 바이너리에는
+   포함되지 않아 readdir의 일반 경로와 정책 의미에 영향을 주지 않는다. */
+#ifdef CAAFS_TESTING
+static void (*readdir_after_first_entry_hook)(void);
+static void (*resolve_after_traversal_hook)(void);
+#endif
+
+static void init_policy_runtime_options(void)
+{
+    const char *trace = getenv("CAAFS_POLICY_TRACE");
+    const char *profile = getenv("CAAFS_READDIR_PROFILE");
+    const char *cache = getenv("CAAFS_POLICY_CACHE");
+    const char *cache_profile = getenv("CAAFS_POLICY_CACHE_PROFILE");
+    const char *generation_file = getenv("CAAFS_POLICY_GENERATION_FILE");
+
+    policy_trace_enabled = trace != NULL && strcmp(trace, "1") == 0;
+    readdir_profile_enabled = profile != NULL && strcmp(profile, "1") == 0;
+    policy_cache_enabled = cache == NULL || strcmp(cache, "0") != 0;
+    policy_cache_profile_enabled =
+        cache_profile != NULL && strcmp(cache_profile, "1") == 0;
+
+    if (generation_file != NULL && generation_file[0] != '\0') {
+        snprintf(policy_generation_file, sizeof(policy_generation_file),
+                 "%s", generation_file);
+    }
+}
 
 static void init_log_path(void)
 {
@@ -220,12 +265,42 @@ static void log_result(const char *op, const char *path, int result)
     }
 }
 
+/* 성공 항목의 상세 추적은 성능 측정 때 기본적으로 파일 I/O를 만들지 않는다. */
+static void write_policy_trace(const char *fmt, ...)
+{
+    if (!policy_trace_enabled) {
+        return;
+    }
+
+    char message[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(message, sizeof(message), fmt, ap);
+    va_end(ap);
+
+    write_log("%s", message);
+}
+
 /*===========================================================================
  * 공유 메모리 및 소켓 시스템
  *===========================================================================*/
 
 static Context *shm_context = NULL;
 static sem_t *shm_sema = NULL;
+
+/* FUSE worker마다 open 1건의 판정 구간을 보관한다. 다중 worker가 서로 덮어쓰지 않는다. */
+struct policy_trace_scope {
+    int active;
+    int has_state;
+    uint64_t start_monotonic_ns;
+    uint64_t semaphore_wait_ns;
+    TailTraceState state;
+    char path[PATH_MAX];
+};
+
+static __thread struct policy_trace_scope policy_trace_scope;
+static __thread TailTraceState last_snapshot_trace_state;
+static __thread int last_snapshot_trace_valid = 0;
 
 static int external_fd = -1;
 static struct sockaddr_un external_dst_addr;
@@ -344,6 +419,9 @@ static int shm_snapshot(Context *out_context)
         return -1;
     }
 
+    int trace_active = tail_trace_enabled();
+    uint64_t wait_start = trace_active ? tail_trace_monotonic_ns() : 0;
+
     /* sem_timedwait 는 절대 시각을 받는다 — "지금 + 200ms" 를 만든다 */
     struct timespec deadline;
     if (clock_gettime(CLOCK_REALTIME, &deadline) == -1) {
@@ -373,17 +451,80 @@ static int shm_snapshot(Context *out_context)
         write_log("[SHM] semaphore wait recovered");
     }
 
+    uint64_t acquired_at = trace_active ? tail_trace_monotonic_ns() : 0;
+
     memcpy(out_context, shm_context, sizeof(Context));
+
+    TailTraceState trace_state;
+    int trace_state_valid = trace_active &&
+        tail_trace_snapshot_shared(&trace_state) == 0;
 
     if (sem_post(shm_sema) == -1) {
         return -1;
+    }
+
+    last_snapshot_trace_valid = trace_state_valid;
+    if (trace_state_valid) {
+        last_snapshot_trace_state = trace_state;
+        if (policy_trace_scope.active && !policy_trace_scope.has_state) {
+            policy_trace_scope.state = trace_state;
+            policy_trace_scope.has_state = 1;
+            policy_trace_scope.semaphore_wait_ns = acquired_at - wait_start;
+            tail_trace_emit_at("fuse_context_change_detected", &trace_state,
+                               policy_trace_scope.path, -1, "observed", 0,
+                               "source=request_snapshot", acquired_at);
+        }
     }
 
     return 0;
 }
 
 /* 문맥이 바뀔 때마다 ctx_watch() 가 1 올린다. read 판정 캐시의 유효성 판단용. */
-static volatile unsigned long ctx_generation = 0;
+static _Atomic unsigned long ctx_generation = 0;
+static _Atomic unsigned long policy_generation = 1;
+
+static void tail_policy_trace_begin(const char *path)
+{
+    if (!tail_trace_enabled()) {
+        return;
+    }
+
+    memset(&policy_trace_scope, 0, sizeof(policy_trace_scope));
+    policy_trace_scope.active = 1;
+    policy_trace_scope.start_monotonic_ns = tail_trace_monotonic_ns();
+    snprintf(policy_trace_scope.path, sizeof(policy_trace_scope.path), "%s",
+             path == NULL ? "" : path);
+}
+
+static void tail_policy_trace_finish(int policy_status)
+{
+    if (!policy_trace_scope.active) {
+        return;
+    }
+
+    const TailTraceState *state = policy_trace_scope.has_state
+        ? &policy_trace_scope.state : NULL;
+    char detail[96];
+    snprintf(detail, sizeof(detail), "semaphore_wait_ns=%llu",
+             (unsigned long long)policy_trace_scope.semaphore_wait_ns);
+    tail_trace_emit_at("policy_resolution_start", state, policy_trace_scope.path,
+                       -1, "started", 0, detail,
+                       policy_trace_scope.start_monotonic_ns);
+    tail_trace_emit("policy_resolution_end", state, policy_trace_scope.path,
+                    policy_status, "resolved", 0, detail);
+}
+
+static void tail_policy_trace_eacces(int policy_status)
+{
+    if (!policy_trace_scope.active) {
+        return;
+    }
+
+    tail_trace_emit("fuse_open_returns_EACCES",
+                    policy_trace_scope.has_state ? &policy_trace_scope.state : NULL,
+                    policy_trace_scope.path, policy_status, "EACCES", EACCES, "");
+    policy_trace_scope.active = 0;
+}
 
 /*=========================== 방 조건(room:) =================================*/
 /*
@@ -569,6 +710,11 @@ static void *ctx_watch(void *arg)
 
             if (value_changed) {
                 prev = current;
+                if (last_snapshot_trace_valid) {
+                    tail_trace_emit("fuse_context_change_detected",
+                                    &last_snapshot_trace_state, NULL, -1,
+                                    "observed", 0, "source=watcher");
+                }
             }
 
             prev_stale = stale;
@@ -688,82 +834,877 @@ static int policy_severity(int status)
  * 정책 평가 엔진
  *===========================================================================*/
 
-/*
- * 하나의 파일 또는 폴더 노드에 직접 등록된 정책만 평가한다.
- * 같은 노드에 여러 정책이 존재하면 우선순위가 높은 정책을 반환한다.
- */
-static int evaluate_policy_node(const char *path, char *out_action)
-{
-    char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+/* readdir 중에만 쓰는 카운터다. 환경 변수가 꺼져 있으면 profile 포인터가 NULL 이라
+   일반 경로에는 조건 분기 하나 외의 계측 비용이 없다. */
+struct readdir_profile {
+    unsigned long entries;
+    unsigned long emitted;
+    unsigned long hidden;
+    unsigned long node_evaluations;
+    unsigned long resolve_nodes;
+    unsigned long xattr_size_lookups;
+    unsigned long xattr_value_reads;
+    unsigned long policy_lines;
+    unsigned long snapshot_attempts;
+    unsigned long context_refreshes;
+    /* 같은 항목 구성을 기존 "자식마다 부모까지 resolve" 방식으로 처리했을 때의
+       동등 호출 수다. profile 모드에서만 계산해 현재 수치와 바로 비교한다. */
+    unsigned long legacy_xattr_size_lookups;
+    unsigned long legacy_xattr_value_reads;
+    unsigned long legacy_policy_lines;
+    unsigned long legacy_snapshot_attempts;
+    unsigned long legacy_parent_resolve_nodes;
+};
 
-    /* 크기를 먼저 물어보고 그만큼만 잡는다. 정책 길이에 상한이 없다. */
+/* 한 readdir 안에서 일관된 문맥으로 부모와 자식 정책을 평가한다. 문맥 세대가
+   달라지면 이 구조체와 부모 경로 결과를 함께 버려 다음 항목부터 재평가한다. */
+struct policy_eval_context {
+    Context context_snapshot;
+    const Context *context;
+    int current_hour;
+    int current_minute;
+    int iso_weekday;
+    bool snapshot_attempted;
+    bool time_attempted;
+    struct readdir_profile *profile;
+};
+
+static void policy_eval_context_reset(struct policy_eval_context *eval_context,
+                                      struct readdir_profile *profile)
+{
+    memset(eval_context, 0, sizeof(*eval_context));
+    eval_context->current_hour = -1;
+    eval_context->current_minute = -1;
+    eval_context->iso_weekday = -1;
+    eval_context->profile = profile;
+}
+
+static const Context *policy_eval_context_snapshot(
+    struct policy_eval_context *eval_context)
+{
+    if (!eval_context->snapshot_attempted) {
+        eval_context->snapshot_attempted = true;
+        if (eval_context->profile != NULL) {
+            eval_context->profile->snapshot_attempts++;
+        }
+        if (shm_snapshot(&eval_context->context_snapshot) == 0) {
+            eval_context->context = &eval_context->context_snapshot;
+        }
+    }
+
+    return eval_context->context;
+}
+
+static int policy_eval_context_time(struct policy_eval_context *eval_context,
+                                    int *hour,
+                                    int *minute,
+                                    int *iso_weekday)
+{
+    if (eval_context == NULL) {
+        return get_current_time(hour, minute, iso_weekday);
+    }
+
+    if (!eval_context->time_attempted) {
+        eval_context->time_attempted = true;
+        if (get_current_time(&eval_context->current_hour,
+                             &eval_context->current_minute,
+                             &eval_context->iso_weekday) != 0) {
+            return -1;
+        }
+    }
+
+    *hour = eval_context->current_hour;
+    *minute = eval_context->current_minute;
+    *iso_weekday = eval_context->iso_weekday;
+    return eval_context->current_hour >= 0 &&
+           eval_context->current_minute >= 0 &&
+           eval_context->iso_weekday >= 1 ? 0 : -1;
+}
+
+/*===========================================================================
+ * 상속 경로·정책 노드 정적 캐시
+ *
+ * 최종 ALLOW/차단 결과는 저장하지 않는다. 캐시에는 경로별 xattr 존재 여부,
+ * 파싱된 정책 줄, 대상 경로에서 정책 노드까지의 탐색 순서만 들어간다. 시간과
+ * 문맥은 매 접근마다 아래의 불변 자료에 다시 대입한다.
+ *===========================================================================*/
+
+#define POLICY_NODE_CACHE_MAX_ENTRIES 512
+#define POLICY_ROUTE_CACHE_MAX_ENTRIES 256
+#define POLICY_CACHE_MEMORY_LIMIT (4U * 1024U * 1024U)
+#define POLICY_CACHE_MAX_BLOB (256U * 1024U)
+#define POLICY_CACHE_MAX_PARSED_RULES 64
+/* A valid FUSE path is shorter than PATH_MAX, so PATH_MAX iterations cover
+ * even the degenerate one-character-component case. */
+#define POLICY_ROUTE_MAX_DEPTH PATH_MAX
+
+struct cached_policy_data {
+    size_t refs;
+    size_t accounted_bytes;
+    size_t raw_size;
+    size_t rule_count;
+    bool parsed;
+    char *raw;
+    ParsedPolicyLine rules[];
+};
+
+struct policy_node_cache_entry {
+    bool occupied;
+    uint64_t hash;
+    unsigned long generation;
+    unsigned long lru;
+    char *path;
+    struct cached_policy_data *data; /* NULL means the xattr is absent/empty. */
+};
+
+struct policy_route_cache_entry {
+    bool occupied;
+    uint64_t hash;
+    unsigned long generation;
+    unsigned long lru;
+    char *path;
+    size_t node_count;
+    uint16_t *path_lengths;
+    uint16_t *depths;
+};
+
+struct policy_route_snapshot {
+    size_t node_count;
+    uint16_t path_lengths[POLICY_ROUTE_MAX_DEPTH];
+    uint16_t depths[POLICY_ROUTE_MAX_DEPTH];
+    bool error;
+    uint16_t error_path_length;
+    uint16_t error_depth;
+};
+
+struct policy_cache_counters {
+    _Atomic unsigned long node_hits;
+    _Atomic unsigned long node_misses;
+    _Atomic unsigned long route_hits;
+    _Atomic unsigned long route_misses;
+    _Atomic unsigned long invalidations;
+    _Atomic unsigned long evictions;
+    _Atomic unsigned long xattr_size_lookups;
+    _Atomic unsigned long xattr_value_reads;
+    _Atomic unsigned long parsed_lines;
+};
+
+static struct policy_node_cache_entry
+    policy_node_cache[POLICY_NODE_CACHE_MAX_ENTRIES];
+static struct policy_route_cache_entry
+    policy_route_cache[POLICY_ROUTE_CACHE_MAX_ENTRIES];
+static struct policy_cache_counters policy_cache_counters;
+static pthread_mutex_t policy_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t policy_generation_file_lock = PTHREAD_MUTEX_INITIALIZER;
+static size_t policy_cache_memory_bytes;
+static unsigned long policy_cache_lru_clock;
+static char observed_policy_generation_token[128];
+static bool observed_policy_generation_initialized;
+
+static void policy_cache_count(_Atomic unsigned long *counter)
+{
+    if (policy_cache_profile_enabled) {
+        atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
+    }
+}
+
+static uint64_t policy_path_hash(const char *path)
+{
+    uint64_t hash = UINT64_C(1469598103934665603);
+
+    for (const unsigned char *cursor = (const unsigned char *)path;
+         *cursor != '\0'; cursor++) {
+        hash ^= *cursor;
+        hash *= UINT64_C(1099511628211);
+    }
+
+    return hash;
+}
+
+static void cached_policy_data_free(struct cached_policy_data *data)
+{
+    if (data == NULL) {
+        return;
+    }
+
+    free(data->raw);
+    free(data);
+}
+
+static void cached_policy_data_acquire_locked(struct cached_policy_data *data)
+{
+    if (data != NULL) {
+        data->refs++;
+    }
+}
+
+static void cached_policy_data_release(struct cached_policy_data *data)
+{
+    bool should_free = false;
+
+    if (data == NULL) {
+        return;
+    }
+
+    pthread_mutex_lock(&policy_cache_lock);
+    if (--data->refs == 0) {
+        should_free = true;
+    }
+    pthread_mutex_unlock(&policy_cache_lock);
+
+    if (should_free) {
+        cached_policy_data_free(data);
+    }
+}
+
+static void policy_node_cache_clear_locked(size_t slot)
+{
+    struct policy_node_cache_entry *entry = &policy_node_cache[slot];
+
+    if (!entry->occupied) {
+        return;
+    }
+
+    size_t bytes = strlen(entry->path) + 1;
+    struct cached_policy_data *data = entry->data;
+
+    if (data != NULL) {
+        bytes += data->accounted_bytes;
+        if (--data->refs == 0) {
+            cached_policy_data_free(data);
+        }
+    }
+
+    free(entry->path);
+    memset(entry, 0, sizeof(*entry));
+    policy_cache_memory_bytes -= bytes;
+}
+
+static void policy_route_cache_clear_locked(size_t slot)
+{
+    struct policy_route_cache_entry *entry = &policy_route_cache[slot];
+
+    if (!entry->occupied) {
+        return;
+    }
+
+    size_t bytes = strlen(entry->path) + 1 +
+        entry->node_count * (sizeof(uint16_t) * 2);
+
+    free(entry->path);
+    free(entry->path_lengths);
+    free(entry->depths);
+    memset(entry, 0, sizeof(*entry));
+    policy_cache_memory_bytes -= bytes;
+}
+
+static bool policy_cache_evict_one_locked(void)
+{
+    bool found = false;
+    bool node_victim = false;
+    size_t victim = 0;
+    unsigned long oldest = ULONG_MAX;
+
+    for (size_t i = 0; i < POLICY_NODE_CACHE_MAX_ENTRIES; i++) {
+        if (policy_node_cache[i].occupied && policy_node_cache[i].lru < oldest) {
+            found = true;
+            node_victim = true;
+            victim = i;
+            oldest = policy_node_cache[i].lru;
+        }
+    }
+
+    for (size_t i = 0; i < POLICY_ROUTE_CACHE_MAX_ENTRIES; i++) {
+        if (policy_route_cache[i].occupied && policy_route_cache[i].lru < oldest) {
+            found = true;
+            node_victim = false;
+            victim = i;
+            oldest = policy_route_cache[i].lru;
+        }
+    }
+
+    if (!found) {
+        return false;
+    }
+
+    if (node_victim) {
+        policy_node_cache_clear_locked(victim);
+    } else {
+        policy_route_cache_clear_locked(victim);
+    }
+    policy_cache_count(&policy_cache_counters.evictions);
+    return true;
+}
+
+static bool policy_cache_make_room_locked(size_t bytes)
+{
+    if (bytes > POLICY_CACHE_MEMORY_LIMIT) {
+        return false;
+    }
+
+    while (policy_cache_memory_bytes + bytes > POLICY_CACHE_MEMORY_LIMIT) {
+        if (!policy_cache_evict_one_locked()) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static void policy_cache_invalidate(const char *reason)
+{
+    unsigned long generation =
+        atomic_fetch_add_explicit(&policy_generation, 1, memory_order_acq_rel) + 1;
+    policy_cache_count(&policy_cache_counters.invalidations);
+
+    if (policy_cache_profile_enabled) {
+        write_log("[POLICY_CACHE] invalidate generation=%lu reason=%s",
+                  generation, reason != NULL ? reason : "unknown");
+    }
+}
+
+static void policy_cache_destroy(void)
+{
+    if (policy_cache_profile_enabled) {
+        write_log("[POLICY_CACHE_PROFILE] node_hits=%lu node_misses=%lu "
+                  "route_hits=%lu route_misses=%lu invalidations=%lu "
+                  "evictions=%lu xattr_size=%lu xattr_read=%lu parsed_lines=%lu "
+                  "memory_limit=%u node_limit=%d route_limit=%d",
+                  atomic_load(&policy_cache_counters.node_hits),
+                  atomic_load(&policy_cache_counters.node_misses),
+                  atomic_load(&policy_cache_counters.route_hits),
+                  atomic_load(&policy_cache_counters.route_misses),
+                  atomic_load(&policy_cache_counters.invalidations),
+                  atomic_load(&policy_cache_counters.evictions),
+                  atomic_load(&policy_cache_counters.xattr_size_lookups),
+                  atomic_load(&policy_cache_counters.xattr_value_reads),
+                  atomic_load(&policy_cache_counters.parsed_lines),
+                  POLICY_CACHE_MEMORY_LIMIT,
+                  POLICY_NODE_CACHE_MAX_ENTRIES,
+                  POLICY_ROUTE_CACHE_MAX_ENTRIES);
+    }
+
+    pthread_mutex_lock(&policy_cache_lock);
+    for (size_t i = 0; i < POLICY_NODE_CACHE_MAX_ENTRIES; i++) {
+        policy_node_cache_clear_locked(i);
+    }
+    for (size_t i = 0; i < POLICY_ROUTE_CACHE_MAX_ENTRIES; i++) {
+        policy_route_cache_clear_locked(i);
+    }
+    pthread_mutex_unlock(&policy_cache_lock);
+}
+
+/* The API writes a new opaque token after committing an xattr update.  Reading
+ * it at resolve boundaries gives the next completed API request a happens-after
+ * invalidation without caching a security decision indefinitely. */
+static bool policy_cache_sync_external_generation(void)
+{
+    if (!policy_cache_enabled) {
+        return false;
+    }
+
+    char token[sizeof(observed_policy_generation_token)] = {0};
+    pthread_mutex_lock(&policy_generation_file_lock);
+    int fd = open(policy_generation_file, O_RDONLY | O_CLOEXEC);
+
+    if (fd >= 0) {
+        ssize_t length = read(fd, token, sizeof(token) - 1);
+        int saved_errno = errno;
+        close(fd);
+
+        if (length < 0) {
+            errno = saved_errno;
+            pthread_mutex_unlock(&policy_generation_file_lock);
+            return false;
+        }
+        token[length] = '\0';
+    } else if (errno != ENOENT) {
+        /* If the explicit invalidation source cannot be checked, bypass the
+         * persistent cache for this decision rather than risk stale policy. */
+        pthread_mutex_unlock(&policy_generation_file_lock);
+        return false;
+    }
+
+    if (!observed_policy_generation_initialized) {
+        snprintf(observed_policy_generation_token,
+                 sizeof(observed_policy_generation_token), "%s", token);
+        observed_policy_generation_initialized = true;
+    } else if (strcmp(observed_policy_generation_token, token) != 0) {
+        snprintf(observed_policy_generation_token,
+                 sizeof(observed_policy_generation_token), "%s", token);
+        /* Publish the in-process generation before another resolver can
+         * observe the new token under this mutex. */
+        policy_cache_invalidate("external_generation");
+    }
+
+    /* A writer publishes UPDATING before touching xattrs and COMMITTED after.
+     * If it crashes in between, persistent reuse stays disabled indefinitely;
+     * that failure mode is slower but cannot retain an old authorization. */
+    bool ready = strncmp(token, "UPDATING:", strlen("UPDATING:")) != 0;
+    pthread_mutex_unlock(&policy_generation_file_lock);
+    return ready;
+}
+
+static struct cached_policy_data *cached_policy_data_build(
+    const char *raw, size_t raw_size, bool *cacheable)
+{
+    size_t nonempty_lines = 0;
+    char *scratch = malloc(raw_size + 1);
+
+    if (scratch == NULL) {
+        return NULL;
+    }
+
+    memcpy(scratch, raw, raw_size);
+    scratch[raw_size] = '\0';
+    char *saveptr = NULL;
+
+    for (char *line = strtok_r(scratch, "\n", &saveptr);
+         line != NULL; line = strtok_r(NULL, "\n", &saveptr)) {
+        if (trim_spaces(line)[0] != '\0') {
+            nonempty_lines++;
+        }
+    }
+    free(scratch);
+
+    bool parse_once = nonempty_lines <= POLICY_CACHE_MAX_PARSED_RULES;
+    size_t allocation_size = sizeof(struct cached_policy_data) +
+        (parse_once ? nonempty_lines * sizeof(ParsedPolicyLine) : 0);
+    struct cached_policy_data *data = calloc(1, allocation_size);
+
+    if (data == NULL) {
+        return NULL;
+    }
+
+    data->raw = malloc(raw_size + 1);
+    if (data->raw == NULL) {
+        free(data);
+        return NULL;
+    }
+
+    memcpy(data->raw, raw, raw_size);
+    data->raw[raw_size] = '\0';
+    data->refs = 1;
+    data->raw_size = raw_size;
+    data->rule_count = nonempty_lines;
+    data->parsed = parse_once;
+    data->accounted_bytes = allocation_size + raw_size + 1;
+    *cacheable = parse_once && raw_size <= POLICY_CACHE_MAX_BLOB;
+
+    if (!parse_once) {
+        return data;
+    }
+
+    scratch = malloc(raw_size + 1);
+    if (scratch == NULL) {
+        cached_policy_data_free(data);
+        return NULL;
+    }
+    memcpy(scratch, raw, raw_size);
+    scratch[raw_size] = '\0';
+    saveptr = NULL;
+    size_t index = 0;
+
+    for (char *line = strtok_r(scratch, "\n", &saveptr);
+         line != NULL; line = strtok_r(NULL, "\n", &saveptr)) {
+        line = trim_spaces(line);
+        if (line[0] == '\0') {
+            continue;
+        }
+        if (policy_parse_line(line, &data->rules[index]) != 0) {
+            free(scratch);
+            /* Preserve the legacy evaluator's handling of malformed or
+             * oversized lines: cache only the immutable raw blob and parse it
+             * again on each access instead of changing the policy result. */
+            data->parsed = false;
+            *cacheable = raw_size <= POLICY_CACHE_MAX_BLOB;
+            return data;
+        }
+        index++;
+        policy_cache_count(&policy_cache_counters.parsed_lines);
+    }
+    free(scratch);
+    return data;
+}
+
+static int policy_node_cache_find_locked(const char *path, uint64_t hash,
+                                         unsigned long generation)
+{
+    for (size_t i = 0; i < POLICY_NODE_CACHE_MAX_ENTRIES; i++) {
+        struct policy_node_cache_entry *entry = &policy_node_cache[i];
+        if (entry->occupied && entry->generation == generation &&
+            entry->hash == hash && strcmp(entry->path, path) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void policy_node_cache_insert(const char *path, uint64_t hash,
+                                     unsigned long generation,
+                                     struct cached_policy_data *data)
+{
+    size_t bytes = strlen(path) + 1 +
+        (data != NULL ? data->accounted_bytes : 0);
+    char *path_copy = strdup(path);
+
+    if (path_copy == NULL) {
+        return;
+    }
+
+    pthread_mutex_lock(&policy_cache_lock);
+    if (generation != atomic_load_explicit(&policy_generation,
+                                           memory_order_acquire) ||
+        policy_node_cache_find_locked(path, hash, generation) >= 0 ||
+        !policy_cache_make_room_locked(bytes)) {
+        pthread_mutex_unlock(&policy_cache_lock);
+        free(path_copy);
+        return;
+    }
+
+    size_t slot = POLICY_NODE_CACHE_MAX_ENTRIES;
+    unsigned long oldest = ULONG_MAX;
+    for (size_t i = 0; i < POLICY_NODE_CACHE_MAX_ENTRIES; i++) {
+        if (!policy_node_cache[i].occupied ||
+            policy_node_cache[i].generation != generation) {
+            slot = i;
+            break;
+        }
+        if (policy_node_cache[i].lru < oldest) {
+            oldest = policy_node_cache[i].lru;
+            slot = i;
+        }
+    }
+
+    if (policy_node_cache[slot].occupied) {
+        policy_node_cache_clear_locked(slot);
+        policy_cache_count(&policy_cache_counters.evictions);
+    }
+    if (data != NULL) {
+        cached_policy_data_acquire_locked(data);
+    }
+    policy_node_cache[slot] = (struct policy_node_cache_entry) {
+        .occupied = true,
+        .hash = hash,
+        .generation = generation,
+        .lru = ++policy_cache_lru_clock,
+        .path = path_copy,
+        .data = data,
+    };
+    policy_cache_memory_bytes += bytes;
+    pthread_mutex_unlock(&policy_cache_lock);
+}
+
+/* Returns 1 for a policy xattr, 0 for absent/empty, and -1 for fail-closed
+ * lookup/allocation errors.  A non-NULL data result owns one reference. */
+static int policy_node_data_acquire(const char *path,
+                                    unsigned long generation,
+                                    bool use_cache,
+                                    struct policy_eval_context *eval_context,
+                                    struct cached_policy_data **out_data)
+{
+    *out_data = NULL;
+    uint64_t hash = policy_path_hash(path);
+
+    if (eval_context != NULL && eval_context->profile != NULL) {
+        eval_context->profile->node_evaluations++;
+    }
+
+    if (use_cache) {
+        pthread_mutex_lock(&policy_cache_lock);
+        int slot = policy_node_cache_find_locked(path, hash, generation);
+        if (slot >= 0) {
+            struct policy_node_cache_entry *entry = &policy_node_cache[slot];
+            entry->lru = ++policy_cache_lru_clock;
+            cached_policy_data_acquire_locked(entry->data);
+            *out_data = entry->data;
+            bool has_policy = entry->data != NULL;
+            pthread_mutex_unlock(&policy_cache_lock);
+            policy_cache_count(&policy_cache_counters.node_hits);
+            return has_policy ? 1 : 0;
+        }
+        pthread_mutex_unlock(&policy_cache_lock);
+    }
+
+    policy_cache_count(&policy_cache_counters.node_misses);
+    policy_cache_count(&policy_cache_counters.xattr_size_lookups);
+    if (eval_context != NULL && eval_context->profile != NULL) {
+        eval_context->profile->xattr_size_lookups++;
+    }
+
+    char fullpath[PATH_MAX];
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        write_log("[POLICY_NODE] backing path too long path=%s", path);
+        return -1;
+    }
+
     errno = 0;
     ssize_t policy_size = lgetxattr(fullpath, POLICY_XATTR_NAME, NULL, 0);
 
     if (policy_size < 0) {
-        /* 정책이 없거나 xattr 미지원 파일시스템이면 통과.
-           ENOENT 도 여기다 — create / rename_to 는 "아직 없는 경로"를 판정하므로
-           없는 것이 정상이다. 이 노드만 통과시키는 것이라 resolve_policy 는 그대로
-           부모로 올라가고, deny 폴더 안에 새 파일을 만드는 것은 여전히 막힌다. */
         if (errno == ENODATA || errno == ENOTSUP || errno == ENOENT) {
-            return POLICY_ALLOW;
+            if (use_cache) {
+                policy_node_cache_insert(path, hash, generation, NULL);
+            }
+            return 0;
         }
-
-        /* 그 밖의 실패는 판정 불가 — 통과시키지 않는다 */
         write_log("[POLICY_NODE] xattr size lookup failed path=%s errno=%d msg=%s",
                   path, errno, strerror(errno));
-        return POLICY_DENY;
+        return -1;
     }
 
     if (policy_size == 0) {
-        return POLICY_ALLOW;
+        if (use_cache) {
+            policy_node_cache_insert(path, hash, generation, NULL);
+        }
+        return 0;
     }
 
-    char *policy_buf = malloc((size_t)policy_size + 1);
-
-    if (policy_buf == NULL) {
+    char *raw = malloc((size_t)policy_size + 1);
+    if (raw == NULL) {
         write_log("[POLICY_NODE] allocation failed path=%s", path);
-        return POLICY_DENY;
+        return -1;
     }
 
-    ssize_t result = lgetxattr(fullpath,
-                               POLICY_XATTR_NAME,
-                               policy_buf,
-                               (size_t)policy_size);
-
+    policy_cache_count(&policy_cache_counters.xattr_value_reads);
+    if (eval_context != NULL && eval_context->profile != NULL) {
+        eval_context->profile->xattr_value_reads++;
+    }
+    ssize_t result = lgetxattr(fullpath, POLICY_XATTR_NAME,
+                               raw, (size_t)policy_size);
     if (result < 0) {
         write_log("[POLICY_NODE] xattr read failed path=%s errno=%d msg=%s",
                   path, errno, strerror(errno));
-        free(policy_buf);
-        return POLICY_DENY;
+        free(raw);
+        return -1;
+    }
+    raw[result] = '\0';
+
+    bool cacheable = false;
+    struct cached_policy_data *data =
+        cached_policy_data_build(raw, (size_t)result, &cacheable);
+    free(raw);
+    if (data == NULL) {
+        write_log("[POLICY_NODE] parse allocation failed path=%s", path);
+        return -1;
     }
 
-    policy_buf[result] = '\0';
+    if (use_cache && cacheable) {
+        policy_node_cache_insert(path, hash, generation, data);
+    }
+    *out_data = data;
+    return 1;
+}
+
+static int policy_route_cache_find_locked(const char *path, uint64_t hash,
+                                          unsigned long generation)
+{
+    for (size_t i = 0; i < POLICY_ROUTE_CACHE_MAX_ENTRIES; i++) {
+        struct policy_route_cache_entry *entry = &policy_route_cache[i];
+        if (entry->occupied && entry->generation == generation &&
+            entry->hash == hash && strcmp(entry->path, path) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void policy_route_cache_insert(const char *path, uint64_t hash,
+                                      unsigned long generation,
+                                      const struct policy_route_snapshot *route)
+{
+    size_t path_size = strlen(path) + 1;
+    size_t list_size = route->node_count * sizeof(uint16_t);
+    size_t bytes = path_size + list_size * 2;
+    char *path_copy = strdup(path);
+    uint16_t *lengths = list_size != 0 ? malloc(list_size) : NULL;
+    uint16_t *depths = list_size != 0 ? malloc(list_size) : NULL;
+
+    if (path_copy == NULL || (list_size != 0 && (lengths == NULL || depths == NULL))) {
+        free(path_copy);
+        free(lengths);
+        free(depths);
+        return;
+    }
+    if (list_size != 0) {
+        memcpy(lengths, route->path_lengths, list_size);
+        memcpy(depths, route->depths, list_size);
+    }
+
+    pthread_mutex_lock(&policy_cache_lock);
+    if (generation != atomic_load_explicit(&policy_generation,
+                                           memory_order_acquire) ||
+        policy_route_cache_find_locked(path, hash, generation) >= 0 ||
+        !policy_cache_make_room_locked(bytes)) {
+        pthread_mutex_unlock(&policy_cache_lock);
+        free(path_copy);
+        free(lengths);
+        free(depths);
+        return;
+    }
+
+    size_t slot = POLICY_ROUTE_CACHE_MAX_ENTRIES;
+    unsigned long oldest = ULONG_MAX;
+    for (size_t i = 0; i < POLICY_ROUTE_CACHE_MAX_ENTRIES; i++) {
+        if (!policy_route_cache[i].occupied ||
+            policy_route_cache[i].generation != generation) {
+            slot = i;
+            break;
+        }
+        if (policy_route_cache[i].lru < oldest) {
+            oldest = policy_route_cache[i].lru;
+            slot = i;
+        }
+    }
+    if (policy_route_cache[slot].occupied) {
+        policy_route_cache_clear_locked(slot);
+        policy_cache_count(&policy_cache_counters.evictions);
+    }
+    policy_route_cache[slot] = (struct policy_route_cache_entry) {
+        .occupied = true,
+        .hash = hash,
+        .generation = generation,
+        .lru = ++policy_cache_lru_clock,
+        .path = path_copy,
+        .node_count = route->node_count,
+        .path_lengths = lengths,
+        .depths = depths,
+    };
+    policy_cache_memory_bytes += bytes;
+    pthread_mutex_unlock(&policy_cache_lock);
+}
+
+static bool policy_route_acquire(const char *path, unsigned long generation,
+                                 bool use_cache,
+                                 struct policy_eval_context *eval_context,
+                                 struct policy_route_snapshot *route)
+{
+    memset(route, 0, sizeof(*route));
+    uint64_t hash = policy_path_hash(path);
+
+    if (use_cache) {
+        pthread_mutex_lock(&policy_cache_lock);
+        int slot = policy_route_cache_find_locked(path, hash, generation);
+        if (slot >= 0) {
+            struct policy_route_cache_entry *entry = &policy_route_cache[slot];
+            entry->lru = ++policy_cache_lru_clock;
+            route->node_count = entry->node_count;
+            if (entry->node_count != 0) {
+                memcpy(route->path_lengths, entry->path_lengths,
+                       entry->node_count * sizeof(uint16_t));
+                memcpy(route->depths, entry->depths,
+                       entry->node_count * sizeof(uint16_t));
+            }
+            pthread_mutex_unlock(&policy_cache_lock);
+            policy_cache_count(&policy_cache_counters.route_hits);
+            return true;
+        }
+        pthread_mutex_unlock(&policy_cache_lock);
+    }
+
+    policy_cache_count(&policy_cache_counters.route_misses);
+    char current_path[PATH_MAX];
+    snprintf(current_path, sizeof(current_path), "%s", path);
+    bool reached_root = false;
+
+    for (int depth = 0; depth < POLICY_ROUTE_MAX_DEPTH; depth++) {
+        if (eval_context != NULL && eval_context->profile != NULL) {
+            eval_context->profile->resolve_nodes++;
+        }
+        struct cached_policy_data *data = NULL;
+        int state = policy_node_data_acquire(current_path, generation,
+                                             use_cache, eval_context, &data);
+        cached_policy_data_release(data);
+
+        if (state < 0) {
+            route->error = true;
+            route->error_path_length = (uint16_t)strlen(current_path);
+            route->error_depth = (uint16_t)depth;
+            return false;
+        }
+        if (state > 0) {
+            route->path_lengths[route->node_count] =
+                (uint16_t)strlen(current_path);
+            route->depths[route->node_count] = (uint16_t)depth;
+            route->node_count++;
+        }
+
+        if (strcmp(current_path, "/") == 0) {
+            reached_root = true;
+            break;
+        }
+        char *last_slash = strrchr(current_path, '/');
+        if (last_slash == NULL) {
+            break;
+        }
+        if (last_slash == current_path) {
+            current_path[1] = '\0';
+        } else {
+            *last_slash = '\0';
+        }
+    }
+
+    if (!reached_root) {
+        /* Never cache or authorize from a partial ancestor route. */
+        route->error = true;
+        route->error_path_length = (uint16_t)strlen(current_path);
+        route->error_depth = UINT16_MAX;
+        write_log("[POLICY_ROUTE] root was not reached path=%s", path);
+        return false;
+    }
+
+    if (use_cache) {
+        policy_route_cache_insert(path, hash, generation, route);
+    }
+    return true;
+}
+
+/*
+ * 하나의 파일 또는 폴더 노드에 직접 등록된 정책만 평가한다.
+ * 같은 노드에 여러 정책이 존재하면 우선순위가 높은 정책을 반환한다.
+ * eval_context 가 있으면 같은 readdir 의 snapshot·시간·계측기를 공유한다.
+ */
+static int evaluate_policy_node_cached(
+    const char *path, char *out_action, struct policy_eval_context *eval_context,
+    unsigned long generation, bool use_cache)
+{
+    struct cached_policy_data *data = NULL;
+    int node_state = policy_node_data_acquire(path, generation, use_cache,
+                                              eval_context, &data);
+
+    if (node_state < 0) {
+        return POLICY_DENY;
+    }
+    if (node_state == 0) {
+        return POLICY_ALLOW;
+    }
 
     /* 시간을 못 읽어도 계속 간다. 시간 조건이 없는 줄은 그대로 평가된다. */
-    int current_hour = 0;
-    int current_minute = 0;
-    int iso_weekday = 1;
+    int current_hour = -1;
+    int current_minute = -1;
+    int iso_weekday = -1;
 
-    if (get_current_time(&current_hour, &current_minute, &iso_weekday) != 0) {
+    if (policy_eval_context_time(eval_context, &current_hour, &current_minute,
+                                 &iso_weekday) != 0) {
         write_log("[POLICY_NODE] time lookup failed path=%s", path);
     }
 
-    write_log("[POLICY_NODE] path=%s time=%02d:%02d weekday=%d raw_xattr=%s",
-              path,
-              current_hour,
-              current_minute,
-              iso_weekday,
-              policy_buf);
+    write_policy_trace("[POLICY_NODE] path=%s time=%02d:%02d weekday=%d "
+                       "raw_xattr=%s", path, current_hour, current_minute,
+                       iso_weekday, data->raw);
 
-    /* 문맥은 노드당 한 번만 뜬다. 줄마다 다시 읽으면 줄별로 문맥이 달라진다. */
-    Context context_snapshot;
+    /* 문맥은 노드당 한 번만 뜬다. readdir 은 eval_context 로 항목 전체에 재사용한다. */
+    Context local_context_snapshot;
     const Context *context = NULL;
 
-    if (shm_snapshot(&context_snapshot) == 0) {
-        context = &context_snapshot;
-    } else {
+    if (eval_context != NULL) {
+        context = policy_eval_context_snapshot(eval_context);
+    } else if (shm_snapshot(&local_context_snapshot) == 0) {
+        context = &local_context_snapshot;
+    }
+
+    if (context == NULL) {
         write_log("[POLICY_NODE] context snapshot failed path=%s", path);
     }
 
@@ -773,19 +1714,27 @@ static int evaluate_policy_node(const char *path, char *out_action)
     char best_action[64];
     memset(best_action, 0, sizeof(best_action));
 
-    char *line_saveptr = NULL;
-    char *line = strtok_r(policy_buf,
-                          "\n",
-                          &line_saveptr);
+    if (data->parsed) {
+        for (size_t i = 0; i < data->rule_count; i++) {
+            if (eval_context != NULL && eval_context->profile != NULL) {
+                eval_context->profile->policy_lines++;
+            }
 
-    while (line != NULL) {
-        line = trim_spaces(line);
+            char local_action[64];
+            memset(local_action, 0, sizeof(local_action));
 
-        if (line[0] != '\0') {
-            char local_action[64] = {0};
-            int status = policy_eval_line_at(line, current_hour, current_minute,
-                                             iso_weekday, context, local_action,
-                                             sizeof(local_action));
+            int status = policy_eval_parsed_line_at(
+                &data->rules[i], current_hour, current_minute, iso_weekday,
+                context, local_action, sizeof(local_action));
+
+            /* 문맥 갱신시간 초과는 SHOW/HIDE 등의 일반 정책 우선순위보다 먼저 적용한다. */
+            if (status == POLICY_DENY &&
+                strcmp(local_action, POLICY_ACTION_CONTEXT_TIMEOUT) == 0) {
+                snprintf(out_action, 64, "%s", local_action);
+                write_log("[POLICY_NODE] context timeout path=%s", path);
+                cached_policy_data_release(data);
+                return POLICY_DENY;
+            }
             int rank = policy_severity(status);
 
             if (status != POLICY_ALLOW &&
@@ -799,10 +1748,44 @@ static int evaluate_policy_node(const char *path, char *out_action)
                          local_action);
             }
         }
-
-        line = strtok_r(NULL,
-                        "\n",
-                        &line_saveptr);
+    } else {
+        /* Oversized/many-rule xattrs are deliberately not parsed into the
+         * bounded cache.  Preserve legacy semantics for this rare path. */
+        char *policy_buf = strdup(data->raw);
+        if (policy_buf == NULL) {
+            cached_policy_data_release(data);
+            return POLICY_DENY;
+        }
+        char *line_saveptr = NULL;
+        for (char *line = strtok_r(policy_buf, "\n", &line_saveptr);
+             line != NULL; line = strtok_r(NULL, "\n", &line_saveptr)) {
+            line = trim_spaces(line);
+            if (line[0] == '\0') {
+                continue;
+            }
+            if (eval_context != NULL && eval_context->profile != NULL) {
+                eval_context->profile->policy_lines++;
+            }
+            char local_action[64] = {0};
+            int status = policy_eval_line_at(line, current_hour, current_minute,
+                                             iso_weekday, context, local_action,
+                                             sizeof(local_action));
+            if (status == POLICY_DENY &&
+                strcmp(local_action, POLICY_ACTION_CONTEXT_TIMEOUT) == 0) {
+                snprintf(out_action, 64, "%s", local_action);
+                write_log("[POLICY_NODE] context timeout path=%s", path);
+                free(policy_buf);
+                cached_policy_data_release(data);
+                return POLICY_DENY;
+            }
+            int rank = policy_severity(status);
+            if (status != POLICY_ALLOW && rank > best_rank) {
+                best_status = status;
+                best_rank = rank;
+                snprintf(best_action, sizeof(best_action), "%s", local_action);
+            }
+        }
+        free(policy_buf);
     }
 
     if (best_status != POLICY_ALLOW) {
@@ -811,89 +1794,180 @@ static int evaluate_policy_node(const char *path, char *out_action)
                  "%s",
                  best_action);
 
-        write_log("[POLICY_NODE_RESULT] path=%s status=%d action=%s",
-                  path,
-                  best_status,
-                  best_action);
+        write_policy_trace("[POLICY_NODE_RESULT] path=%s status=%d action=%s",
+                           path,
+                           best_status,
+                           best_action);
     }
 
-    free(policy_buf);
+    cached_policy_data_release(data);
 
     return best_status;
+}
+
+static int __attribute__((unused))
+evaluate_policy_node(const char *path, char *out_action)
+{
+    bool force_uncached = false;
+    for (;;) {
+        bool use_cache = policy_cache_sync_external_generation();
+        if (force_uncached) {
+            use_cache = false;
+        }
+        unsigned long start_policy_generation =
+            atomic_load_explicit(&policy_generation, memory_order_acquire);
+        unsigned long start_context_generation =
+            atomic_load_explicit(&ctx_generation, memory_order_acquire);
+        struct policy_eval_context eval_context;
+        policy_eval_context_reset(&eval_context, NULL);
+
+        int status = evaluate_policy_node_cached(
+            path, out_action, &eval_context, start_policy_generation, use_cache);
+
+        bool end_cache_ready = policy_cache_sync_external_generation();
+        if (use_cache && !end_cache_ready) {
+            force_uncached = true;
+            continue;
+        }
+        if (start_policy_generation ==
+                atomic_load_explicit(&policy_generation, memory_order_acquire) &&
+            start_context_generation ==
+                atomic_load_explicit(&ctx_generation, memory_order_acquire)) {
+            return status;
+        }
+    }
 }
 
 /*
  * 대상 경로부터 부모 경로, 루트 경로 순서로 정책을 탐색한다.
  * 가장 가까운 경로에서 발견된 유효 정책을 반환한다.
  */
-static int resolve_policy(const char *path,
-                          char *out_action,
-                          bool *matched_at_self)
+static int resolve_policy_with_context(const char *path,
+                                       char *out_action,
+                                       bool *matched_at_self,
+                                       struct policy_eval_context *eval_context,
+                                       bool force_uncached)
 {
     if (path == NULL || path[0] != '/') {
         return POLICY_ALLOW;
     }
-
-    char current_path[PATH_MAX];
-
-    snprintf(current_path,
-             sizeof(current_path),
-             "%s",
-             path);
+    if (strlen(path) >= PATH_MAX) {
+        snprintf(out_action, 64, "%s", "DENY_ACCESS");
+        return POLICY_DENY;
+    }
 
     if (matched_at_self != NULL) {
         *matched_at_self = false;
     }
 
-    for (int depth = 0; depth < 1024; depth++) {
-        char local_action[64];
-        memset(local_action, 0, sizeof(local_action));
 
-        int status = evaluate_policy_node(current_path,
-                                          local_action);
-
-        if (status != POLICY_ALLOW) {
-            snprintf(out_action,
-                     64,
-                     "%s",
-                     local_action);
-
-            if (matched_at_self != NULL) {
-                *matched_at_self = (depth == 0);
-            }
-
-            write_log("[POLICY_RESOLVE] target=%s matched=%s "
-                      "depth=%d status=%d action=%s",
-                      path,
-                      current_path,
-                      depth,
-                      status,
-                      local_action);
-
-            return status;
-        }
-
-        if (strcmp(current_path, "/") == 0) {
-            break;
-        }
-
-        char *last_slash = strrchr(current_path, '/');
-
-        if (last_slash == NULL) {
-            break;
-        }
-
-        if (last_slash == current_path) {
-            current_path[1] = '\0';
-        } else {
-            *last_slash = '\0';
-        }
+    struct policy_eval_context local_eval_context;
+    struct policy_eval_context *active_context = eval_context;
+    if (active_context == NULL) {
+        active_context = &local_eval_context;
     }
 
-    write_log("[POLICY_RESOLVE] target=%s matched=none status=0",
-              path);
+    for (;;) {
+        bool use_cache = policy_cache_sync_external_generation();
+        if (force_uncached) {
+            use_cache = false;
+        }
+        unsigned long start_policy_generation =
+            atomic_load_explicit(&policy_generation, memory_order_acquire);
+        unsigned long start_context_generation =
+            atomic_load_explicit(&ctx_generation, memory_order_acquire);
 
-    return POLICY_ALLOW;
+        if (eval_context == NULL) {
+            policy_eval_context_reset(active_context, NULL);
+        }
+
+        struct policy_route_snapshot route;
+        policy_route_acquire(path, start_policy_generation, use_cache,
+                             active_context, &route);
+
+        int final_status = POLICY_ALLOW;
+        int final_depth = -1;
+        char final_path[PATH_MAX] = {0};
+        char final_action[64] = {0};
+        char current_path[PATH_MAX];
+
+        for (size_t i = 0; i < route.node_count; i++) {
+            size_t path_length = route.path_lengths[i];
+            memcpy(current_path, path, path_length);
+            current_path[path_length] = '\0';
+
+            char local_action[64] = {0};
+            int status = evaluate_policy_node_cached(
+                current_path, local_action, active_context,
+                start_policy_generation, use_cache);
+            if (status != POLICY_ALLOW) {
+                final_status = status;
+                final_depth = route.depths[i];
+                snprintf(final_path, sizeof(final_path), "%s", current_path);
+                snprintf(final_action, sizeof(final_action), "%s", local_action);
+                break;
+            }
+        }
+
+        if (final_status == POLICY_ALLOW && route.error) {
+            size_t path_length = route.error_path_length;
+            memcpy(final_path, path, path_length);
+            final_path[path_length] = '\0';
+            final_status = POLICY_DENY;
+            final_depth = route.error_depth;
+            snprintf(final_action, sizeof(final_action), "%s", "DENY_ACCESS");
+        }
+
+        /* Re-read the explicit token at the decision boundary.  A generation
+         * change during traversal discards the mixed snapshot and retries. */
+        bool end_cache_ready = policy_cache_sync_external_generation();
+#ifdef CAAFS_TESTING
+        if (resolve_after_traversal_hook != NULL) {
+            resolve_after_traversal_hook();
+            end_cache_ready = policy_cache_sync_external_generation();
+        }
+#endif
+        if (use_cache && !end_cache_ready) {
+            force_uncached = true;
+            if (eval_context != NULL) {
+                policy_eval_context_reset(active_context, active_context->profile);
+            }
+            continue;
+        }
+        if (start_policy_generation !=
+                atomic_load_explicit(&policy_generation, memory_order_acquire) ||
+            start_context_generation !=
+                atomic_load_explicit(&ctx_generation, memory_order_acquire)) {
+            if (eval_context != NULL) {
+                policy_eval_context_reset(active_context, active_context->profile);
+            }
+            continue;
+        }
+
+        if (final_status != POLICY_ALLOW) {
+            snprintf(out_action, 64, "%s", final_action);
+            if (matched_at_self != NULL) {
+                *matched_at_self = (final_depth == 0);
+            }
+            write_policy_trace("[POLICY_RESOLVE] target=%s matched=%s "
+                               "depth=%d status=%d action=%s",
+                               path, final_path, final_depth,
+                               final_status, final_action);
+            return final_status;
+        }
+
+        write_policy_trace("[POLICY_RESOLVE] target=%s matched=none status=0",
+                           path);
+        return POLICY_ALLOW;
+    }
+}
+
+static int resolve_policy(const char *path,
+                          char *out_action,
+                          bool *matched_at_self)
+{
+    return resolve_policy_with_context(path, out_action, matched_at_self,
+                                       NULL, false);
 }
 
 static int policy_blocks_modification(int status)
@@ -1056,6 +2130,7 @@ static void copy_hint_apply(const char *path, const char *fullpath)
     }
 
     if (lsetxattr(fullpath, POLICY_XATTR_NAME, policy, len, 0) == 0) {
+        policy_cache_invalidate("copy_hint_policy");
         write_log("[POLICY_COPY] path=%s size=%zu", path, len);
     } else {
         write_log("[POLICY_COPY] failed path=%s errno=%d msg=%s",
@@ -1123,6 +2198,10 @@ static void *caf_init(struct fuse_conn_info *conn,
     /* 방 조건은 3상태(직전 유지)가 필요해 상태를 가진 데몬의 판정 함수를 쓴다 */
     policy_set_room_judge(daemon_room_judge);
 
+    if (tail_trace_attach_shared_reader() != 0 && tail_trace_enabled()) {
+        write_log("[TRACE] trace shared memory attach failed; trace is incomplete");
+    }
+
     int thread_result = pthread_create(&ctx_watch_tid,
                                        NULL,
                                        ctx_watch,
@@ -1170,6 +2249,9 @@ static void caf_destroy(void *private_data)
         shm_sema = NULL;
     }
 
+    tail_trace_close();
+    policy_cache_destroy();
+
     write_log("op=destroy path=/ result=0");
 }
 
@@ -1180,7 +2262,10 @@ static int caf_getattr(const char *path,
     (void)fi;
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = lstat(fullpath, stbuf);
 
@@ -1226,7 +2311,10 @@ static int caf_opendir(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     DIR *directory = opendir(fullpath);
 
@@ -1257,7 +2345,10 @@ static int caf_readdir(const char *path,
     (void)flags;
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     DIR *directory = opendir(fullpath);
 
@@ -1266,6 +2357,33 @@ static int caf_readdir(const char *path,
     }
 
     struct dirent *entry;
+    struct readdir_profile profile;
+    struct readdir_profile *profile_ptr = NULL;
+
+    if (readdir_profile_enabled) {
+        memset(&profile, 0, sizeof(profile));
+        profile_ptr = &profile;
+    }
+
+    /* 이 캐시는 FUSE readdir 호출을 벗어나지 않는다. 따라서 다음 호출은 파일 생성·삭제·
+       rename·백업 경로 xattr 변경을 항상 다시 관측한다. */
+    struct policy_eval_context eval_context;
+    policy_eval_context_reset(&eval_context, profile_ptr);
+
+    unsigned long cached_generation = ctx_generation;
+    bool cached_policy_cache_ready = policy_cache_sync_external_generation();
+    unsigned long cached_policy_generation =
+        atomic_load_explicit(&policy_generation, memory_order_acquire);
+    bool parent_policy_cached = false;
+    int parent_status = POLICY_ALLOW;
+    char parent_action[64] = {0};
+    unsigned long cached_parent_xattr_size = 0;
+    unsigned long cached_parent_xattr_read = 0;
+    unsigned long cached_parent_policy_lines = 0;
+    unsigned long cached_parent_resolve_nodes = 0;
+#ifdef CAAFS_TESTING
+    bool readdir_test_hook_pending = true;
+#endif
 
     while ((entry = readdir(directory)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 ||
@@ -1287,6 +2405,10 @@ static int caf_readdir(const char *path,
             continue;
         }
 
+        if (profile_ptr != NULL) {
+            profile_ptr->entries++;
+        }
+
         char childpath[PATH_MAX];
 
         if (strcmp(path, "/") == 0) {
@@ -1303,13 +2425,153 @@ static int caf_readdir(const char *path,
         }
 
         char action[64];
-        memset(action, 0, sizeof(action));
-
         bool matched_at_self = false;
+        int status = POLICY_ALLOW;
+        bool force_uncached = false;
 
-        int status = resolve_policy(childpath,
-                                    action,
-                                    &matched_at_self);
+        /* 문맥 감시 스레드가 세대를 올린 순간에는 부모 캐시·snapshot·시간을 함께
+           버리고 현재 항목을 처음부터 다시 판단한다. */
+        for (;;) {
+            unsigned long observed_generation = ctx_generation;
+            bool observed_policy_cache_ready =
+                policy_cache_sync_external_generation();
+            if (force_uncached) {
+                observed_policy_cache_ready = false;
+            }
+            unsigned long observed_policy_generation =
+                atomic_load_explicit(&policy_generation, memory_order_acquire);
+
+            if (observed_generation != cached_generation ||
+                observed_policy_generation != cached_policy_generation ||
+                observed_policy_cache_ready != cached_policy_cache_ready) {
+                cached_generation = observed_generation;
+                cached_policy_generation = observed_policy_generation;
+                cached_policy_cache_ready = observed_policy_cache_ready;
+                parent_policy_cached = false;
+                memset(parent_action, 0, sizeof(parent_action));
+                policy_eval_context_reset(&eval_context, profile_ptr);
+
+                if (profile_ptr != NULL) {
+                    profile_ptr->context_refreshes++;
+                }
+            }
+
+            /* 시간 조건도 부모 정책 결과에 영향을 준다. 이미 시간 의존 정책을 한 번
+               평가했다면 시간 경계에서 부모 캐시만 즉시 다시 계산한다. */
+            if (eval_context.time_attempted) {
+                int observed_hour = 0;
+                int observed_minute = 0;
+                int observed_weekday = 1;
+
+                if (get_current_time(&observed_hour,
+                                     &observed_minute,
+                                     &observed_weekday) == 0 &&
+                    (observed_hour != eval_context.current_hour ||
+                     observed_minute != eval_context.current_minute ||
+                     observed_weekday != eval_context.iso_weekday)) {
+                    eval_context.current_hour = observed_hour;
+                    eval_context.current_minute = observed_minute;
+                    eval_context.iso_weekday = observed_weekday;
+                    parent_policy_cached = false;
+                    memset(parent_action, 0, sizeof(parent_action));
+                }
+            }
+
+            memset(action, 0, sizeof(action));
+            matched_at_self = false;
+
+            /* 자식 자신의 정책은 항상 먼저 평가한다. show·auto_run·hide·deny+hide
+               우선순위와 "자식이 조상 탐색을 끊는다"는 기존 규칙을 그대로 보존한다. */
+            struct readdir_profile before_child;
+            if (profile_ptr != NULL) {
+                before_child = *profile_ptr;
+            }
+            status = evaluate_policy_node_cached(
+                childpath, action, &eval_context, cached_policy_generation,
+                cached_policy_cache_ready);
+
+            if (profile_ptr != NULL) {
+                profile_ptr->legacy_xattr_size_lookups +=
+                    profile_ptr->xattr_size_lookups - before_child.xattr_size_lookups;
+                profile_ptr->legacy_xattr_value_reads +=
+                    profile_ptr->xattr_value_reads - before_child.xattr_value_reads;
+                profile_ptr->legacy_policy_lines +=
+                    profile_ptr->policy_lines - before_child.policy_lines;
+                /* 기존 경로는 정책 xattr 값을 읽은 노드마다 snapshot을 한 번 시도했다. */
+                profile_ptr->legacy_snapshot_attempts +=
+                    profile_ptr->xattr_value_reads - before_child.xattr_value_reads;
+            }
+
+            bool decision_cache_ready =
+                policy_cache_sync_external_generation();
+            if (cached_policy_cache_ready && !decision_cache_ready) {
+                force_uncached = true;
+                cached_policy_cache_ready = false;
+                parent_policy_cached = false;
+                continue;
+            }
+            if (ctx_generation != cached_generation ||
+                atomic_load_explicit(&policy_generation, memory_order_acquire) !=
+                    cached_policy_generation) {
+                continue;
+            }
+
+            if (status != POLICY_ALLOW) {
+                matched_at_self = true;
+            } else {
+                /* 자식에 맞는 정책이 없을 때만 디렉터리의 이미 해석된 상속 결과를 쓴다. */
+                if (!parent_policy_cached) {
+                    struct readdir_profile before_parent;
+                    if (profile_ptr != NULL) {
+                        before_parent = *profile_ptr;
+                    }
+                    parent_status = resolve_policy_with_context(path,
+                                                                parent_action,
+                                                                NULL,
+                                                                &eval_context,
+                                                                !cached_policy_cache_ready);
+                    parent_policy_cached = true;
+
+                    if (profile_ptr != NULL) {
+                        cached_parent_xattr_size =
+                            profile_ptr->xattr_size_lookups - before_parent.xattr_size_lookups;
+                        cached_parent_xattr_read =
+                            profile_ptr->xattr_value_reads - before_parent.xattr_value_reads;
+                        cached_parent_policy_lines =
+                            profile_ptr->policy_lines - before_parent.policy_lines;
+                        cached_parent_resolve_nodes =
+                            profile_ptr->resolve_nodes - before_parent.resolve_nodes;
+                    }
+                }
+
+                if (profile_ptr != NULL) {
+                    profile_ptr->legacy_xattr_size_lookups += cached_parent_xattr_size;
+                    profile_ptr->legacy_xattr_value_reads += cached_parent_xattr_read;
+                    profile_ptr->legacy_policy_lines += cached_parent_policy_lines;
+                    profile_ptr->legacy_snapshot_attempts += cached_parent_xattr_read;
+                    profile_ptr->legacy_parent_resolve_nodes += cached_parent_resolve_nodes;
+                }
+
+                decision_cache_ready = policy_cache_sync_external_generation();
+                if (cached_policy_cache_ready && !decision_cache_ready) {
+                    force_uncached = true;
+                    cached_policy_cache_ready = false;
+                    parent_policy_cached = false;
+                    continue;
+                }
+                if (ctx_generation != cached_generation ||
+                    atomic_load_explicit(&policy_generation, memory_order_acquire) !=
+                        cached_policy_generation) {
+                    parent_policy_cached = false;
+                    continue;
+                }
+
+                status = parent_status;
+                snprintf(action, sizeof(action), "%s", parent_action);
+            }
+
+            break;
+        }
 
         bool is_directory = false;
 
@@ -1319,12 +2581,10 @@ static int caf_readdir(const char *path,
             char child_fullpath[PATH_MAX];
             struct stat child_stat;
 
-            make_fullpath(child_fullpath,
-                          childpath);
-
-            if (lstat(child_fullpath,
-                      &child_stat) == 0) {
-                is_directory = S_ISDIR(child_stat.st_mode);
+            if (make_fullpath(child_fullpath, childpath) == 0) {
+                if (lstat(child_fullpath, &child_stat) == 0) {
+                    is_directory = S_ISDIR(child_stat.st_mode);
+                }
             }
         }
 
@@ -1338,6 +2598,9 @@ static int caf_readdir(const char *path,
             !(is_directory && matched_at_self);
 
         if (hide_from_listing) {
+            if (profile_ptr != NULL) {
+                profile_ptr->hidden++;
+            }
             continue;
         }
 
@@ -1347,26 +2610,53 @@ static int caf_readdir(const char *path,
         st.st_ino = entry->d_ino;
         st.st_mode = entry->d_type << 12;
 
-        if (filler(buf,
-                   entry->d_name,
-                   &st,
-                   0,
-                   0)) {
+        if (profile_ptr != NULL) {
+            profile_ptr->emitted++;
+        }
+
+        int filler_result = filler(buf,
+                                   entry->d_name,
+                                   &st,
+                                   0,
+                                   0);
+
+#ifdef CAAFS_TESTING
+        if (readdir_test_hook_pending && readdir_after_first_entry_hook != NULL) {
+            readdir_test_hook_pending = false;
+            readdir_after_first_entry_hook();
+        }
+#endif
+
+        if (filler_result) {
             break;
         }
     }
 
     closedir(directory);
 
-    Context current_context;
-
-    fprintf(stdout, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
-
-    if (shm_snapshot(&current_context) == 0) {
-        print_context(&current_context);
+    if (profile_ptr != NULL) {
+        write_log("[READDIR_PROFILE] path=%s entries=%lu emitted=%lu hidden=%lu "
+                  "node_evals=%lu resolve_nodes=%lu xattr_size=%lu xattr_read=%lu "
+                  "policy_lines=%lu snapshots=%lu context_refreshes=%lu "
+                  "legacy_xattr_size=%lu legacy_xattr_read=%lu legacy_policy_lines=%lu "
+                  "legacy_snapshots=%lu legacy_parent_resolve_nodes=%lu",
+                  path,
+                  profile.entries,
+                  profile.emitted,
+                  profile.hidden,
+                  profile.node_evaluations,
+                  profile.resolve_nodes,
+                  profile.xattr_size_lookups,
+                  profile.xattr_value_reads,
+                  profile.policy_lines,
+                  profile.snapshot_attempts,
+                  profile.context_refreshes,
+                  profile.legacy_xattr_size_lookups,
+                  profile.legacy_xattr_value_reads,
+                  profile.legacy_policy_lines,
+                  profile.legacy_snapshot_attempts,
+                  profile.legacy_parent_resolve_nodes);
     }
-
-    fprintf(stdout, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n");
 
     return 0;
 }
@@ -1382,7 +2672,10 @@ static int caf_mkdir(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = mkdir(fullpath, mode);
 
@@ -1390,6 +2683,7 @@ static int caf_mkdir(const char *path,
         result = -errno;
     } else {
         result = 0;
+        policy_cache_invalidate("mkdir");
     }
 
     write_log("op=mkdir path=%s mode=%o result=%d",
@@ -1410,7 +2704,10 @@ static int caf_rmdir(const char *path)
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = rmdir(fullpath);
 
@@ -1418,6 +2715,7 @@ static int caf_rmdir(const char *path)
         result = -errno;
     } else {
         result = 0;
+        policy_cache_invalidate("rmdir");
     }
 
     log_result("rmdir", path, result);
@@ -1437,7 +2735,10 @@ static int caf_create(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int fd = open(fullpath,
                   fi->flags,
@@ -1460,6 +2761,7 @@ static int caf_create(const char *path,
 
     fi->fh = fd;
 
+    policy_cache_invalidate("create");
     copy_hint_apply(path, fullpath);           /* 직전에 읽은 원본이 있으면 그 정책을 사본에 붙인다 */
 
     write_log("op=create path=%s flags=%d mode=%o result=0",
@@ -1480,7 +2782,10 @@ static int caf_unlink(const char *path)
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = unlink(fullpath);
 
@@ -1488,6 +2793,7 @@ static int caf_unlink(const char *path)
         result = -errno;
     } else {
         result = 0;
+        policy_cache_invalidate("unlink");
     }
 
     log_result("unlink", path, result);
@@ -1531,8 +2837,13 @@ static int caf_rename(const char *from,
     char full_from[PATH_MAX];
     char full_to[PATH_MAX];
 
-    make_fullpath(full_from, from);
-    make_fullpath(full_to, to);
+    int path_result = make_fullpath(full_from, from);
+    if (path_result == 0) {
+        path_result = make_fullpath(full_to, to);
+    }
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = rename(full_from, full_to);
 
@@ -1540,6 +2851,7 @@ static int caf_rename(const char *from,
         result = -errno;
     } else {
         result = 0;
+        policy_cache_invalidate("rename");
     }
 
     if (result < 0) {
@@ -1567,10 +2879,14 @@ static int caf_open(const char *path,
     char action[64];
     memset(action, 0, sizeof(action));
 
+    tail_policy_trace_begin(path);
+
     int policy_status =
         resolve_policy(path,
                        action,
                        NULL);
+
+    tail_policy_trace_finish(policy_status);
 
     if (policy_status == POLICY_DENY ||
         policy_status == POLICY_DENY_HIDE) {
@@ -1582,6 +2898,8 @@ static int caf_open(const char *path,
 
         notify_external(action[0] != '\0' ? action : "DENY_ACCESS", path);
 
+        tail_policy_trace_eacces(policy_status);
+
         return -EACCES;
     }
 
@@ -1592,12 +2910,17 @@ static int caf_open(const char *path,
 
             notify_external("read_only_BLOCK", path);
 
+            tail_policy_trace_eacces(policy_status);
+
             return -EACCES;
         }
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int fd = open(fullpath,
                   fi->flags);
@@ -1626,14 +2949,13 @@ static int caf_open(const char *path,
               path,
               fi->flags);
 
+    policy_trace_scope.active = 0;
+
     return 0;
 }
 
-/* read 판정 캐시. 같은 경로를 문맥이 안 바뀐 동안 다시 읽을 때 재평가를 건너뛴다.
-   스레드마다 한 칸씩 둔다. FUSE 는 멀티스레드로 콜백을 부른다.
-   캐시는 같은 초 안에서만 쓴다(TTL 1초). 세대만으로는 부족한 경우가 둘 있다 —
-   정책은 api_server.py 가 백킹 파일에 직접 써서 데몬이 바뀐 줄 모르고,
-   ctx_watch 가 멈추면 세대가 영영 안 올라 첫 판정이 굳는다(fail-open).
+/* read 판정. 문맥이 안 바뀌어도 갱신시간이 만료될 수 있으므로 매번 재평가한다.
+   스레드별 동적 판정 결과 캐시는 사용하지 않는다. 정적 정책 파싱 캐시는 유지한다.
    path: 마운트 기준 경로
    out_action: 판정 액션 문자열을 받을 버퍼(NULL 가능). 문맥 갱신시간 초과로 막힌 것과
                정책에 걸린 것을 로그·팝업에서 갈라 보이기 위해 같이 캐시한다.
@@ -1642,38 +2964,13 @@ static int read_policy_status(const char *path,
                               char *out_action,
                               size_t out_action_size)
 {
-    static __thread unsigned long cached_generation = 0;
-    static __thread time_t cached_at = 0;          /* 캐시한 시각(초) */
-    static __thread char cached_path[PATH_MAX] = {0};
-    static __thread int cached_status = POLICY_ALLOW;
-    static __thread char cached_action[64] = {0};
-
-    unsigned long now_generation = ctx_generation;
-    time_t now = time(NULL);
-
-    /* 시각을 못 읽으면(-1) 캐시를 안 쓰고 다시 판정한다 */
-    if (now != (time_t)-1 &&
-        now == cached_at &&
-        cached_generation == now_generation &&
-        cached_path[0] != '\0' &&
-        strcmp(cached_path, path) == 0) {
-        if (out_action != NULL && out_action_size > 0) {
-            snprintf(out_action, out_action_size, "%s", cached_action);
-        }
-
-        return cached_status;
-    }
-
+    bool use_cache = policy_cache_sync_external_generation();
     char action[64];
     memset(action, 0, sizeof(action));
 
-    int status = resolve_policy(path, action, NULL);
-
-    cached_generation = now_generation;
-    cached_at = now;
-    snprintf(cached_path, sizeof(cached_path), "%s", path);
-    cached_status = status;
-    snprintf(cached_action, sizeof(cached_action), "%s", action);
+    int status = use_cache
+        ? resolve_policy(path, action, NULL)
+        : resolve_policy_with_context(path, action, NULL, NULL, true);
 
     if (out_action != NULL && out_action_size > 0) {
         snprintf(out_action, out_action_size, "%s", action);
@@ -1852,7 +3149,10 @@ static int caf_truncate(const char *path,
                            size);
     } else {
         char fullpath[PATH_MAX];
-        make_fullpath(fullpath, path);
+        int path_result = make_fullpath(fullpath, path);
+        if (path_result < 0) {
+            return path_result;
+        }
 
         result = truncate(fullpath,
                           size);
@@ -1893,7 +3193,10 @@ static int caf_chmod(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = chmod(fullpath,
                        mode);
@@ -1956,7 +3259,10 @@ static int caf_setxattr(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = lsetxattr(fullpath,
                            name,
@@ -1985,7 +3291,10 @@ static int caf_getxattr(const char *path,
                         size_t size)
 {
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     ssize_t result;
 
@@ -2022,7 +3331,10 @@ static int caf_listxattr(const char *path,
                          size_t size)
 {
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     /*
      * 목록에서도 정책 속성 이름을 뺀다(caf_getxattr 과 같은 이유).
@@ -2093,7 +3405,10 @@ static int caf_removexattr(const char *path,
     }
 
     char fullpath[PATH_MAX];
-    make_fullpath(fullpath, path);
+    int path_result = make_fullpath(fullpath, path);
+    if (path_result < 0) {
+        return path_result;
+    }
 
     int result = lremovexattr(fullpath,
                               name);
@@ -2185,10 +3500,13 @@ static ssize_t caf_copy_file_range(const char *path_in,
         char src_full[PATH_MAX];
         char dst_full[PATH_MAX];
 
-        make_fullpath(src_full, path_in);
-        make_fullpath(dst_full, path_out);
+        int src_path_result = make_fullpath(src_full, path_in);
+        int dst_path_result = make_fullpath(dst_full, path_out);
 
-        ssize_t policy_size = lgetxattr(src_full, POLICY_XATTR_NAME, NULL, 0);
+        ssize_t policy_size = -1;
+        if (src_path_result == 0 && dst_path_result == 0) {
+            policy_size = lgetxattr(src_full, POLICY_XATTR_NAME, NULL, 0);
+        }
 
         if (policy_size > 0) {
             char *policy_buf = malloc((size_t)policy_size);
@@ -2200,14 +3518,15 @@ static ssize_t caf_copy_file_range(const char *path_in,
                                               (size_t)policy_size);
 
                 if (read_size > 0) {
-                    lsetxattr(dst_full,
-                              POLICY_XATTR_NAME,
-                              policy_buf,
-                              (size_t)read_size,
-                              0);
-
-                    write_log("[POLICY_COPY] src=%s dst=%s size=%zd",
-                              path_in, path_out, read_size);
+                    if (lsetxattr(dst_full,
+                                  POLICY_XATTR_NAME,
+                                  policy_buf,
+                                  (size_t)read_size,
+                                  0) == 0) {
+                        policy_cache_invalidate("copy_file_range_policy");
+                        write_log("[POLICY_COPY] src=%s dst=%s size=%zd",
+                                  path_in, path_out, read_size);
+                    }
                 }
 
                 free(policy_buf);
@@ -2345,6 +3664,8 @@ int main(int argc, char *argv[])
 
     /* fuse_main 안에서 chdir("/") 이 일어나기 전에 로그 경로를 굳힌다 */
     init_log_path();
+    init_policy_runtime_options();
+    tail_trace_init("fuse");
 
     /* 공유 메모리 크기가 어긋났으면 마운트하지 않고 끝낸다.
        fuse_main 이후(caf_init)에 끝내면 마운트가 반쯤 걸린 채 죽으므로 여기서 한다. */

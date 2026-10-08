@@ -208,6 +208,7 @@ run_webui() {
     log "  API    : http://127.0.0.1:${API_PORT}/api/context"
     log "  Mount  : ${MOUNT_DIR}"
     log "  Logs   : ${WEBUI_LOG_DIR}/"
+    log "  Unlock : sudo ./policy-manager/caafs-policy-manager open"
     log ""
     log "Stop with: $0 stop"
     log "Note: detectors and external_app are not started in this mode --"
@@ -316,7 +317,7 @@ run_all() {
     sleep 1
 
     if [ -f src/frontend/package.json ]; then
-        terminal_cmd "frontend" "cd '$ROOT_DIR/src/frontend' && npm run dev -- --port '$FRONTEND_PORT'" &
+        terminal_cmd "frontend" "cd '$ROOT_DIR/src/frontend' && npm run dev -- --host 127.0.0.1 --port '$FRONTEND_PORT'" &
         sleep 1
     fi
 
@@ -341,6 +342,7 @@ run_all() {
     log "Started. API: http://127.0.0.1:${API_PORT}/api/context"
     log "Frontend: http://127.0.0.1:${FRONTEND_PORT}"
     log "FUSE mount: ${MOUNT_DIR}"
+    log "Unlock: sudo ./policy-manager/caafs-policy-manager open"
 }
 
 case "$RUN_MODE" in

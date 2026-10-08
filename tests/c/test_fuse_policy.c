@@ -306,6 +306,45 @@ static void test_show_and_auto_run_are_explicit_allowing_overrides(void)
     assert(strcmp(action, "HIDE") == 0);
 }
 
+static void test_parse_once_evaluation_matches_compatibility_wrapper(void)
+{
+    Context context = sample_context();
+    const char *line =
+        "cached|9|18|AA:BB:CC:DD:EE:FF|11:22:33:44:55:66|/usr/bin/firefox|"
+        "vpn:on|device:usb:disk:SN123:drive|deny|true";
+    ParsedPolicyLine parsed;
+    char parsed_action[64] = {0};
+    char wrapper_action[64] = {0};
+
+    assert(policy_parse_line(line, &parsed) == 0);
+    int parsed_status = policy_eval_parsed_line(
+        &parsed, HM(12, 0), &context, parsed_action, sizeof(parsed_action));
+    int wrapper_status = policy_eval_line(
+        line, HM(12, 0), &context, wrapper_action, sizeof(wrapper_action));
+
+    assert(parsed_status == wrapper_status);
+    assert(parsed_status == POLICY_DENY_HIDE);
+    assert(strcmp(parsed_action, wrapper_action) == 0);
+}
+
+static void test_parse_once_preserves_weekday_and_mismatch_fields(void)
+{
+    Context context = sample_context();
+    const char *line =
+        "cached|09:00|18:00|AA:BB:CC:DD:EE:FF|X|X|vpn:on|X|deny|false|"
+        "1,2,3,4,5|mode:mismatch";
+    ParsedPolicyLine parsed;
+
+    assert(policy_parse_line(line, &parsed) == 0);
+    assert(parsed.part_count == 12);
+    assert(policy_eval_parsed_line_at(&parsed, 10, 0, 1, &context, NULL, 0) ==
+           POLICY_ALLOW);
+    assert(policy_eval_parsed_line_at(&parsed, 10, 0, 6, &context, NULL, 0) ==
+           POLICY_DENY);
+    assert(policy_eval_line_at(line, 10, 0, 6, &context, NULL, 0) ==
+           POLICY_DENY);
+}
+
 /* 신선도 관문을 검증한다. 정책이 쓰는 축의 문맥이 임계를 넘겨 낡으면 조건이 맞아도
    차단하고(fail-close), 정책이 안 쓰는 축이 낡은 것은 판정에 영향을 주지 않는다.
    앞은 감지기를 죽여 판정을 고정하는 우회를 막고, 뒤는 감지기 없이 도는 구성
@@ -548,6 +587,8 @@ int main(void)
     test_deny_hide_and_read_only_statuses();
     test_legacy_policy_formats_remain_supported();
     test_show_and_auto_run_are_explicit_allowing_overrides();
+    test_parse_once_evaluation_matches_compatibility_wrapper();
+    test_parse_once_preserves_weekday_and_mismatch_fields();
     test_stale_context_denies_only_when_the_axis_is_used();
     test_wifi_k_of_n();
     test_wifi_k_of_n_ignores_locally_administered();

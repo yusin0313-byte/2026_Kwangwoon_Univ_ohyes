@@ -320,6 +320,9 @@ static void test_d11_unsupported_field_count_degrades(void)
     expect("D11-3", "11필드(option+weekdays)가 그대로 읽힌다",
            policy_eval_line("r|9|18|X|X|X|X|X|deny|true|1", 12 * 60, NULL, NULL, 0),
            POLICY_DENY_HIDE);
+    expect("D11-4", "11번째 잘못된 요일 필드는 매칭하지 않는다",
+           policy_eval_line("r|9|18|X|X|X|X|X|deny|true|extra", 12 * 60, NULL, NULL, 0),
+           POLICY_ALLOW);
 }
 
 /*===========================================================================

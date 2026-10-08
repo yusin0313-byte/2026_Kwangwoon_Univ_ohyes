@@ -10,7 +10,7 @@ import time
 from datetime import datetime
 
 import posix_ipc
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 
 # 방 조건(room:) 계산은 src/room_match.py 를 external_app 과 같이 쓴다
@@ -18,6 +18,45 @@ _SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 import room_match  # noqa: E402
+
+try:
+    from src.policy_generation import (
+        begin_policy_cache_update,
+        finish_policy_cache_update,
+    )
+except ModuleNotFoundError:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from policy_generation import (  # type: ignore[no-redef]
+        begin_policy_cache_update,
+        finish_policy_cache_update,
+    )
+
+try:
+    # 패키지 import와 `python3 src/backend/api_server.py` 직접 실행을 모두 지원한다.
+    from .admin_auth import (
+        AdminAuthManager,
+        AuthError,
+        SESSION_COOKIE_NAME,
+        admin_required,
+        auth_error_response,
+    )
+except ImportError:
+    try:
+        from src.backend.admin_auth import (
+            AdminAuthManager,
+            AuthError,
+            SESSION_COOKIE_NAME,
+            admin_required,
+            auth_error_response,
+        )
+    except ImportError:
+        from admin_auth import (
+            AdminAuthManager,
+            AuthError,
+            SESSION_COOKIE_NAME,
+            admin_required,
+            auth_error_response,
+        )
 
 
 # --- C header-compatible constants ---
@@ -52,7 +91,6 @@ VALID_ACTIONS = {"deny", "read_only", "auto_run", "show"}
 # or loses against these.
 ALLOW_DENY_ACTIONS = {"deny", "read_only", "show"}
 POLICY_WRITE_LOCK = threading.Lock()
-
 IGNORE_KEYWORDS = [
     "/usr/lib/systemd",
     "/usr/sbin",
@@ -515,9 +553,39 @@ def resolve_room_tokens(network, storage_target_file, storage_root):
     return ",".join(resolved)
 
 
-def create_app():
+def create_app(config=None):
     app = Flask(__name__)
-    CORS(app)
+    app.config.update({
+        "CAAFS_POLICY_MANAGER_PUBLIC_KEY": os.environ.get(
+            "CAAFS_POLICY_MANAGER_PUBLIC_KEY",
+            "/etc/caafs/policy-manager-public.pem",
+        ),
+        "CAAFS_ADMIN_COOKIE_SECURE": os.environ.get(
+            "CAAFS_ADMIN_COOKIE_SECURE", "false"
+        ).lower() in {"1", "true", "yes", "on"},
+        "CAAFS_ADMIN_ALLOWED_ORIGINS": os.environ.get(
+            "CAAFS_ADMIN_ALLOWED_ORIGINS",
+            "http://127.0.0.1:5173,http://localhost:5173",
+        ),
+    })
+    if config:
+        app.config.update(config)
+
+    auth_manager = AdminAuthManager(app.config)
+    app.extensions["caafs_admin_auth"] = auth_manager
+    # 전체 허용 CORS 대신 로컬 정책 설정기 origin과 자격 증명만 허용한다.
+    CORS(
+        app,
+        resources={r"/api/*": {"origins": sorted(auth_manager.allowed_origins)}},
+        supports_credentials=True,
+        allow_headers=["Content-Type", "X-CSRF-Token"],
+        methods=["GET", "POST", "DELETE", "OPTIONS"],
+    )
+
+    @app.before_request
+    def cleanup_expired_auth_state():
+        # 프론트엔드의 주기적 요청을 이용해 별도 root/background 서비스 없이 정리한다.
+        auth_manager.cleanup()
 
     @app.errorhandler(400)
     def bad_request(error):
@@ -531,6 +599,22 @@ def create_app():
     def internal_error(error):
         return jsonify({"error": "internal_server_error", "message": str(error)}), 500
 
+    @app.after_request
+    def refresh_admin_cookie(response):
+        """정상 인증 활동에서 서버 세션과 브라우저 쿠키 만료를 함께 갱신한다."""
+        session_id = getattr(g, "caafs_admin_session_id", None)
+        if session_id:
+            response.set_cookie(
+                SESSION_COOKIE_NAME,
+                session_id,
+                max_age=int(app.config.get("CAAFS_ADMIN_SESSION_SECONDS", 30 * 60)),
+                httponly=True,
+                secure=bool(app.config["CAAFS_ADMIN_COOKIE_SECURE"]),
+                samesite="Strict",
+                path="/api",
+            )
+        return response
+
     @app.get("/api/context")
     def api_context():
         context = get_current_context()
@@ -538,7 +622,78 @@ def create_app():
             return jsonify(context), 500
         return jsonify(context), 200
 
+    @app.get("/api/auth/status")
+    def api_auth_status():
+        session = auth_manager.get_session(
+            request.cookies.get(SESSION_COOKIE_NAME), touch=False
+        )
+        return jsonify({
+            "authenticated": session is not None,
+            "manager_configured": auth_manager.manager_configured(),
+            "expires_at": session.expires_at if session else None,
+            # HttpOnly 세션 쿠키를 가진 동일 브라우저만 이 값을 받을 수 있다.
+            "csrf_token": session.csrf_token if session else None,
+            "active_sessions": auth_manager.active_session_count(),
+            # 비밀이 아닌 challenge 값이며 root 서명 없이는 권한으로 사용할 수 없다.
+            "server_instance": auth_manager.instance_id,
+        }), 200
+
+    @app.post("/api/auth/exchange")
+    def api_auth_exchange():
+        try:
+            auth_manager.require_allowed_origin()
+            payload = request.get_json(silent=True) or {}
+            session_id, csrf_token, expires_at = auth_manager.exchange(payload.get("token"))
+        except AuthError as error:
+            return auth_error_response(error)
+
+        response = jsonify({
+            "authenticated": True,
+            "csrf_token": csrf_token,
+            "expires_at": expires_at,
+        })
+        response.set_cookie(
+            SESSION_COOKIE_NAME,
+            session_id,
+            max_age=int(app.config.get("CAAFS_ADMIN_SESSION_SECONDS", 30 * 60)),
+            httponly=True,
+            secure=bool(app.config["CAAFS_ADMIN_COOKIE_SECURE"]),
+            samesite="Strict",
+            path="/api",
+        )
+        return response, 200
+
+    @app.post("/api/auth/logout")
+    @admin_required(auth_manager, require_csrf=True, require_origin=True)
+    def api_auth_logout():
+        auth_manager.logout(request.cookies.get(SESSION_COOKIE_NAME))
+        # after_request의 sliding cookie 갱신보다 logout 삭제가 우선해야 한다.
+        g.caafs_admin_session_id = None
+        response = jsonify({"authenticated": False, "message": "로그아웃되었습니다."})
+        response.delete_cookie(
+            SESSION_COOKIE_NAME,
+            secure=bool(app.config["CAAFS_ADMIN_COOKIE_SECURE"]),
+            httponly=True,
+            samesite="Strict",
+            path="/api",
+        )
+        return response, 200
+
+    @app.post("/api/auth/revoke")
+    def api_auth_revoke():
+        """브라우저 세션이 아니라 root 서명 capability만 받는 로컬 CLI 전용 경로."""
+        try:
+            payload = request.get_json(silent=True) or {}
+            revoked_count = auth_manager.revoke_all(payload.get("token"))
+        except AuthError as error:
+            return auth_error_response(error)
+        return jsonify({
+            "revoked": True,
+            "revoked_sessions": revoked_count,
+        }), 200
+
     @app.get("/api/files")
+    @admin_required(auth_manager)
     def api_files():
         requested_path = request.args.get("path", "")
 
@@ -592,6 +747,7 @@ def create_app():
         }), 200
 
     @app.get("/api/policies")
+    @admin_required(auth_manager)
     def api_policies():
         directory_path = request.args.get("path", "").strip()
         if not directory_path:
@@ -669,8 +825,8 @@ def create_app():
                     policyless_entries.append((logical_entry_path, entry_name, "file"))
 
         context = get_current_context()
+        now = datetime.now()
         if "error" not in context:
-            now = datetime.now()
             annotate_priority_preview(policies, context, now.hour, now.minute, now.isoweekday())
 
         scan_root_effective_policy = None
@@ -687,20 +843,18 @@ def create_app():
                 }
                 break
 
-        scan_root_inherited_policies = [
-            {
-                "rule_id": policy.get("rule_id"),
-                "action": policy.get("action"),
-                "hide": policy.get("hide", False),
-            }
-            for policy in policies
-            if policy.get("is_scan_root")
-            and policy.get("action") in ALLOW_DENY_ACTIONS
-            and not policy.get("parse_error")
-        ]
-
         for target_file, file_name, target_type in policyless_entries:
-            inherited = bool(scan_root_inherited_policies)
+            storage_target = browser_to_backing_path(
+                target_file, get_file_browser_root(), get_policy_backing_root()
+            )
+            inheritance = resolve_inherited_policy_preview(
+                storage_target,
+                context if "error" not in context else None,
+                now.hour,
+                now.minute,
+                now.isoweekday(),
+            )
+            inherited = inheritance["source"] is not None
             policies.append({
                 "file_name": file_name,
                 "target_file": target_file,
@@ -708,11 +862,14 @@ def create_app():
                 "is_scan_root": False,
                 "policy_state": "inherited" if inherited else "none",
                 "direct_policies": [],
-                "inherited_from": logical_directory_path if inherited else None,
-                "inherited_policies": scan_root_inherited_policies,
-                "effective_action": scan_root_effective_policy["action"] if scan_root_effective_policy else None,
-                "effective_hide": scan_root_effective_policy.get("hide", False) if scan_root_effective_policy else False,
-                "inherited_rule_id": scan_root_effective_policy["rule_id"] if scan_root_effective_policy else None,
+                "direct_policy_present": False,
+                "inherited_from": inheritance["source"],
+                "applied_policy_source": inheritance["source"] if inheritance["effective_policy"] else None,
+                "inheritance_depth": inheritance["depth"],
+                "inherited_policies": inheritance["policies"],
+                "effective_action": inheritance["effective_policy"].get("action") if inheritance["effective_policy"] else None,
+                "effective_hide": inheritance["effective_policy"].get("hide", False) if inheritance["effective_policy"] else False,
+                "inherited_rule_id": inheritance["effective_policy"].get("rule_id") if inheritance["effective_policy"] else None,
             })
 
         return jsonify({
@@ -722,6 +879,7 @@ def create_app():
         }), 200
 
     @app.post("/api/policy")
+    @admin_required(auth_manager, require_csrf=True, require_origin=True)
     def api_set_policy():
         payload = request.get_json(silent=True) or {}
         payload.setdefault("process", "X")
@@ -817,6 +975,13 @@ def create_app():
                     "conflicting_target_file": logical_conflict
                 }), 409
             try:
+                cache_update_token = begin_policy_cache_update()
+            except OSError as e:
+                return jsonify({
+                    "error": "cache_invalidation_unavailable",
+                    "message": f"Policy was not changed because cache invalidation could not start: {e}",
+                }), 503
+            try:
                 existing_policy_blob = read_policy_blob(storage_target_file)
                 existing_policies = [
                     policy
@@ -829,6 +994,11 @@ def create_app():
                 # 정책은 파일 하나에 blob 으로 모여 저장된다. 한도를 넘으면 setxattr 이
                 # 통째로 실패하므로(원자적이라 기존 값은 남는다) 먼저 이유를 알려준다.
                 if len(encoded_blob) > MAX_POLICY_BLOB_BYTES:
+                    try:
+                        finish_policy_cache_update(cache_update_token, committed=False)
+                    except OSError:
+                        # 쓰기는 시작하지 않았고 FUSE는 안전한 비캐시 경로를 유지한다.
+                        pass
                     return jsonify({
                         "error": "policy_too_long",
                         "message": (
@@ -840,6 +1010,12 @@ def create_app():
                     }), 400
                 os.setxattr(storage_target_file, XATTR_KEY, encoded_blob)
             except OSError as e:
+                try:
+                    finish_policy_cache_update(cache_update_token, committed=False)
+                except OSError:
+                    # Leaving UPDATING published intentionally keeps FUSE on
+                    # the safe uncached path until an operator invalidates it.
+                    pass
                 # 사전 검사를 통과해도 같은 파일에 다른 xattr 이 있으면 블록을 나눠 쓰므로
                 # 한도가 더 낮아진다. 그 구간은 여기서 잡는다. errno 는 파일시스템마다 다르다.
                 if e.errno in (errno.ENOSPC, errno.E2BIG, errno.ERANGE):
@@ -856,6 +1032,19 @@ def create_app():
                     "message": "정책 저장에 실패했습니다.",
                     "detail": str(e)
                 }), 500
+
+            try:
+                finish_policy_cache_update(cache_update_token, committed=True)
+            except OSError as e:
+                return jsonify({
+                    "error": "cache_invalidation_incomplete",
+                    "message": (
+                        "Policy was written, but cache invalidation could not finish; "
+                        "FUSE will stay on the safe uncached path."
+                    ),
+                    "detail": str(e),
+                    "policy_applied": True,
+                }), 503
 
         return jsonify({
             "message": "Policy applied successfully.",
@@ -920,6 +1109,7 @@ def create_app():
         return jsonify({"rooms": list_room_names(storage_path)}), 200
 
     @app.delete("/api/policy")
+    @admin_required(auth_manager, require_csrf=True, require_origin=True)
     def api_delete_policy():
         payload = request.get_json(silent=True) or {}
         target_file = (payload.get("target_file") or request.args.get("target_file") or "").strip()
@@ -935,7 +1125,7 @@ def create_app():
 
         rule_id = str(payload.get("rule_id") or request.args.get("rule_id") or "").strip()
 
-        try:
+        with POLICY_WRITE_LOCK:
             if rule_id:
                 existing_policies = parse_policy_blob(read_policy_blob(storage_target_file))
                 next_policies = [policy for policy in existing_policies if policy["rule_id"] != rule_id]
@@ -947,18 +1137,42 @@ def create_app():
                         "rule_id": rule_id
                     }), 200
 
-                if next_policies:
+            try:
+                cache_update_token = begin_policy_cache_update()
+            except OSError as e:
+                return jsonify({
+                    "error": "cache_invalidation_unavailable",
+                    "message": f"Policy was not changed because cache invalidation could not start: {e}",
+                }), 503
+
+            try:
+                if rule_id and next_policies:
                     os.setxattr(storage_target_file, XATTR_KEY, format_policy_blob(next_policies).encode("utf-8"))
                 else:
                     os.removexattr(storage_target_file, XATTR_KEY)
-            else:
-                os.removexattr(storage_target_file, XATTR_KEY)
-        except OSError as e:
-            return jsonify({
-                "message": "No policy xattr existed on the target file.",
-                "target_file": target_file,
-                "detail": str(e)
-            }), 200
+            except OSError as e:
+                try:
+                    finish_policy_cache_update(cache_update_token, committed=False)
+                except OSError:
+                    pass
+                return jsonify({
+                    "message": "No policy xattr existed on the target file.",
+                    "target_file": target_file,
+                    "detail": str(e)
+                }), 200
+
+            try:
+                finish_policy_cache_update(cache_update_token, committed=True)
+            except OSError as e:
+                return jsonify({
+                    "error": "cache_invalidation_incomplete",
+                    "message": (
+                        "Policy was removed, but cache invalidation could not finish; "
+                        "FUSE will stay on the safe uncached path."
+                    ),
+                    "detail": str(e),
+                    "policy_applied": True,
+                }), 503
 
         return jsonify({"message": "Policy removed successfully.", "target_file": logical_target_file, "rule_id": rule_id or None}), 200
 
@@ -1491,10 +1705,9 @@ def normalize_weekdays(value):
 # would actually take effect right now. They are NOT the enforcement engine --
 # the FUSE daemon (src/fuse_passthrough.c) makes the real decision at access time
 # and does not call into this code. This is an independent, preview-only mirror
-# of the same context-matching semantics, scoped to the folder the admin scanned
-# (it does not walk above the scanned root, unlike the real FUSE evaluation which
-# walks all the way to the mount root). If the real matching semantics change,
-# this needs to be updated separately.
+# of the same context-matching semantics. Inherited-source metadata walks from
+# the target's parent through the configured backing root, like FUSE. If the
+# real matching semantics change, this needs to be updated separately.
 # ============================================================================
 def _condition_values(raw_value):
     text_value = (raw_value or "").strip()
@@ -1721,12 +1934,72 @@ def policy_matches_now(policy, context, current_hour, current_minute=0, iso_week
 def _policy_severity(policy):
     action = policy.get("action")
     if action == "show":
+        return 5
+    if action == "deny" and policy.get("hide"):
         return 4
     if action == "deny":
         return 3
     if action == "read_only":
         return 2
+    if action == "auto_run":
+        return 1
     return 0
+
+
+def resolve_inherited_policy_preview(storage_target, context, current_hour,
+                                     current_minute=0, iso_weekday=None):
+    """Mirror FUSE's nearest *matching* ancestor rule for display metadata.
+
+    Every ancestor carrying an xattr remains a candidate.  A nearer conditional
+    policy that does not match now does not hide a matching policy above it.
+    """
+    backing_root = get_policy_backing_root()
+    browser_root = get_file_browser_root()
+    current = os.path.dirname(os.path.realpath(storage_target))
+    depth = 1
+    nearest_source = None
+    nearest_depth = None
+    nearest_policies = []
+
+    while is_path_within_root(backing_root, current):
+        candidate_policies = parse_policy_blob(read_policy_blob(current))
+        if candidate_policies:
+            source = backing_to_browser_path(current, backing_root, browser_root)
+            if nearest_source is None:
+                nearest_source = source
+                nearest_depth = depth
+                nearest_policies = candidate_policies
+
+            if context is not None:
+                matching = [
+                    policy for policy in candidate_policies
+                    if policy_matches_now(
+                        policy, context, current_hour, current_minute, iso_weekday
+                    )
+                ]
+                if matching:
+                    winner = max(matching, key=_policy_severity)
+                    return {
+                        "source": source,
+                        "depth": depth,
+                        "policies": candidate_policies,
+                        "effective_policy": winner,
+                    }
+
+        if os.path.realpath(current) == os.path.realpath(backing_root):
+            break
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+        depth += 1
+
+    return {
+        "source": nearest_source,
+        "depth": nearest_depth,
+        "policies": nearest_policies,
+        "effective_policy": None,
+    }
 
 
 def annotate_priority_preview(rows, context, current_hour, current_minute=0, iso_weekday=None):
@@ -1779,4 +2052,8 @@ app = create_app()
 
 if __name__ == "__main__":
     start_room_scan_thread()     # 방 등록을 대기 없이 하려고 평소에 최근 스캔을 모아 둔다
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
+    # 외부 노출은 명시적 환경 변수 설정이 있을 때만 허용한다.
+    app.run(
+        host=os.environ.get("CAAFS_API_HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "5000")),
+    )

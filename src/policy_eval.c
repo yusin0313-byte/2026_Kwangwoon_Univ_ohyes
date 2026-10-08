@@ -93,13 +93,12 @@ static int parse_time_token(const char *token, int *out_minutes)
 static int parse_context_condition(const char *raw, const char **values)
 {
     *values = NULL;
-    /* Default fields point at the string literal "X"; trim_spaces() writes. */
     if (is_no_condition(raw)) return 1;
 
-    char *value = trim_spaces((char *)raw);
-    if (is_no_condition(value)) return 1;
     char validation_buf[4096];
-    snprintf(validation_buf, sizeof(validation_buf), "%s", value);
+    snprintf(validation_buf, sizeof(validation_buf), "%s", raw);
+    char *value = trim_spaces(validation_buf);
+    if (is_no_condition(value)) return 1;
     char *item = validation_buf;
     while (1) {
         char *comma = strchr(item, ',');
@@ -112,7 +111,7 @@ static int parse_context_condition(const char *raw, const char **values)
         if (comma == NULL) break;
         item = comma + 1;
     }
-    *values = value;
+    *values = raw;
     return 1;
 }
 
@@ -155,9 +154,6 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
                                    const char *weekdays, int current_hour,
                                    int current_minute, int iso_weekday)
 {
-    if (current_hour < 0 || current_hour > 23 || current_minute < 0 || current_minute > 59) {
-        return 0;
-    }
     int has_weekday_condition = 0;
     char wanted_weekdays[8];
     if (!parse_weekday_condition(weekdays, &has_weekday_condition, wanted_weekdays)) {
@@ -170,6 +166,10 @@ static int schedule_matches_ranges(const char *start_list, const char *end_list,
         return schedule_matches;
     }
     if (is_no_condition(end_list)) return 0;
+    if (current_hour < 0 || current_hour > 23 ||
+        current_minute < 0 || current_minute > 59) {
+        return 0;
+    }
 
     char start_buf[1024];
     char end_buf[1024];
@@ -602,7 +602,7 @@ static int device_matches(const char *list, const Context *context)
     return matched;
 }
 
-static int context_condition_is_valid(char *list)
+static int context_condition_is_valid(const char *list)
 {
     const char *values = NULL;
     return parse_context_condition(list, &values);
@@ -744,54 +744,73 @@ static int policy_context_timeout(
     return 0;
 }
 
-int policy_eval_line_at(const char *policy_line, int current_hour,
-                        int current_minute, int iso_weekday,
-                     const Context *context, char *out_action,
-                     size_t out_action_size)
+int policy_parse_line(const char *policy_line, ParsedPolicyLine *parsed)
 {
-    if (!policy_line) return POLICY_ALLOW;
+    if (!policy_line || !parsed) return -1;
 
-    char policy_buf[4096];
-    snprintf(policy_buf, sizeof(policy_buf), "%s", policy_line);
-    char *normalized_policy = trim_spaces(policy_buf);
+    memset(parsed, 0, sizeof(*parsed));
+    int written = snprintf(parsed->storage, sizeof(parsed->storage), "%s", policy_line);
+    if (written < 0 || (size_t)written >= sizeof(parsed->storage)) return -1;
+    char *normalized_policy = trim_spaces(parsed->storage);
 
-    char *parts[13] = {0};
-    int part_count = 0;
-    char *saveptr = NULL;
-    for (char *part = strtok_r(normalized_policy, "|", &saveptr);
-         part != NULL && part_count < 13;
-         part = strtok_r(NULL, "|", &saveptr)) {
-        parts[part_count++] = part;
+    if (normalized_policy != parsed->storage) {
+        memmove(parsed->storage, normalized_policy, strlen(normalized_policy) + 1);
     }
-    if (part_count > 12) return POLICY_ALLOW;
 
-    char *mode = "match";
+    char *saveptr = NULL;
+    char *part = strtok_r(parsed->storage, "|", &saveptr);
+    while (part != NULL) {
+        if (parsed->part_count >= POLICY_SERIALIZED_PARTS_MAX) return -1;
+        part = trim_spaces(part);
+        parsed->part_offsets[parsed->part_count++] =
+            (uint16_t)(part - parsed->storage);
+        part = strtok_r(NULL, "|", &saveptr);
+    }
+
+    return 0;
+}
+
+int policy_eval_parsed_line_at(const ParsedPolicyLine *parsed, int current_hour,
+                               int current_minute, int iso_weekday,
+                               const Context *context, char *out_action,
+                               size_t out_action_size)
+{
+    if (!parsed) return POLICY_ALLOW;
+
+    const char *parts[POLICY_SERIALIZED_PARTS_MAX] = {0};
+    int part_count = parsed->part_count;
+
+    for (int i = 0; i < part_count; i++) {
+        parts[i] = parsed->storage + parsed->part_offsets[i];
+    }
+
+    const char *mode = "match";
     int format_part_count = part_count;
-    if (part_count > 0 && strncmp(trim_spaces(parts[part_count - 1]), "mode:", 5) == 0) {
-        mode = trim_spaces(parts[part_count - 1] + 5);
+    if (part_count > 0 && strncmp(parts[part_count - 1], "mode:", 5) == 0) {
+        mode = parts[part_count - 1] + 5;
         if (!equals_ignore_case(mode, "match") && !equals_ignore_case(mode, "mismatch")) {
             return POLICY_ALLOW;
         }
         format_part_count--;
     }
 
-    char *rule_id = format_part_count > 0 ? parts[0] : NULL;
-    char *start = format_part_count > 1 ? parts[1] : NULL;
-    char *end = format_part_count > 2 ? parts[2] : NULL;
-    char *fourth = format_part_count > 3 ? parts[3] : NULL;
-    char *fifth = format_part_count > 4 ? parts[4] : NULL;
-    char *sixth = format_part_count > 5 ? parts[5] : NULL;
-    char *seventh = format_part_count > 6 ? parts[6] : NULL;
-    char *eighth = format_part_count > 7 ? parts[7] : NULL;
-    char *wifi = "X", *bt = "X", *process = "X", *network = "X", *device = "X";
-    char *action = NULL, *option = NULL, *weekdays = "X";
+    const char *rule_id = format_part_count > 0 ? parts[0] : NULL;
+    const char *start = format_part_count > 1 ? parts[1] : NULL;
+    const char *end = format_part_count > 2 ? parts[2] : NULL;
+    const char *fourth = format_part_count > 3 ? parts[3] : NULL;
+    const char *fifth = format_part_count > 4 ? parts[4] : NULL;
+    const char *sixth = format_part_count > 5 ? parts[5] : NULL;
+    const char *seventh = format_part_count > 6 ? parts[6] : NULL;
+    const char *eighth = format_part_count > 7 ? parts[7] : NULL;
+    const char *wifi = "X", *bt = "X", *process = "X", *network = "X", *device = "X";
+    const char *action = NULL, *option = NULL, *weekdays = "X";
 
     if (format_part_count >= 9 && rule_id && start && end) {
         wifi = fourth; bt = fifth; process = sixth; network = seventh; device = eighth;
         action = parts[8];
         if (format_part_count >= 10) {
-            if (equals_ignore_case(trim_spaces(parts[9]), "true") ||
-                equals_ignore_case(trim_spaces(parts[9]), "false")) {
+            if (equals_ignore_case(parts[9], "true") ||
+                equals_ignore_case(parts[9], "false")) {
                 option = parts[9];
                 if (format_part_count >= 11) weekdays = parts[10];
             } else {
@@ -842,7 +861,7 @@ int policy_eval_line_at(const char *policy_line, int current_hour,
         return POLICY_DENY_HIDE;
     }
     if (strstr(action, "deny")) {
-        int hide = option && equals_ignore_case(trim_spaces(option), "true");
+        int hide = option && equals_ignore_case(option, "true");
         set_action(out_action, out_action_size,
                    hide ? "DENY_ACCESS_HIDE" : "DENY_ACCESS");
         return hide ? POLICY_DENY_HIDE : POLICY_DENY;
@@ -870,8 +889,40 @@ int policy_eval_line(const char *policy_line, int current_minute,
                      const Context *context, char *out_action,
                      size_t out_action_size)
 {
-    /* 테스트용 래퍼다. 하루 기준 분(0~1439)을 받아 시·분으로 나눠 넘긴다.
-       요일 조건이 없는 옛 정책을 검사할 때 쓰므로 iso_weekday 는 1 로 고정한다. */
-    return policy_eval_line_at(policy_line, current_minute / 60, current_minute % 60, 1,
-                               context, out_action, out_action_size);
+    /* 테스트용 래퍼다. 하루 기준 분(0~1439)을 받아 파싱 캐시와 같은
+       평가 경로로 넘긴다. 요일은 기존 테스트 호환을 위해 1로 고정한다. */
+    ParsedPolicyLine parsed;
+
+    if (policy_parse_line(policy_line, &parsed) != 0) {
+        return POLICY_ALLOW;
+    }
+
+    return policy_eval_parsed_line(&parsed, current_minute, context,
+                                   out_action, out_action_size);
+}
+
+int policy_eval_parsed_line(const ParsedPolicyLine *parsed, int current_minute,
+                            const Context *context, char *out_action,
+                            size_t out_action_size)
+{
+    int hour = current_minute >= 0 ? current_minute / 60 : -1;
+    int minute = current_minute >= 0 ? current_minute % 60 : 0;
+    return policy_eval_parsed_line_at(parsed, hour, minute, 1, context,
+                                      out_action, out_action_size);
+}
+
+int policy_eval_line_at(const char *policy_line, int current_hour,
+                        int current_minute, int iso_weekday,
+                        const Context *context, char *out_action,
+                        size_t out_action_size)
+{
+    ParsedPolicyLine parsed;
+
+    if (policy_parse_line(policy_line, &parsed) != 0) {
+        return POLICY_ALLOW;
+    }
+
+    return policy_eval_parsed_line_at(&parsed, current_hour, current_minute,
+                                      iso_weekday, context, out_action,
+                                      out_action_size);
 }

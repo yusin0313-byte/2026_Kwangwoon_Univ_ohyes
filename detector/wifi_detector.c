@@ -16,6 +16,7 @@
 
 #include "caafs_socket.h"
 #include "caafs_struct.h"
+#include "tail_latency_trace.h"
 
 /*
  * 화면 배치(행 번호). 주변 WiFi 목록이 2행부터 최대 WIFI_CONTEXT_NEEDED 줄을
@@ -390,6 +391,8 @@ static int send_wifi_context(const Wifi *wifis,
         wifi_count          /* 연결 AP 세기는 하한과 무관하게 전체에서 찾는다 */
     );
 
+    tail_trace_prepare_dgram(&event, tail_trace_monotonic_ns());
+
     ssize_t result =
         sendto(aggregator_sock_fd,
                &event,
@@ -434,6 +437,8 @@ static int send_connected_wifi_event(const Wifi *scanned_wifis,
         scanned_count
     );
 
+    tail_trace_prepare_dgram(&event, tail_trace_monotonic_ns());
+
     mvprintw(TUI_CONNECTED_ROW,
              0,
              "===================== [CONNECTED WIFI] =====================");
@@ -476,6 +481,7 @@ static int send_connected_wifi_event(const Wifi *scanned_wifis,
 
 int main(void)
 {
+    tail_trace_init("detector_wifi");
     if (set_socket() < 0) {
         fprintf(stderr,
                 "[WIFI] socket setting failure\n");

@@ -13,8 +13,8 @@ LDFLAGS_CTX  := -lpthread -lncurses -lrt $(shell pkg-config --libs gio-2.0)
 LDFLAGS_FUSE := -lpthread -lrt $(shell pkg-config --libs fuse3)
 
 # [소스 및 오브젝트]
-SRCS_CTX  := src/context_aggregator.c
-SRCS_FUSE := src/fuse_passthrough.c src/policy_eval.c src/room_match.c
+SRCS_CTX  := src/context_aggregator.c src/tail_latency_trace.c
+SRCS_FUSE := src/fuse_passthrough.c src/policy_eval.c src/tail_latency_trace.c src/room_match.c
 
 OBJS_CTX  := $(SRCS_CTX:.c=.o)
 OBJS_FUSE := $(SRCS_FUSE:.c=.o)
