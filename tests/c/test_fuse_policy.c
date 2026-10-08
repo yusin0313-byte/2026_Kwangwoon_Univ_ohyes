@@ -3,7 +3,7 @@
  * QA-WHAT:  정책 문자열 파싱과 6축 문맥 판정 (policy_eval_line)
  * QA-NEEDS: 빌드만
  * QA-RUN:   make test-c
- * QA-COVERS: D1~D8·D16·D17
+ * QA-COVERS: D1~D8·D16·D17·D18·D19·D20
  */
 #include <assert.h>
 #include <stdio.h>
@@ -350,6 +350,188 @@ static void test_stale_context_denies_only_when_the_axis_is_used(void)
     assert(policy_eval_line("r|9|18|deny", HM(12, 0), NULL, NULL, 0) == POLICY_DENY);
 }
 
+/* K-of-N 용 스캔 목록. 로컬 관리 비트(첫 바이트 & 0x02)가 꺼진 값과 켜진 값을 섞는다.
+   (위 sample_context 의 AA:BB:.. 는 0xAA 라 로컬 관리 비트가 켜져 있어 여기 쓰지 않는다) */
+static Context wifi_k_context(void)
+{
+    Context context = {0};
+    const char *bssids[] = {
+        "1e:39:29:21:55:d3",   /* 로컬 관리 MAC — 이동형 기기. K 에서 빠진다 */
+        "58:86:94:00:00:a1",   /* 기기 A 의 BSSID 1 */
+        "58:86:94:00:00:a2",   /* 기기 A 의 BSSID 2 (앞 5바이트 같음 → 한 대) */
+        "64:e5:99:30:77:fa",   /* 기기 B */
+        "88:36:6c:45:d3:d8",   /* 기기 C */
+        "00:08:9f:19:be:60",   /* 기기 D */
+    };
+    const int signals[] = { -45, -50, -52, -55, -60, -70 };
+    for (int i = 0; i < 6; i++) {
+        snprintf(context.Wifis[i].bssid, sizeof(context.Wifis[i].bssid), "%s", bssids[i]);
+        context.Wifis[i].signal = signals[i];
+    }
+    mark_context_fresh(&context);
+    return context;
+}
+
+/* wifi 필드 하나만 걸린 deny 정책을 판정한다 — 맞으면 DENY, 안 맞으면 ALLOW */
+static int eval_wifi(const char *wifi_field, const char *mode, const Context *context)
+{
+    char rule[512];
+    snprintf(rule, sizeof(rule), "r|X|X|%s|X|X|X|X|deny%s", wifi_field, mode);
+    return policy_eval_line(rule, HM(12, 0), context, NULL, 0);
+}
+
+static void test_wifi_k_of_n(void)
+{
+    Context context = wifi_k_context();
+
+    /* 기기 A·B·C 가 보인다 → 3대 */
+    assert(eval_wifi("min3,58:86:94:00:00:a1,64:e5:99:30:77:fa,88:36:6c:45:d3:d8", "",
+                     &context) == POLICY_DENY);
+    /* 같은 기기 A 의 BSSID 둘은 한 대 → A·B 2대. K=3 미달, K=2 충족 */
+    assert(eval_wifi("min3,58:86:94:00:00:a1,58:86:94:00:00:a2,64:e5:99:30:77:fa", "",
+                     &context) == POLICY_ALLOW);
+    assert(eval_wifi("min2,58:86:94:00:00:a1,58:86:94:00:00:a2,64:e5:99:30:77:fa", "",
+                     &context) == POLICY_DENY);
+    /* 등록했지만 지금 스캔에 없는 AP 는 세지 않는다 */
+    assert(eval_wifi("min2,64:e5:99:30:77:fa,00:00:00:00:00:01", "",
+                     &context) == POLICY_ALLOW);
+    /* 대소문자를 무시한다 (K-of-N 경로) */
+    assert(eval_wifi("min1,64:E5:99:30:77:FA", "", &context) == POLICY_DENY);
+}
+
+static void test_wifi_k_of_n_ignores_locally_administered(void)
+{
+    Context context = wifi_k_context();
+
+    /* 로컬 관리 MAC(이동형 기기)은 보여도 K 에 안 들어간다 → B 한 대뿐 */
+    assert(eval_wifi("min2,1e:39:29:21:55:d3,64:e5:99:30:77:fa", "", &context) == POLICY_ALLOW);
+    assert(eval_wifi("min1,1e:39:29:21:55:d3", "", &context) == POLICY_ALLOW);
+    /* 토큰이 없는 옛 OR 경로는 지금처럼 로컬 관리 MAC 도 센다 (동작 유지) */
+    assert(eval_wifi("1e:39:29:21:55:d3", "", &context) == POLICY_DENY);
+}
+
+static void test_wifi_without_token_keeps_legacy_or(void)
+{
+    Context context = wifi_k_context();
+
+    /* 하나만 보여도 참 */
+    assert(eval_wifi("00:00:00:00:00:01,64:e5:99:30:77:fa", "", &context) == POLICY_DENY);
+    /* 옛 경로는 완전 일치(대소문자 구분) 그대로 */
+    assert(eval_wifi("64:E5:99:30:77:FA", "", &context) == POLICY_ALLOW);
+}
+
+static void test_wifi_malformed_min_token_never_matches(void)
+{
+    Context context = wifi_k_context();
+
+    assert(eval_wifi("min0,64:e5:99:30:77:fa", "", &context) == POLICY_ALLOW);
+    assert(eval_wifi("min17,64:e5:99:30:77:fa", "", &context) == POLICY_ALLOW);
+    assert(eval_wifi("minX,64:e5:99:30:77:fa", "", &context) == POLICY_ALLOW);
+    assert(eval_wifi("min,64:e5:99:30:77:fa", "", &context) == POLICY_ALLOW);
+    /* min 토큰은 첫 항목에만 — 뒤에 있으면 잘못된 조건 */
+    assert(eval_wifi("64:e5:99:30:77:fa,min1", "", &context) == POLICY_ALLOW);
+    /* 토큰만 있고 BSSID 가 없다 */
+    assert(eval_wifi("min1", "", &context) == POLICY_ALLOW);
+    /* 잘못된 조건은 mismatch 모드에서도 발동하지 않는다(다른 잘못된 조건과 같은 규칙) */
+    assert(eval_wifi("min0,64:e5:99:30:77:fa", "|mode:mismatch", &context) == POLICY_ALLOW);
+    assert(eval_wifi("min1", "|mode:mismatch", &context) == POLICY_ALLOW);
+}
+
+static void test_wifi_k_of_n_with_mismatch_mode(void)
+{
+    Context context = wifi_k_context();
+    const char *field = "min3,58:86:94:00:00:a1,64:e5:99:30:77:fa,88:36:6c:45:d3:d8";
+
+    /* 3대가 다 보이면 "벗어나지 않음" → 적용 안 됨 */
+    assert(eval_wifi(field, "|mode:mismatch", &context) == POLICY_ALLOW);
+    /* 기기 C 가 사라지면 2대 → 벗어남 → 차단 */
+    context.Wifis[4] = context.Wifis[5];
+    memset(&context.Wifis[5], 0, sizeof(context.Wifis[5]));
+    assert(eval_wifi(field, "|mode:mismatch", &context) == POLICY_DENY);
+}
+
+/* network 필드: 종류가 다르면 AND, 같으면 OR (2026-09-30 변경) */
+static void test_network_kinds_are_anded(void)
+{
+    Context context = sample_context();   /* gw 00:11:22:33:44:55, subnet 192.168.0.20/24, vpn on */
+    char rule[256];
+#define EVAL_NET(net) (snprintf(rule, sizeof(rule), "r|X|X|X|X|X|%s|X|deny", (net)), \
+                       policy_eval_line(rule, HM(12, 0), &context, NULL, 0))
+
+    /* 다른 종류 — 둘 다 맞아야 참 */
+    assert(EVAL_NET("gw:00:11:22:33:44:55,vpn:on") == POLICY_DENY);
+    assert(EVAL_NET("gw:00:11:22:33:44:55,vpn:off") == POLICY_ALLOW);
+    assert(EVAL_NET("gw:ff:ff:ff:ff:ff:ff,vpn:on") == POLICY_ALLOW);   /* 예전 OR 에서는 DENY 였다 */
+    assert(EVAL_NET("gw:00:11:22:33:44:55,subnet:192.168.0.20/24,vpn:on") == POLICY_DENY);
+
+    /* 같은 종류 — 하나만 맞아도 참 */
+    assert(EVAL_NET("gw:ff:ff:ff:ff:ff:ff,gw:00:11:22:33:44:55") == POLICY_DENY);
+    assert(EVAL_NET("gw:ff:ff:ff:ff:ff:ff,gw:00:11:22:33:44:55,vpn:on") == POLICY_DENY);
+    assert(EVAL_NET("gw:ff:ff:ff:ff:ff:ff,gw:ee:ee:ee:ee:ee:ee") == POLICY_ALLOW);
+
+    /* 접두어 없는 값은 그 자체가 한 종류 — 문맥에 없으니 불일치 */
+    assert(EVAL_NET("office") == POLICY_ALLOW);
+    assert(EVAL_NET("office,vpn:on") == POLICY_ALLOW);
+#undef EVAL_NET
+}
+
+/* 방 조건(network 칸 room:) — 데몬 판정 함수가 등록되지 않은 상태라 상태 없는 기본 판정(거리 ≤ T_in)을 쓴다.
+   3상태(직전 유지)는 test_fuse_integration.c 의 test_room_judge_keeps_state_in_between 이 본다 */
+#define RM_AP1 "001122334401"
+#define RM_AP2 "001122334402"
+#define RM_AP3 "001122334403"
+#define RM_TOKEN "room:연구실~보통~" RM_AP1 "=-50;" RM_AP2 "=-60;" RM_AP3 "=-70"
+
+static Context room_context(int s1, int s2, int s3)
+{
+    Context context = sample_context();          /* gw·vpn 등은 sample 그대로 */
+    memset(context.Wifis, 0, sizeof(context.Wifis));
+    const char *bssids[] = { "00:11:22:33:44:01", "00:11:22:33:44:02", "00:11:22:33:44:03" };
+    const int signals[] = { s1, s2, s3 };
+    for (int i = 0; i < 3; i++) {
+        snprintf(context.Wifis[i].bssid, sizeof(context.Wifis[i].bssid), "%s", bssids[i]);
+        context.Wifis[i].signal = signals[i];
+    }
+    return context;
+}
+
+static void test_room_condition(void)
+{
+    Context inside = room_context(-50, -60, -70);    /* 거리 0 */
+    Context outside = room_context(-75, -80, -80);   /* 거리 (25+20+10)/3 ≈ 18.3 */
+    char rule[512];
+    char action[64];
+
+    /* 방 안이면 차단, 밖이면 통과 */
+    snprintf(rule, sizeof(rule), "r|X|X|X|X|X|%s|X|deny", RM_TOKEN);
+    assert(policy_eval_line(rule, HM(12, 0), &inside, NULL, 0) == POLICY_DENY);
+    assert(policy_eval_line(rule, HM(12, 0), &outside, NULL, 0) == POLICY_ALLOW);
+
+    /* "방 밖이면 차단" = mismatch */
+    snprintf(rule, sizeof(rule), "r|X|X|X|X|X|%s|X|deny|mode:mismatch", RM_TOKEN);
+    assert(policy_eval_line(rule, HM(12, 0), &inside, NULL, 0) == POLICY_ALLOW);
+    assert(policy_eval_line(rule, HM(12, 0), &outside, NULL, 0) == POLICY_DENY);
+
+    /* 다른 종류(gw)와는 AND */
+    snprintf(rule, sizeof(rule), "r|X|X|X|X|X|%s,gw:00:11:22:33:44:55|X|deny", RM_TOKEN);
+    assert(policy_eval_line(rule, HM(12, 0), &inside, NULL, 0) == POLICY_DENY);
+    snprintf(rule, sizeof(rule), "r|X|X|X|X|X|%s,gw:ff:ff:ff:ff:ff:ff|X|deny", RM_TOKEN);
+    assert(policy_eval_line(rule, HM(12, 0), &inside, NULL, 0) == POLICY_ALLOW);
+
+    /* 잘못된 room 토큰은 줄 전체 무시 — mismatch 여도 발동 안 함 */
+    assert(policy_eval_line("r|X|X|X|X|X|room:a~크게~" RM_AP1 "=-50|X|deny|mode:mismatch",
+                            HM(12, 0), &outside, NULL, 0) == POLICY_ALLOW);
+
+    /* 신선도 — 방 판정은 WiFi 스캔을 쓰므로 wifi 감지기가 멎으면(91초) 조건과 무관하게 차단 */
+    Context stale = inside;
+    stale.wifi_updated_at = time(NULL) - 91;
+    memset(action, 0, sizeof(action));
+    /* show(허용)이어도 낡으면 차단이다 — 판정보다 신선도 검사가 먼저 */
+    snprintf(rule, sizeof(rule), "r|X|X|X|X|X|%s|X|show", RM_TOKEN);
+    assert(policy_eval_line(rule, HM(12, 0), &stale, action, sizeof(action)) == POLICY_DENY);
+    assert(strcmp(action, POLICY_ACTION_CONTEXT_TIMEOUT) == 0);
+}
+
 int main(void)
 {
     test_latest_policy_matches_every_context_dimension();
@@ -367,6 +549,13 @@ int main(void)
     test_legacy_policy_formats_remain_supported();
     test_show_and_auto_run_are_explicit_allowing_overrides();
     test_stale_context_denies_only_when_the_axis_is_used();
+    test_wifi_k_of_n();
+    test_wifi_k_of_n_ignores_locally_administered();
+    test_wifi_without_token_keeps_legacy_or();
+    test_wifi_malformed_min_token_never_matches();
+    test_wifi_k_of_n_with_mismatch_mode();
+    test_network_kinds_are_anded();
+    test_room_condition();
     puts("PASS: FUSE policy evaluation tests");
     return 0;
 }

@@ -4,7 +4,7 @@
 # QA-WHAT:  WiFi 조건 deny + hide
 # QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
 # QA-RUN:   bash QA/e2e/02_wifi_deny_hide.sh   (전체는 make qa-e2e)
-# QA-COVERS: D4(조건 5축 매칭) D7(액션+option) E7(open 차단) E11(readdir hide) M2
+# QA-COVERS: D4(조건 5축 매칭) D7(액션+option) D18(wifi K-of-N) E7(open 차단) E11(readdir hide) E32(정책 숨김) M2
 #
 # 02 — WiFi 조건 deny + hide
 #
@@ -27,6 +27,17 @@ qa_mkfile "secret/report.pdf" "confidential"
 qa_set_policy "secret/report.pdf" \
     "r_wifi|X|X|${TARGET_BSSID}|X|X|X|X|deny|true"
 qa_info "정책 r_wifi|X|X|${TARGET_BSSID}|X|X|X|X|deny|true  (wifi 조건 + hide 옵션)"
+
+# K-of-N(min<K>) 용 — 로컬 관리 비트(첫 바이트 & 0x02)가 꺼진 BSSID 를 쓴다.
+#   AP_A1·AP_A2 는 앞 5바이트가 같아 한 대, AP_B 는 다른 한 대, AP_MOBILE 은 로컬 관리 MAC(세지 않음)
+AP_A1="58:86:94:00:00:a1"
+AP_A2="58:86:94:00:00:a2"
+AP_B="64:e5:99:30:77:fa"
+AP_MOBILE="1e:39:29:21:55:d3"
+qa_mkfile "secret/kofn.txt" "two-aps"
+qa_set_policy "secret/kofn.txt" \
+    "r_k|X|X|min2,${AP_A1},${AP_A2},${AP_B},${AP_MOBILE}|X|X|X|X|deny|false"
+qa_info "정책 r_k|X|X|min2,A1,A2,B,MOBILE|...|deny|false  (물리 AP 2대 이상이면 차단)"
 
 # ---------------------------------------------------------------------------
 if qa_should_run 1; then
@@ -80,6 +91,42 @@ qa_case "5. 문맥 비움 → 다시 원상 복귀"
 
     qa_assert_visible  "secret/report.pdf"
     qa_assert_readable "secret/report.pdf" "confidential"
+fi
+
+# ---------------------------------------------------------------------------
+if qa_should_run 6; then
+qa_case "6. min2 — 같은 기기 BSSID 둘 + 이동형 AP 는 1대로 센다 → 불일치"
+
+    qa_context --wifi "${AP_A1},${AP_A2},${AP_MOBILE}"
+
+    qa_assert_readable "secret/kofn.txt" "two-aps"
+fi
+
+# ---------------------------------------------------------------------------
+if qa_should_run 7; then
+qa_case "7. min2 — 서로 다른 기기 2대 → 일치 → 차단"
+
+    qa_context --wifi "${AP_A1},${AP_B}"
+
+    qa_assert_denied "secret/kofn.txt"
+fi
+
+# ---------------------------------------------------------------------------
+if qa_should_run 8; then
+qa_case "8. min2 — 문맥 비움 → 원상 복귀"
+
+    qa_context --clear
+
+    qa_assert_readable "secret/kofn.txt" "two-aps"
+fi
+
+# ---------------------------------------------------------------------------
+if qa_should_run 9; then
+qa_case "9. 마운트에서는 정책 속성이 안 보인다 (백킹에는 그대로)"
+
+    # 정책에 BSSID 가 들어 있다 — 마운트 사용자가 읽으면 위치 정보 유출이다
+    qa_assert_policy_hidden_from_view "secret/kofn.txt"
+    qa_assert_policy_present          "secret/kofn.txt"
 fi
 
 qa_report

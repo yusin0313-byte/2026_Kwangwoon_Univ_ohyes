@@ -3,7 +3,7 @@
 # QA-WHAT:  auto_run 등록·문맥 매칭·auto_close 판단 (함수 단위)
 # QA-NEEDS: python3 만
 # QA-RUN:   make test-python
-# QA-COVERS: H1 H2 H3 H4
+# QA-COVERS: H1 H2 H3 H4 H19
 import importlib.util
 import builtins
 import os
@@ -194,6 +194,136 @@ class ContextRegistryRefreshTests(unittest.TestCase):
         for value in ("!", "!office", "!office,guest", ",", ",,", "office,", ",office", "office,,guest",
                       "office, !guest", "!office,!guest", "!X", "office, ,guest"):
             self.assertIsNone(parser(value), value)
+
+
+class NetworkKindAndTests(unittest.TestCase):
+    """network 필드 — 종류가 다르면 AND, 같으면 OR (C·api_server 와 같은 표)."""
+
+    CONTEXT = {"gateway": {"gw_mac": "00:11:22:33:44:55", "subnet": "192.168.0.20/24", "tun0": 1}}
+
+    def _matches(self, network):
+        policy = {
+            "time_ranges": [(-1, -1)], "weekdays": [], "wifi": [], "bt": [], "process": [],
+            "network": external_app.ContextRegistry._parse_context_condition(network), "device": [],
+        }
+        return external_app.policy_matches_context(policy, self.CONTEXT, 12)
+
+    def test_different_kinds_are_anded(self):
+        self.assertTrue(self._matches("gw:00:11:22:33:44:55,vpn:on"))
+        self.assertFalse(self._matches("gw:00:11:22:33:44:55,vpn:off"))
+        self.assertFalse(self._matches("gw:ff:ff:ff:ff:ff:ff,vpn:on"))
+        self.assertTrue(self._matches("gw:00:11:22:33:44:55,subnet:192.168.0.20/24,vpn:on"))
+
+    def test_same_kind_is_ored(self):
+        self.assertTrue(self._matches("gw:ff:ff:ff:ff:ff:ff,gw:00:11:22:33:44:55"))
+        self.assertTrue(self._matches("gw:ff:ff:ff:ff:ff:ff,gw:00:11:22:33:44:55,vpn:on"))
+        self.assertFalse(self._matches("gw:ff:ff:ff:ff:ff:ff,gw:ee:ee:ee:ee:ee:ee"))
+
+    def test_value_without_prefix_is_its_own_kind(self):
+        self.assertFalse(self._matches("office"))
+        self.assertFalse(self._matches("office,vpn:on"))
+
+
+class RoomConditionTests(unittest.TestCase):
+    """network 의 room: 토큰 — auto_run 도 데몬과 같은 3상태로 판정한다."""
+
+    TOKEN = "room:연구실~보통~001122334401=-50;001122334402=-60;001122334403=-70"
+    IN = [("00:11:22:33:44:01", -50), ("00:11:22:33:44:02", -60), ("00:11:22:33:44:03", -70)]
+    OUT = [("00:11:22:33:44:01", -75), ("00:11:22:33:44:02", -80), ("00:11:22:33:44:03", -80)]
+
+    def _context(self, stamp, signals):
+        return {"wifi": [{"bssid": b, "signal": s} for b, s in signals],
+                "updated_at": {"wifi": stamp}, "gateway": {"gw_mac": "00:11:22:33:44:55", "tun0": 1}}
+
+    def _policy(self, network, mode="match"):
+        return {"time_ranges": [(-1, -1)], "weekdays": [], "wifi": [], "bt": [], "process": [],
+                "network": network, "device": [], "mode": mode}
+
+    def test_inside_and_outside(self):
+        with mock.patch.object(external_app, "ROOM_JUDGE", external_app.room_match.RoomJudge()):
+            policy = self._policy([self.TOKEN])
+            self.assertTrue(external_app.policy_matches_context(policy, self._context(1, self.IN), 12))
+            # 밖 1회는 중앙값(밖, 안)이 아직 가운데라 직전(안) 유지, 2회째에 밖
+            external_app.policy_matches_context(policy, self._context(2, self.OUT), 12)
+            self.assertFalse(external_app.policy_matches_context(policy, self._context(3, self.OUT), 12))
+
+    def test_room_and_gateway_are_anded(self):
+        with mock.patch.object(external_app, "ROOM_JUDGE", external_app.room_match.RoomJudge()):
+            context = self._context(1, self.IN)
+            self.assertTrue(external_app.policy_matches_context(
+                self._policy([self.TOKEN, "gw:00:11:22:33:44:55"]), context, 12))
+            self.assertFalse(external_app.policy_matches_context(
+                self._policy([self.TOKEN, "gw:ff:ff:ff:ff:ff:ff"]), context, 12))
+
+    def test_room_uses_wifi_freshness(self):
+        self.assertEqual(["wifi"], external_app.referenced_context_axes(self._policy([self.TOKEN])))
+
+    def test_malformed_room_token_does_not_register(self):
+        with tempfile.TemporaryDirectory() as mount_point:
+            Path(os.path.join(mount_point, "report.txt")).touch()
+            registry = external_app.ContextRegistry(mount_point)
+            raw_policy = "bad|X|X|X|X|X|room:a~크게~001122334401=-50|X|auto_run|false".encode()
+            with mock.patch.object(external_app.os, "getxattr", return_value=raw_policy, create=True):
+                registry.refresh_registry()
+            self.assertEqual({}, registry.registry)
+
+
+class WifiKOfNTests(unittest.TestCase):
+    """wifi 필드 min<K> 토큰 — tests/c/test_fuse_policy.c 의 test_wifi_* 와 같은 표."""
+
+    # 1e:.. 는 로컬 관리 MAC(이동형 기기), 58:86:94:00:00:a1/a2 는 같은 기기 A
+    SCAN = ["1e:39:29:21:55:d3", "58:86:94:00:00:a1", "58:86:94:00:00:a2",
+            "64:e5:99:30:77:fa", "88:36:6c:45:d3:d8", "00:08:9f:19:be:60"]
+
+    def _matches(self, wifi, scan=None, mode="match"):
+        policy = {
+            "time_ranges": [(-1, -1)], "weekdays": [],
+            "wifi": external_app.ContextRegistry._parse_context_condition(wifi),
+            "bt": [], "process": [], "network": [], "device": [], "mode": mode,
+        }
+        context = {"wifi": [{"bssid": b} for b in (self.SCAN if scan is None else scan)]}
+        return external_app.policy_matches_context(policy, context, 12)
+
+    def test_k_of_n_counts_physical_aps(self):
+        self.assertTrue(self._matches("min3,58:86:94:00:00:a1,64:e5:99:30:77:fa,88:36:6c:45:d3:d8"))
+        self.assertFalse(self._matches("min3,58:86:94:00:00:a1,58:86:94:00:00:a2,64:e5:99:30:77:fa"))
+        self.assertTrue(self._matches("min2,58:86:94:00:00:a1,58:86:94:00:00:a2,64:e5:99:30:77:fa"))
+        self.assertFalse(self._matches("min2,64:e5:99:30:77:fa,00:00:00:00:00:01"))
+        self.assertTrue(self._matches("min1,64:E5:99:30:77:FA"))
+
+    def test_locally_administered_is_not_counted(self):
+        self.assertFalse(self._matches("min2,1e:39:29:21:55:d3,64:e5:99:30:77:fa"))
+        self.assertFalse(self._matches("min1,1e:39:29:21:55:d3"))
+        self.assertTrue(self._matches("1e:39:29:21:55:d3"))
+
+    def test_without_token_keeps_legacy_or(self):
+        self.assertTrue(self._matches("00:00:00:00:00:01,64:e5:99:30:77:fa"))
+        self.assertFalse(self._matches("64:E5:99:30:77:FA"))
+
+    def test_mismatch_mode(self):
+        field = "min3,58:86:94:00:00:a1,64:e5:99:30:77:fa,88:36:6c:45:d3:d8"
+        self.assertFalse(self._matches(field, mode="mismatch"))
+        without_c = [b for b in self.SCAN if b != "88:36:6c:45:d3:d8"]
+        self.assertTrue(self._matches(field, scan=without_c, mode="mismatch"))
+
+    def test_connected_ap_is_not_a_wifi_candidate(self):
+        policy = {
+            "time_ranges": [(-1, -1)], "weekdays": [], "wifi": ["64:e5:99:30:77:fa"],
+            "bt": [], "process": [], "network": [], "device": [],
+        }
+        context = {"wifi": [], "connected_wifi": {"bssid": "64:e5:99:30:77:fa"}}
+        self.assertFalse(external_app.policy_matches_context(policy, context, 12))
+
+    def test_malformed_min_token_does_not_register_auto_run(self):
+        with tempfile.TemporaryDirectory() as mount_point:
+            Path(os.path.join(mount_point, "report.txt")).touch()
+            registry = external_app.ContextRegistry(mount_point)
+            for wifi in ("min0,64:e5:99:30:77:fa", "min17,64:e5:99:30:77:fa", "minX,64:e5:99:30:77:fa",
+                         "64:e5:99:30:77:fa,min1", "min1"):
+                raw_policy = f"bad|X|X|{wifi}|X|X|X|X|auto_run|false".encode()
+                with mock.patch.object(external_app.os, "getxattr", return_value=raw_policy, create=True):
+                    registry.refresh_registry()
+                self.assertEqual({}, registry.registry, wifi)
 
 
 class ContextMatchingTests(unittest.TestCase):
@@ -421,6 +551,135 @@ class AutoCloseWindowTests(unittest.TestCase):
 
         launcher.terminate.assert_called_once()
         launcher.kill.assert_called_once()
+
+
+def _policy(**conditions):
+    """조건 없는 auto_run 정책에 필요한 축만 덮어쓴다."""
+    policy = {
+        "file_path": "/tmp/report.pdf",
+        "time_ranges": [(-1, -1)], "weekdays": [],
+        "wifi": [], "bt": [], "process": [], "network": [], "device": [],
+        "mode": "match", "auto_close": False,
+    }
+    policy.update(conditions)
+    return policy
+
+
+class ContextFreshnessTests(unittest.TestCase):
+    NOW = 1_000_000
+
+    def test_fresh_referenced_axes_are_not_stale(self):
+        policy = _policy(process=["/usr/bin/firefox"], wifi=["aa:bb"])
+        updated_at = {"process": self.NOW - 1, "wifi": self.NOW - 60}
+        self.assertEqual([], external_app.policy_stale_axes(policy, updated_at, self.NOW))
+
+    def test_process_threshold_is_five_seconds(self):
+        policy = _policy(process=["/usr/bin/firefox"])
+        self.assertEqual(["process"], external_app.policy_stale_axes(
+            policy, {"process": self.NOW - 6}, self.NOW))
+        self.assertEqual([], external_app.policy_stale_axes(
+            policy, {"process": self.NOW - 4}, self.NOW))
+
+    def test_unconstrained_axes_are_ignored(self):
+        # 조건이 X 인 축은 아무리 낡아도 보지 않는다.
+        policy = _policy(process=["/usr/bin/firefox"])
+        updated_at = {"process": self.NOW, "wifi": 0, "bt": 0, "device": 0, "gateway": 0}
+        self.assertEqual([], external_app.policy_stale_axes(policy, updated_at, self.NOW))
+        self.assertEqual([], external_app.policy_stale_axes(_policy(), {}, self.NOW))
+
+    def test_network_tokens_pick_their_own_timestamp(self):
+        policy = _policy(network=["connected_bt:11:22"])
+        updated_at = {"connected_bt": self.NOW - 1, "gateway": 0, "connected_wifi": 0}
+        self.assertEqual([], external_app.policy_stale_axes(policy, updated_at, self.NOW))
+
+        policy = _policy(network=["vpn:on", "connected_wifi:aa:bb"])
+        self.assertEqual(["gateway", "connected_wifi"],
+                         external_app.policy_stale_axes(policy, {}, self.NOW))
+
+    def test_zero_future_or_missing_timestamp_is_stale(self):
+        policy = _policy(device=["device:usb:disk:1:drive"])
+        for value in (0, -5, self.NOW + 10, None, "x"):
+            self.assertEqual(["device"], external_app.policy_stale_axes(
+                policy, {"device": value}, self.NOW), value)
+        self.assertEqual(["device"], external_app.policy_stale_axes(policy, None, self.NOW))
+
+
+class MonitorTickTests(unittest.TestCase):
+    NOW = 1_000_000
+    KEY = "/tmp/report.pdf#r"
+
+    def _registry(self, policy, triggered=True):
+        registry = external_app.ContextRegistry("/tmp/not-used")
+        registry.registry = {self.KEY: policy}
+        if triggered:
+            registry.triggered.add(self.KEY)
+        return registry
+
+    def _tick(self, registry, context, fail_count=0):
+        with mock.patch.object(external_app, "close_auto_run_process") as close, \
+                mock.patch.object(external_app, "open_auto_run_session") as open_session, \
+                mock.patch("builtins.print"):
+            fail_count = external_app._monitor_tick(
+                registry, context, fail_count,
+                now=external_app.datetime(2026, 9, 30, 12, 0), now_epoch=self.NOW)
+        return fail_count, close, open_session
+
+    def _context(self, process_age):
+        return {
+            "all_processes": [{"path": "/usr/bin/firefox"}],
+            "updated_at": {"process": self.NOW - process_age},
+        }
+
+    def test_stale_context_closes_auto_close_window(self):
+        registry = self._registry(_policy(process=["/usr/bin/firefox"], auto_close=True))
+        _count, close, open_session = self._tick(registry, self._context(process_age=10))
+        close.assert_called_once_with(registry, self.KEY)
+        open_session.assert_not_called()
+        self.assertNotIn(self.KEY, registry.triggered)
+
+    def test_stale_context_keeps_trigger_without_auto_close(self):
+        # 낡음은 이탈이 아니다 — triggered 를 풀면 신선해지는 순간 또 열린다.
+        registry = self._registry(_policy(process=["/usr/bin/firefox"]))
+        _count, close, _open = self._tick(registry, self._context(process_age=10))
+        close.assert_not_called()
+        self.assertIn(self.KEY, registry.triggered)
+
+    def test_stale_context_never_opens(self):
+        for mode in ("match", "mismatch"):
+            registry = self._registry(_policy(process=["/usr/bin/firefox"], mode=mode),
+                                      triggered=False)
+            _count, _close, open_session = self._tick(registry, self._context(process_age=10))
+            open_session.assert_not_called()
+
+    def test_fresh_context_still_opens(self):
+        registry = self._registry(_policy(process=["/usr/bin/firefox"]), triggered=False)
+        _count, _close, open_session = self._tick(registry, self._context(process_age=1))
+        open_session.assert_called_once()
+        self.assertIn(self.KEY, registry.triggered)
+
+    def test_api_failure_closes_only_after_two_in_a_row(self):
+        registry = self._registry(_policy(process=["/usr/bin/firefox"], auto_close=True))
+
+        count, close, _open = self._tick(registry, None, fail_count=0)
+        self.assertEqual(1, count)
+        close.assert_not_called()                      # 1회: 견딘다
+
+        count, close, _open = self._tick(registry, {"error": "busy"}, fail_count=count)
+        self.assertEqual(2, count)
+        close.assert_called_once_with(registry, self.KEY)   # 2회 연속: 닫는다
+
+    def test_success_resets_failure_count(self):
+        registry = self._registry(_policy(process=["/usr/bin/firefox"], auto_close=True))
+        count, close, _open = self._tick(registry, self._context(process_age=1), fail_count=1)
+        self.assertEqual(0, count)
+        count, close, _open = self._tick(registry, None, fail_count=count)
+        close.assert_not_called()
+
+    def test_api_failure_still_runs_time_only_policy(self):
+        # 문맥 축이 없는 정책은 데몬처럼 문맥 없이도 판정한다.
+        registry = self._registry(_policy(), triggered=False)
+        _count, _close, open_session = self._tick(registry, None, fail_count=1)
+        open_session.assert_called_once()
 
 
 class FetchContextTests(unittest.TestCase):

@@ -6,6 +6,8 @@
 | `qa_lib.sh` | e2e 공통 함수(마운트·assert·집계) |
 | `fake_wpa_cli.sh` | WiFi 스캔 실패를 스위치처럼 켜고 끈다 — `wifi_detector` 재시도 확인용 |
 | `stale_read_probe.py` | 열어 둔 fd 를 잡은 채 **페이지 캐시를 버리며** 읽는다 — `08_stale_read.sh` 가 쓴다 |
+| `wifi_survey.sh` | 방 안·복도·옆방에서 스캔해 **WiFi 로 방 안팎이 갈리는지** 잰다 — WiFi 방 단위 구분 계획 0단계 |
+| `hold_sema.py` | 세마포어를 **잡고 버티거나(`hold <초>`) 잡은 채 죽는다(`die`)** — 데몬·API 가 멈추지 않는지(`E30`). `show` 로 현재 값 |
 
 > `auto_run`/`auto_close` 전용 도구는 **`QA/autorun/`** 에 따로 있다
 > (`fixtures.sh`, `run.sh`). 그쪽도 `fake_context.py` 를 쓴다.
@@ -38,6 +40,9 @@ python3 -m pip install -r requirements.txt      # posix_ipc, flask 필요
 ```bash
 # 주변 WiFi 하나
 python3 QA/tools/fake_context.py --wifi AA:BB:CC:DD:EE:FF
+
+# AP 별 세기 (방 조건 room: 용) — BSSID=dBm, 없으면 --wifi-signal 값
+python3 QA/tools/fake_context.py --wifi "00:11:22:33:44:01=-50,00:11:22:33:44:02=-60"
 
 # USB 연결 + VPN 켜짐
 python3 QA/tools/fake_context.py \
@@ -261,3 +266,49 @@ bash QA/tools/fake_wpa_cli.sh uninstall   # 정리
   읽기만 하므로 권한 문제가 없다
 - 스텁은 진짜 `wpa_cli` 를 **절대경로로** `exec` 한다. 이름으로 부르면 PATH 앞의
   자기 자신을 다시 불러 무한 재귀가 된다
+
+---
+
+## `wifi_survey.sh` — WiFi 방 구분 현장 측정
+
+`plans/PLAN_wifi_방단위구분_2026-09-20.md` 0단계용이다. 판정식
+"(지금 신호 센 위 W개) ∩ (등록 N개) ≥ K, K = min(N,3)" 이 **이 건물에서 방 안팎을
+가르는지** 코드 수정 없이 미리 잰다. 감지기·데몬·공유 메모리는 안 쓰고 `wpa_cli` 를
+직접 부른다. 실사용자가 돌리는 도구가 아니다 — 실사용 등록은 계획 3단계의 웹 UI 버튼이다.
+
+```
+[inside 10회] ──┐
+[hall   10회] ──┼─→ QA/.wifi_survey/<장소>.csv ─→ report ─→ 장소별 통과율 / W 별 비교 / 결론
+[next   10회] ──┘
+```
+
+### 사용
+
+```bash
+sudo bash QA/tools/wifi_survey.sh scan inside     # 등록할 방 — 이름은 반드시 inside
+sudo bash QA/tools/wifi_survey.sh scan hall       # 복도
+sudo bash QA/tools/wifi_survey.sh scan next       # 옆방 (이름은 자유)
+bash QA/tools/wifi_survey.sh report               # W=5 로 판정
+bash QA/tools/wifi_survey.sh report 7             # W 를 바꿔 상세 보기
+bash QA/tools/wifi_survey.sh fingerprint inside deep   # 세기 지문 판정 — 인자 = 방 안 등록 지점들
+bash QA/tools/wifi_survey.sh clean                # 결과 지움
+```
+
+회당 약 5초(`SCAN_WAIT`), 10회면 장소당 1분 남짓. 인터페이스를 지정하려면 `WIFI_IF=wlan0`.
+
+### report 가 보여주는 것
+
+| 절 | 내용 |
+|---|---|
+| 상세 | `inside` 스캔의 2/3 이상에서 위 W개에 든 AP 를 등록 목록으로 삼고, 장소별 회차마다 겹침 개수·통과 횟수·연속 불일치 최장 |
+| 평균 순위 | 등록 AP 가 장소마다 몇 등인지 — **밖에서도 다 잡히고 순위만 밀렸다면 "구성 같고 순서만 다름"** |
+| W 별 요약 | W=3~10 각각의 장소별 통과율 — W 를 몇으로 할지 근거 |
+| 결론 | 방 안 통과 ≥ 90% + 연속 불일치 < 2 + 밖 통과 ≤ 10% 면 "갈린다". 기준은 참고용이고 표를 직접 본다 |
+| `fingerprint` | 등록 지점들의 AP별 평균 세기(지문)와 회차별 거리(dB) — 장소별 최소/평균/최대, 임계 T 별 열림 수. 포화 의심 AP 제외 결과도 따로. 설계는 `plans/PLAN_wifi_세기지문_방구분_2026-09-23.md` |
+
+### 주의
+
+- `csv` 에 **이 건물 AP 의 BSSID·SSID 가 그대로 남는다.** `.gitignore` 에 `QA/.wifi_survey/` 로 들어가 있다
+- 같은 장소를 다시 `scan` 하면 이어서 기록한다. 새로 재려면 그 `csv` 를 지운다
+- `wifi_detector` 가 떠 있으면 둘 다 scan 을 요청해 간섭할 수 있다 — 끄고 재는 편이 낫다
+- `sudo` 로 돌아도 결과 폴더는 원래 사용자 소유로 돌려 놓는다(`SUDO_USER`)

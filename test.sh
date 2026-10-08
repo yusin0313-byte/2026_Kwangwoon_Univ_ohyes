@@ -284,6 +284,12 @@ stop_webui() {
     stop_by_pattern "detectors" "detector/(wifi|bt|process|gateway|dev)_detector|detector/bt_detector_dbus"
     stop_by_pattern "caafs_daemon" "caafs_daemon ${MOUNT_DIR}"
 
+    # 공유 메모리·세마포어 흔적을 지운다. 수집기가 세마포어를 쥔 채 죽었으면 값 0 으로
+    # 남아 다음 실행의 데몬·API 가 전부 대기 시간 초과로 떨어진다. 위에서 모두 죽인 뒤라 안전하다.
+    # root 로 띄웠던 옛 흔적은 일반 사용자가 못 지우므로 경고만 한다.
+    rm -f /dev/shm/caafs_context /dev/shm/sem.caafs_sema 2>/dev/null \
+        || log "Could not remove /dev/shm/caafs_context or sem.caafs_sema -- remove manually (sudo)."
+
     log "Cleaned up."
 }
 

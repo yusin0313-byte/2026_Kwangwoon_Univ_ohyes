@@ -29,7 +29,18 @@ typedef struct
 
 #define WIFI_SCAN_LINE_LEN 512
 #define WIFI_SCAN_MAX 32
-#define WIFI_CONTEXT_NEEDED 5
+/*
+ * 공유 메모리에 넣는 주변 WiFi 개수(세기 상위 N개).
+ * 값을 바꾸면 api_server.py 의 같은 상수도 바꾸고 make clean 해야 한다.
+ */
+#define WIFI_CONTEXT_NEEDED 16
+
+/*
+ * 이보다 약한 AP 는 공유 메모리로 보내지 않는다(dBm).
+ * -80 아래는 스캔마다 잡혔다 안 잡혔다 해서 판정·등록 후보를 흔든다.
+ * 감지기 내부 스캔 목록에는 그대로 남는다 — 연결 AP 세기 조회 등은 전체를 본다.
+ */
+#define WIFI_SIGNAL_FLOOR -80
 
 typedef struct
 {

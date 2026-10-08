@@ -571,6 +571,27 @@ qa_assert_setxattr_denied() {
     fi
 }
 
+# 마운트에서 정책 xattr 이 안 보이는지 — 읽기(-n)와 목록(-d) 둘 다 (2026-09-30 추가, 매트릭스 E32)
+# 정책 조건(BSSID·MAC·방 지문)은 위치 정보라 마운트 사용자에게 숨긴다
+qa_assert_policy_hidden_from_view() {
+    local relative_path="$1" view read_status listing
+    view="$(qa_view_path "$relative_path")"
+    getfattr -n user.cafs.policy "$view" >/dev/null 2>&1
+    read_status=$?
+    listing="$(getfattr -d -m - "$view" 2>/dev/null)"
+    if [ "$read_status" -eq 0 ]; then
+        qa_fail "마운트에서 정책을 읽을 수 없어야 함: $relative_path" \
+                "getfattr 실패(속성 없음)" "읽힘" \
+                "src/fuse_passthrough.c  caf_getxattr (정책 이름이면 -ENODATA)"
+    elif printf '%s' "$listing" | grep -q 'user\.cafs\.policy'; then
+        qa_fail "마운트의 속성 목록에 정책이 없어야 함: $relative_path" \
+                "목록에 없음" "목록에 있음" \
+                "src/fuse_passthrough.c  caf_listxattr (정책 이름을 거른다)"
+    else
+        qa_pass "마운트에서 정책이 안 보임: $relative_path"
+    fi
+}
+
 # ===========================================================================
 # 결과 보고
 # ===========================================================================

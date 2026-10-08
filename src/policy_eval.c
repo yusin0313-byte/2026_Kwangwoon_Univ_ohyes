@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "policy_eval.h"
+#include "room_match.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -245,21 +246,160 @@ static int schedule_condition_is_valid(const char *start_list, const char *end_l
     return start_token == NULL && end_token == NULL;
 }
 
+/*
+ * wifi 필드 첫 항목의 min<K> 토큰.
+ *   "min3" → 3 / min 토큰이 아님 → 0 / min 인데 형식이 틀림 → -1
+ * K 는 1 ~ WIFI_CONTEXT_NEEDED. 공유 메모리에 그 개수까지만 있어 그 이상은 채울 수 없다.
+ */
+static int parse_min_token(const char *token)
+{
+    if (token == NULL || strncmp(token, "min", 3) != 0) return 0;
+    const char *digits = token + 3;
+    if (*digits == '\0') return -1;
+    int k = 0;
+    for (const char *p = digits; *p; p++) {
+        if (!isdigit((unsigned char)*p)) return -1;
+        k = k * 10 + (*p - '0');
+        if (k > WIFI_CONTEXT_NEEDED) return -1;
+    }
+    return k >= 1 ? k : -1;
+}
+
+/*
+ * BSSID 첫 바이트의 로컬 관리 비트(0x02).
+ * 휴대폰 핫스팟·Wi-Fi Direct 프린터·공기청정기, 공유기의 게스트(가상) BSSID 가 대부분 이 비트를 켠다.
+ * K-of-N 에서는 이런 AP 를 세지 않는다 — 들고 다닐 수 있거나 같은 기기의 중복이기 때문이다.
+ * 형식이 이상한 값도 1 을 돌려 세지 않는다(세지 않는 쪽이 잠기는 쪽 = 안전 방향).
+ */
+static int bssid_is_locally_administered(const char *bssid)
+{
+    if (bssid == NULL || !isxdigit((unsigned char)bssid[0]) ||
+        !isxdigit((unsigned char)bssid[1])) {
+        return 1;
+    }
+    char byte_text[3] = { bssid[0], bssid[1], '\0' };
+    long first = strtol(byte_text, NULL, 16);
+    return (first & 0x02) != 0;
+}
+
+/* 같은 기기로 보는 키 — BSSID 앞 5바이트 "aa:bb:cc:dd:ee"(14자)가 대소문자 무시로 같으면 같은 AP */
+#define WIFI_DEVICE_KEY_LEN 14
+
+static int same_device_key(const char *left, const char *right)
+{
+    for (int i = 0; i < WIFI_DEVICE_KEY_LEN; i++) {
+        if (left[i] == '\0' || right[i] == '\0') return 0;
+        if (tolower((unsigned char)left[i]) != tolower((unsigned char)right[i])) return 0;
+    }
+    return 1;
+}
+
+/* 대소문자를 무시하고 CSV 에 값이 있는지 — K-of-N 경로 전용. 옛 OR 경로는 value_in_csv() 그대로 */
+static int value_in_csv_nocase(const char *csv, const char *value)
+{
+    if (csv == NULL || value == NULL || value[0] == '\0') return 0;
+    char list_buf[4096];
+    snprintf(list_buf, sizeof(list_buf), "%s", csv);
+    char *saveptr = NULL;
+    for (char *token = strtok_r(list_buf, ",", &saveptr);
+         token != NULL;
+         token = strtok_r(NULL, ",", &saveptr)) {
+        if (equals_ignore_case(trim_spaces(token), value)) return 1;
+    }
+    return 0;
+}
+
+/*
+ * wifi 필드 값(CSV)에서 K 를 읽는다.
+ *   토큰 없음 → 0 / "min3,aa:.." → 3
+ *   잘못됨 → -1 : min 형식 오류, min 토큰이 두 번째 이후에 있음, 토큰만 있고 BSSID 가 없음
+ * 잘못된 wifi 필드는 다른 잘못된 조건처럼 줄 전체를 무시한다(모드와 무관하게 ALLOW) —
+ * 호출자 context_condition_is_valid() 계열에서 먼저 거른다.
+ */
+static int wifi_min_k(const char *values)
+{
+    if (values == NULL) return 0;
+    char scan_buf[4096];
+    snprintf(scan_buf, sizeof(scan_buf), "%s", values);
+    int k = 0;
+    int index = 0;
+    char *saveptr = NULL;
+    for (char *token = strtok_r(scan_buf, ",", &saveptr);
+         token != NULL;
+         token = strtok_r(NULL, ",", &saveptr), index++) {
+        int token_k = parse_min_token(trim_spaces(token));
+        if (index == 0) {
+            if (token_k < 0) return -1;
+            k = token_k;
+        } else if (token_k != 0) {
+            return -1;   /* min 토큰은 첫 항목에만 올 수 있다 */
+        }
+    }
+    if (k > 0 && index < 2) return -1;   /* 토큰만 있고 BSSID 가 없다 */
+    return k;
+}
+
+static int wifi_condition_is_valid(char *list)
+{
+    const char *values = NULL;
+    if (!parse_context_condition(list, &values)) return 0;
+    return wifi_min_k(values) >= 0;
+}
+
+/*
+ * wifi 필드 판정.
+ *   토큰 없음  "aa:..,bb:.."       → 스캔 목록에 하나라도 있으면 참 (옛 OR, 그대로)
+ *   토큰 있음  "min3,aa:..,bb:.."  → K-of-N
+ *       1. 등록 BSSID 중 로컬 관리 MAC 은 세지 않는다
+ *       2. 스캔 목록(세기 상위 WIFI_CONTEXT_NEEDED 개, 연결 AP 는 원래 안 봄)에 보이는 것만
+ *       3. 앞 5바이트가 같은 BSSID 는 한 대로 센다(같은 AP 의 SSID 별 BSSID)
+ *       4. 센 대수 >= K 면 참
+ * 같은 규칙이 api_server.py·external_app.py·frontend wifiCondition.js 에 있다 — 바꾸면 넷 다 맞춘다.
+ */
 static int wifi_matches(const char *list, const Context *context)
 {
     const char *values = NULL;
     if (!parse_context_condition(list, &values)) return 0;
     if (values == NULL) return 1;
     if (!context) return 0;
-    int matched = 0;
-    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
-        if (context->Wifis[i].signal == 0) break;
-        if (value_in_csv(values, context->Wifis[i].bssid)) {
-            matched = 1;
-            break;
+
+    int k = wifi_min_k(values);
+    if (k < 0) return 0;
+    const char *registered = values;   /* K-of-N 에서 쓸 등록 목록(min 토큰 뒤) */
+
+    if (k == 0) {
+        /* 옛 OR 판정 — 스캔 목록에 등록 BSSID 가 하나라도 있으면 참 */
+        for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
+            if (context->Wifis[i].signal == 0) break;
+            if (value_in_csv(values, context->Wifis[i].bssid)) return 1;
         }
+        return 0;
     }
-    return matched;
+
+    /* 등록 목록은 min 토큰 뒤부터다 (wifi_min_k 가 BSSID 가 있음을 이미 확인) */
+    const char *comma = strchr(registered, ',');
+    if (comma == NULL) return 0;
+    registered = comma + 1;
+
+    /* 스캔 목록을 돌며 "등록돼 있고 로컬 관리 MAC 이 아닌" AP 를 기기 키 단위로 센다 */
+    const char *seen_keys[WIFI_CONTEXT_NEEDED];
+    int seen = 0;
+    for (int i = 0; i < WIFI_CONTEXT_NEEDED; i++) {
+        const char *bssid = context->Wifis[i].bssid;
+        if (context->Wifis[i].signal == 0) break;
+        if (bssid_is_locally_administered(bssid)) continue;
+        if (!value_in_csv_nocase(registered, bssid)) continue;
+
+        int duplicate = 0;
+        for (int j = 0; j < seen; j++) {
+            if (same_device_key(seen_keys[j], bssid)) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (!duplicate) seen_keys[seen++] = bssid;
+    }
+    return seen >= k;
 }
 
 static int bt_matches(const char *list, const Context *context)
@@ -297,29 +437,77 @@ static int process_matches(const char *list, const Context *context)
     return matched;
 }
 
-static int network_matches(const char *list, const Context *context)
+/*
+ * network 토큰 하나가 지금 문맥에 있는가.
+ * 토큰은 "gw:<mac>" / "subnet:<cidr>" / "vpn:on|off" / "connected_wifi:<bssid>" / "connected_bt:<mac>"
+ * 이고, 문맥에서 같은 모양의 문자열을 만들어 완전 일치로 비교한다(예전 규칙 그대로).
+ */
+/*
+ * 방 조건 판정 — 데몬이 등록한 함수(3상태)가 있으면 그것, 없으면 상태 없는 기본 판정.
+ * 기본 판정: 지금 스캔 한 번과 지문의 거리가 T_in 이하면 안. 사이 구간은 "밖" 으로 본다(직전 상태가 없다).
+ */
+static policy_room_judge_fn room_judge = NULL;
+
+void policy_set_room_judge(policy_room_judge_fn judge)
+{
+    room_judge = judge;
+}
+
+static int room_token_inside(const char *token, const Context *context)
+{
+    if (room_judge != NULL) return room_judge(token, context);
+
+    RoomFingerprint fp;
+    if (!room_parse_token(token, &fp)) return 0;
+    RoomScan now;
+    room_scan_from_context(context, &now);
+    return room_next_inside(0, room_distance(&fp, &now), &fp);
+}
+
+/* network 필드의 room: 토큰 형식 검사 — 틀리면 그 줄은 잘못된 조건(모드와 무관하게 무시) */
+static int network_condition_is_valid(char *list)
 {
     const char *values = NULL;
     if (!parse_context_condition(list, &values)) return 0;
     if (values == NULL) return 1;
-    if (!context) return 0;
+
+    char buf[4096];
+    snprintf(buf, sizeof(buf), "%s", values);
+    char *saveptr = NULL;
+    for (char *token = strtok_r(buf, ",", &saveptr);
+         token != NULL;
+         token = strtok_r(NULL, ",", &saveptr)) {
+        token = trim_spaces(token);
+        if (strncmp(token, ROOM_TOKEN_PREFIX, strlen(ROOM_TOKEN_PREFIX)) == 0) {
+            RoomFingerprint fp;
+            if (!room_parse_token(token, &fp)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int network_token_present(const char *token, const Context *context)
+{
+    /* room:<이름>~<범위>~<지문> — 지금 그 방 안인가 */
+    if (strncmp(token, ROOM_TOKEN_PREFIX, strlen(ROOM_TOKEN_PREFIX)) == 0) {
+        return room_token_inside(token, context);
+    }
 
     char value[256];
-    int matched = 0;
     if (context->GW.gw_mac[0] != '\0') {
         snprintf(value, sizeof(value), "gw:%s", context->GW.gw_mac);
-        if (value_in_csv(values, value)) matched = 1;
+        if (strcmp(token, value) == 0) return 1;
     }
     if (context->GW.subnet[0] != '\0') {
         snprintf(value, sizeof(value), "subnet:%s", context->GW.subnet);
-        if (value_in_csv(values, value)) matched = 1;
+        if (strcmp(token, value) == 0) return 1;
     }
     snprintf(value, sizeof(value), "vpn:%s", context->GW.tun0 ? "on" : "off");
-    if (value_in_csv(values, value)) matched = 1;
+    if (strcmp(token, value) == 0) return 1;
     if (context->connected_Wifi.bssid[0] != '\0') {
         snprintf(value, sizeof(value), "connected_wifi:%s",
                  context->connected_Wifi.bssid);
-        if (value_in_csv(values, value)) matched = 1;
+        if (strcmp(token, value) == 0) return 1;
     }
     /* 연결된 BT 는 주변 스캔(bt 필드)과 따로 본다. rssi 가 아니라 MAC 이 비었는지로
        목록의 끝을 판단한다 — 연결된 기기는 rssi 가 0 으로 올라올 수 있다. */
@@ -327,9 +515,69 @@ static int network_matches(const char *list, const Context *context)
         if (context->connected_bt[i].mac[0] == '\0') break;
         snprintf(value, sizeof(value), "connected_bt:%s",
                  context->connected_bt[i].mac);
-        if (value_in_csv(values, value)) matched = 1;
+        if (strcmp(token, value) == 0) return 1;
     }
-    return matched;
+    return 0;
+}
+
+/*
+ * network 필드 판정 — 종류(접두어)가 **다르면 AND, 같으면 OR**.
+ *   "gw:aa,vpn:on"   → 그 게이트웨이 이고 VPN 켜짐
+ *   "gw:aa,gw:bb"    → 두 게이트웨이 중 하나
+ * (2026-09-30 변경 — 전에는 전부 OR 라 "gw:aa,vpn:on" 이 "둘 중 하나" 였다.
+ *  같은 규칙이 api_server.py·external_app.py 에 있다 — 바꾸면 셋 다 맞춘다)
+ * 종류는 첫 ':' 앞까지. 접두어가 없는 값은 값 전체가 한 종류라, 문맥에 없으면 그 종류가 불일치가 된다.
+ */
+#define NETWORK_KIND_MAX 16
+#define NETWORK_KIND_LEN 32
+
+static int network_matches(const char *list, const Context *context)
+{
+    const char *values = NULL;
+    if (!parse_context_condition(list, &values)) return 0;
+    if (values == NULL) return 1;
+    if (!context) return 0;
+
+    char kinds[NETWORK_KIND_MAX][NETWORK_KIND_LEN];
+    int kind_matched[NETWORK_KIND_MAX] = {0};
+    int kind_count = 0;
+
+    char list_buf[4096];
+    snprintf(list_buf, sizeof(list_buf), "%s", values);
+    char *saveptr = NULL;
+    for (char *token = strtok_r(list_buf, ",", &saveptr);
+         token != NULL;
+         token = strtok_r(NULL, ",", &saveptr)) {
+        token = trim_spaces(token);
+
+        /* 종류 = 첫 ':' 앞까지 (없으면 전체) */
+        char kind[NETWORK_KIND_LEN];
+        const char *colon = strchr(token, ':');
+        size_t kind_len = colon ? (size_t)(colon - token) : strlen(token);
+        if (kind_len >= sizeof(kind)) kind_len = sizeof(kind) - 1;
+        memcpy(kind, token, kind_len);
+        kind[kind_len] = '\0';
+
+        int index = -1;
+        for (int k = 0; k < kind_count; k++) {
+            if (strcmp(kinds[k], kind) == 0) {
+                index = k;
+                break;
+            }
+        }
+        if (index < 0) {
+            if (kind_count >= NETWORK_KIND_MAX) return 0;   /* 종류가 너무 많다 — 불일치(안전 쪽) */
+            index = kind_count++;
+            snprintf(kinds[index], sizeof(kinds[index]), "%s", kind);
+        }
+        if (network_token_present(token, context)) kind_matched[index] = 1;
+    }
+
+    /* 모든 종류가 하나 이상 맞아야 참 */
+    for (int k = 0; k < kind_count; k++) {
+        if (!kind_matched[k]) return 0;
+    }
+    return kind_count > 0;
 }
 
 static int device_matches(const char *list, const Context *context)
@@ -485,6 +733,11 @@ static int policy_context_timeout(
                 if (timestamp_expired(now, context->connected_bt_updated_at,
                                       BT_TIMEOUT_SEC))
                     return 1;
+            } else if (strncmp(token, ROOM_TOKEN_PREFIX, strlen(ROOM_TOKEN_PREFIX)) == 0) {
+                /* 방 판정은 주변 WiFi 스캔으로 한다 — WiFi 감지기가 멎으면 같이 낡는다 */
+                if (timestamp_expired(now, context->wifi_updated_at,
+                                      WIFI_TIMEOUT_SEC))
+                    return 1;
             }
         }
     }
@@ -558,8 +811,8 @@ int policy_eval_line_at(const char *policy_line, int current_hour,
         action = fourth;
     }
 
-    if (!action || !context_condition_is_valid(wifi) || !context_condition_is_valid(bt) ||
-        !context_condition_is_valid(process) || !context_condition_is_valid(network) ||
+    if (!action || !wifi_condition_is_valid(wifi) || !context_condition_is_valid(bt) ||
+        !context_condition_is_valid(process) || !network_condition_is_valid(network) ||
         !context_condition_is_valid(device)) {
         return POLICY_ALLOW;
     }

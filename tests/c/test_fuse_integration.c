@@ -18,19 +18,20 @@
 #include <unistd.h>
 
 #include <semaphore.h>
+#include <time.h>
 
 /* E23 용 — 문맥 스냅샷이 몇 번 떴는지 센다.
- * `sem_wait` 을 쓰는 곳은 `shm_snapshot()` 하나뿐이므로(`fuse_passthrough.c:287`)
+ * `sem_timedwait` 을 쓰는 곳은 `shm_snapshot()` 하나뿐이므로(`fuse_passthrough.c:337`)
  * 호출 횟수가 곧 스냅샷 횟수다. 테스트에서만 갈아끼운다. */
 static int snapshot_count = 0;
 
-static int test_sem_wait(sem_t *sema)
+static int test_sem_timedwait(sem_t *sema, const struct timespec *deadline)
 {
     snapshot_count++;
-    return sem_wait(sema);
+    return sem_timedwait(sema, deadline);
 }
 
-#define sem_wait test_sem_wait
+#define sem_timedwait test_sem_timedwait
 
 /* Include the daemon implementation so its internal policy resolver and FUSE
  * callbacks can be exercised without mounting a filesystem. */
@@ -359,6 +360,7 @@ static void cleanup(void)
         "/rank_order.txt",
         "/rank_reverse.txt",
         "/three_lines.txt",
+        "/xattr_hidden.txt",
     };
     const char *directories[] = {
         "/deny_parent",
@@ -384,6 +386,99 @@ static void cleanup(void)
     assert(rmdir(test_root) == 0);
 }
 
+/* 정책 속성은 마운트에서 읽을 수도, 목록에서 볼 수도 없다. 다른 속성은 그대로 보인다 */
+static void test_policy_xattr_is_hidden_from_mount(void)
+{
+    make_file("/xattr_hidden.txt");
+    set_policy("/xattr_hidden.txt", "r|X|X|aa:bb:cc:dd:ee:ff|X|X|X|X|deny");
+
+    char fullpath[PATH_MAX];
+    physical_path(fullpath, "/xattr_hidden.txt");
+    assert(lsetxattr(fullpath, "user.other", "v", 1, 0) == 0);
+
+    /* 읽기: 크기 조회든 값 읽기든 "없음" */
+    char value[256];
+    assert(caf_getxattr("/xattr_hidden.txt", POLICY_XATTR_NAME, NULL, 0) == -ENODATA);
+    assert(caf_getxattr("/xattr_hidden.txt", POLICY_XATTR_NAME, value, sizeof(value)) == -ENODATA);
+    assert(caf_getxattr("/xattr_hidden.txt", "user.other", value, sizeof(value)) == 1);
+
+    /* 목록: 크기 조회와 실제 목록 길이가 같고, 정책 이름이 없고, 다른 이름은 있다 */
+    int needed = caf_listxattr("/xattr_hidden.txt", NULL, 0);
+    assert(needed > 0);
+    char names[1024];
+    int got = caf_listxattr("/xattr_hidden.txt", names, sizeof(names));
+    assert(got == needed);
+    bool saw_other = false;
+    for (int offset = 0; offset < got; offset += (int)strlen(names + offset) + 1) {
+        assert(strcmp(names + offset, POLICY_XATTR_NAME) != 0);
+        if (strcmp(names + offset, "user.other") == 0) saw_other = true;
+    }
+    assert(saw_other);
+
+    /* 버퍼가 모자라면 ERANGE */
+    assert(caf_listxattr("/xattr_hidden.txt", names, 3) == -ERANGE);
+
+    /* 숨긴 것이지 지운 것이 아니다 — 판정이 읽는 백킹에는 정책이 그대로 있다 */
+    assert(lgetxattr(fullpath, POLICY_XATTR_NAME, value, sizeof(value)) > 0);
+}
+
+/* 데몬의 방 판정 — 최근 3회 중앙값 + 지문별 직전 상태(3상태).
+   지문 AP1 -50, AP2 -60, AP3 -70, 보통(10/14).
+     안   (-50,-60,-70) 거리 0
+     애매 (-68,-78,-70) 거리 (18+18+0)/3 = 12   → 직전 유지
+     밖   (-75,-80,-80) 거리 (25+20+10)/3 ≈ 18.3 */
+static void set_room_scan(Context *context, time_t stamp, int s1, int s2, int s3)
+{
+    memset(context->Wifis, 0, sizeof(context->Wifis));
+    const char *bssids[] = { "00:11:22:33:44:01", "00:11:22:33:44:02", "00:11:22:33:44:03" };
+    const int signals[] = { s1, s2, s3 };
+    for (int i = 0; i < 3; i++) {
+        snprintf(context->Wifis[i].bssid, sizeof(context->Wifis[i].bssid), "%s", bssids[i]);
+        context->Wifis[i].signal = signals[i];
+    }
+    context->wifi_updated_at = stamp;       /* 새 스캔 표시 — 데몬이 이력에 하나 넣는다 */
+}
+
+static void test_room_judge_keeps_state_in_between(void)
+{
+    const char *token = "room:통합~보통~001122334401=-50;001122334402=-60;001122334403=-70";
+    Context context;
+    memset(&context, 0, sizeof(context));
+
+    /* 처음 보는 지문은 "밖" 에서 시작 — 첫 스캔이 거리 0 이라 바로 안 */
+    set_room_scan(&context, 1001, -50, -60, -70);
+    assert(daemon_room_judge(token, &context) == 1);
+    /* 같은 스캔으로 여러 번 불러도 같다(이력에 중복으로 안 쌓인다) */
+    assert(daemon_room_judge(token, &context) == 1);
+
+    /* 애매 3회 — 중앙값이 12 가 되어도 사이 구간이라 "안" 유지 */
+    for (time_t t = 1002; t <= 1004; t++) {
+        set_room_scan(&context, t, -68, -78, -70);
+        assert(daemon_room_judge(token, &context) == 1);
+    }
+
+    /* 밖 1회 — 중앙값(밖, 애매, 애매)은 애매라 아직 안. 2회째에 중앙값이 밖 → 밖 */
+    set_room_scan(&context, 1005, -75, -80, -80);
+    assert(daemon_room_judge(token, &context) == 1);
+    set_room_scan(&context, 1006, -75, -80, -80);
+    assert(daemon_room_judge(token, &context) == 0);
+
+    /* 다시 애매 3회 — 이번엔 직전이 "밖" 이라 밖 유지 */
+    for (time_t t = 1007; t <= 1009; t++) {
+        set_room_scan(&context, t, -68, -78, -70);
+        assert(daemon_room_judge(token, &context) == 0);
+    }
+
+    /* 안 2회 — 중앙값이 안쪽(거리 0)으로 → 안 */
+    set_room_scan(&context, 1010, -50, -60, -70);
+    daemon_room_judge(token, &context);
+    set_room_scan(&context, 1011, -50, -60, -70);
+    assert(daemon_room_judge(token, &context) == 1);
+
+    /* 잘못된 토큰은 밖 */
+    assert(daemon_room_judge("room:통합~크게~001122334401=-50", &context) == 0);
+}
+
 int main(void)
 {
     char root_template[] = "/tmp/caafs_fuse_test_XXXXXX";
@@ -405,6 +500,8 @@ int main(void)
     test_deny_hide_wins_regardless_of_order();
     test_context_snapshot_is_atomic();
     test_context_snapshot_is_taken_once_per_node();
+    test_policy_xattr_is_hidden_from_mount();
+    test_room_judge_keeps_state_in_between();
 
     cleanup();
     puts("PASS: FUSE inheritance and callback tests");

@@ -34,6 +34,7 @@
 #include "caafs_socket.h"
 #include "caafs_struct.h"
 #include "policy_eval.h"
+#include "room_match.h"
 
 /*=========================== 기타 함수 =================================*/
 
@@ -235,6 +236,14 @@ static int ctx_watch_started = 0;
 static int refresh_fd = -1;
 static struct sockaddr_un refresh_addr;
 
+/* 공유 메모리 객체를 데몬과 같은 계정이 만들었는가.
+   수집기와 데몬은 같은 계정으로 띄운다(test.sh). 소유자가 다르면 다른 계정이
+   이름을 먼저 차지해 둔 것이므로 그 문맥을 믿지 않는다. */
+static int shm_owner_ok(const struct stat *shm_stat)
+{
+    return shm_stat->st_uid == getuid();
+}
+
 static void shm_attach(void)
 {
     int fd_shm = shm_open(SHM_NAME, O_RDONLY, 0600);
@@ -258,6 +267,18 @@ static void shm_attach(void)
         write_log("[ERROR] shm fstat failed errno=%d msg=%s",
                   errno,
                   strerror(errno));
+
+        close(fd_shm);
+        shm_context = NULL;
+        shm_sema = NULL;
+        return;
+    }
+
+    /* 다른 계정이 만든 객체면 매핑하지 않는다 — 크기 불일치와 같은 처리(정책 걸린 파일은 거부) */
+    if (!shm_owner_ok(&shm_stat)) {
+        write_log("[ERROR] shm owner mismatch: uid %u != %u (created by another account)",
+                  (unsigned)shm_stat.st_uid,
+                  (unsigned)getuid());
 
         close(fd_shm);
         shm_context = NULL;
@@ -305,17 +326,51 @@ static void shm_attach(void)
     close(fd_shm);
 }
 
+/* 세마포어를 이 시간 안에 못 얻으면 스냅샷을 포기한다.
+   쥔 채 죽은 프로세스가 있으면 무한 대기로 마운트 전체가 멈추기 때문이다.
+   ctx_watch 폴링 주기(0.2초)와 같은 눈금이다. */
+#define SHM_SEMA_TIMEOUT_MS 200
+
 /* 공유 메모리의 문맥을 세마포어 안에서 복사한다.
    out_context: 복사받을 버퍼
-   반환: 0 성공, -1 실패(미연결·세마포어 오류) */
+   반환: 0 성공, -1 실패(미연결·세마포어 오류·대기 시간 초과) */
 static int shm_snapshot(Context *out_context)
 {
+    /* 타임아웃이 계속되는 동안 로그를 한 번만 남기기 위한 표시.
+       여러 FUSE 스레드가 동시에 건드려도 로그가 한두 줄 더 찍힐 뿐이다. */
+    static volatile int sema_timed_out = 0;
+
     if (out_context == NULL || shm_context == NULL || shm_sema == NULL) {
         return -1;
     }
 
-    if (sem_wait(shm_sema) == -1) {
+    /* sem_timedwait 는 절대 시각을 받는다 — "지금 + 200ms" 를 만든다 */
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_REALTIME, &deadline) == -1) {
         return -1;
+    }
+    deadline.tv_nsec += (long)SHM_SEMA_TIMEOUT_MS * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {          /* 나노초 자리올림 */
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
+    while (sem_timedwait(shm_sema, &deadline) == -1) {
+        if (errno == EINTR) {
+            continue;                               /* 시그널에 깨어난 것은 다시 기다린다 */
+        }
+        if (errno == ETIMEDOUT && !sema_timed_out) {
+            sema_timed_out = 1;
+            write_log("[SHM] semaphore wait timed out (%d ms) - "
+                      "a process may be holding it or died holding it",
+                      SHM_SEMA_TIMEOUT_MS);
+        }
+        return -1;                                  /* 호출부는 문맥 없음(NULL)으로 처리한다 */
+    }
+
+    if (sema_timed_out) {
+        sema_timed_out = 0;
+        write_log("[SHM] semaphore wait recovered");
     }
 
     memcpy(out_context, shm_context, sizeof(Context));
@@ -329,6 +384,107 @@ static int shm_snapshot(Context *out_context)
 
 /* 문맥이 바뀔 때마다 ctx_watch() 가 1 올린다. read 판정 캐시의 유효성 판단용. */
 static volatile unsigned long ctx_generation = 0;
+
+/*=========================== 방 조건(room:) =================================*/
+/*
+ * 방 판정에 필요한 "상태" 를 데몬이 들고 있다 — 계산 자체는 room_match.c 의 순수 함수.
+ *   ① 최근 WiFi 스캔 3회 (wifi_updated_at 이 바뀔 때마다 하나씩) → AP 별 중앙값
+ *   ② 지문(정책 토큰)별 직전 안/밖 — 거리가 T_in~T_out 사이면 이 값을 유지한다
+ * ctx_watch 스레드와 FUSE 요청 스레드가 같이 쓰므로 뮤텍스로 감싼다.
+ * 데몬이 새로 뜨면 둘 다 비어 있다 — 처음 보는 지문은 "밖" 에서 시작한다(fail-close).
+ */
+#define ROOM_STATE_SLOTS 32
+
+typedef struct {
+    unsigned long long key;      /* 정책 토큰 문자열의 해시. 0 = 빈 칸 */
+    int inside;
+    time_t last_used;            /* 칸이 모자라면 가장 오래 안 쓴 것을 비운다 */
+} RoomStateSlot;
+
+static pthread_mutex_t room_lock = PTHREAD_MUTEX_INITIALIZER;
+static RoomScan room_history[ROOM_HISTORY];   /* [0] 이 가장 최근 */
+static int room_history_count = 0;
+static time_t room_history_stamp = 0;         /* 마지막으로 넣은 스캔의 wifi_updated_at */
+static RoomStateSlot room_states[ROOM_STATE_SLOTS];
+
+/* FNV-1a 64비트 — 지문 토큰을 칸 키로 쓴다(같은 지문 = 같은 상태) */
+static unsigned long long room_token_key(const char *token)
+{
+    unsigned long long hash = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)token; *p; p++) {
+        hash ^= *p;
+        hash *= 1099511628211ULL;
+    }
+    return hash ? hash : 1;      /* 0 은 빈 칸 표시라 피한다 */
+}
+
+/* 새 스캔이면 이력에 넣는다. room_lock 을 쥔 채 부른다 */
+static void room_history_observe_locked(const Context *context)
+{
+    if (context == NULL || context->wifi_updated_at == 0 ||
+        context->wifi_updated_at == room_history_stamp) {
+        return;
+    }
+    memmove(&room_history[1], &room_history[0], sizeof(RoomScan) * (ROOM_HISTORY - 1));
+    room_scan_from_context(context, &room_history[0]);
+    if (room_history_count < ROOM_HISTORY) room_history_count++;
+    room_history_stamp = context->wifi_updated_at;
+}
+
+/* ctx_watch 가 0.2초마다 부른다 — 파일 접근이 없을 때도 스캔이 빠짐없이 쌓이게 */
+static void room_history_observe(const Context *context)
+{
+    pthread_mutex_lock(&room_lock);
+    room_history_observe_locked(context);
+    pthread_mutex_unlock(&room_lock);
+}
+
+/* policy_eval 에 등록하는 3상태 방 판정. 1 = 안 */
+static int daemon_room_judge(const char *token, const Context *context)
+{
+    RoomFingerprint fp;
+    if (!room_parse_token(token, &fp)) return 0;
+
+    pthread_mutex_lock(&room_lock);
+    room_history_observe_locked(context);   /* ctx_watch 보다 먼저 판정이 올 수도 있다 */
+
+    RoomScan now;
+    room_scan_median(room_history, room_history_count, &now);
+    double distance = room_distance(&fp, &now);
+
+    /* 이 지문의 칸 찾기 — 없으면 빈 칸(또는 가장 오래 안 쓴 칸)을 "밖" 으로 시작 */
+    unsigned long long key = room_token_key(token);
+    RoomStateSlot *slot = NULL;
+    RoomStateSlot *oldest = &room_states[0];
+    for (int i = 0; i < ROOM_STATE_SLOTS; i++) {
+        if (room_states[i].key == key) {
+            slot = &room_states[i];
+            break;
+        }
+        if (room_states[i].key == 0 ||
+            (oldest->key != 0 && room_states[i].last_used < oldest->last_used)) {
+            oldest = &room_states[i];
+        }
+    }
+    if (slot == NULL) {
+        slot = oldest;
+        slot->key = key;
+        slot->inside = 0;
+    }
+
+    int was_inside = slot->inside;
+    slot->inside = room_next_inside(slot->inside, distance, &fp);
+    slot->last_used = time(NULL);
+    int inside = slot->inside;
+    pthread_mutex_unlock(&room_lock);
+
+    if (inside != was_inside) {
+        /* 왜 열렸는지·잠겼는지 추적용. 지문(BSSID)은 남기지 않는다 */
+        write_log("[ROOM] %s %s distance=%.1f (in<=%.0f out>=%.0f)",
+                  fp.name, inside ? "IN" : "OUT", distance, fp.t_in, fp.t_out);
+    }
+    return inside;
+}
 
 static int notify_external(const char *opcode, const char *path)
 {
@@ -389,6 +545,11 @@ static void *ctx_watch(void *arg)
         time_t now = time(NULL);
 
         int snapshot_ok = (shm_snapshot(&current) == 0);
+
+        /* 방 판정용 스캔 이력 — 새 WiFi 스캔이 오면 쌓는다 */
+        if (snapshot_ok) {
+            room_history_observe(&current);
+        }
 
         /* 스냅샷이 실패하면 current 는 안 채워져 있다 — 값 비교와 prev 갱신을 건너뛰고,
            전 축 낡음으로 보아 캐시만 무효화한다. 다음 read 가 정책을 다시 평가하면
@@ -958,6 +1119,9 @@ static void *caf_init(struct fuse_conn_info *conn,
     }
 
     shm_attach();
+
+    /* 방 조건은 3상태(직전 유지)가 필요해 상태를 가진 데몬의 판정 함수를 쓴다 */
+    policy_set_room_judge(daemon_room_judge);
 
     int thread_result = pthread_create(&ctx_watch_tid,
                                        NULL,
@@ -1823,13 +1987,25 @@ static int caf_getxattr(const char *path,
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    ssize_t result = lgetxattr(fullpath,
-                               name,
-                               value,
-                               size);
+    ssize_t result;
 
-    if (result == -1) {
-        result = -errno;
+    /*
+     * 정책 속성은 마운트에서 "없는 것" 으로 보인다(ext4 의 trusted.* 처럼 일반 사용자에게 숨김).
+     * 정책 조건(BSSID·MAC·방 지문 등)은 "이 사람이 어디 있어야 열리나" 를 드러내는 위치 정보다.
+     * 쓰기(setxattr/removexattr)는 전부터 막혀 있고, 이제 읽기도 막는다.
+     * 데몬·api_server·external_app 은 백킹을 직접 읽으므로 영향이 없다.
+     */
+    if (strcmp(name, POLICY_XATTR_NAME) == 0) {
+        result = -ENODATA;
+    } else {
+        result = lgetxattr(fullpath,
+                           name,
+                           value,
+                           size);
+
+        if (result == -1) {
+            result = -errno;
+        }
     }
 
     write_log("op=getxattr path=%s name=%s size=%zu result=%zd",
@@ -1848,12 +2024,49 @@ static int caf_listxattr(const char *path,
     char fullpath[PATH_MAX];
     make_fullpath(fullpath, path);
 
-    ssize_t result = llistxattr(fullpath,
-                                list,
-                                size);
+    /*
+     * 목록에서도 정책 속성 이름을 뺀다(caf_getxattr 과 같은 이유).
+     * 걸러야 하므로 전체 목록을 먼저 받은 뒤 복사한다.
+     * size == 0 (크기 조회)에도 "걸러낸 뒤의 길이" 를 돌려줘야 호출자가 맞는 버퍼를 잡는다.
+     */
+    ssize_t result;
+    ssize_t full_len = llistxattr(fullpath, NULL, 0);
 
-    if (result == -1) {
+    if (full_len < 0) {
         result = -errno;
+    } else if (full_len == 0) {
+        result = 0;
+    } else {
+        char *names = malloc((size_t)full_len);
+        if (names == NULL) {
+            result = -ENOMEM;
+        } else {
+            full_len = llistxattr(fullpath, names, (size_t)full_len);
+            if (full_len < 0) {
+                result = -errno;   /* 그 사이 목록이 늘었으면 ERANGE — 호출자가 다시 묻는다 */
+            } else {
+                size_t out_len = 0;
+                int too_small = 0;
+                /* names 는 "이름\0이름\0..." 형태 */
+                for (ssize_t offset = 0; offset < full_len; ) {
+                    const char *name = names + offset;
+                    size_t name_len = strnlen(name, (size_t)(full_len - offset)) + 1;
+                    if (strcmp(name, POLICY_XATTR_NAME) != 0) {
+                        if (size != 0) {
+                            if (out_len + name_len > size) {
+                                too_small = 1;
+                                break;
+                            }
+                            memcpy(list + out_len, name, name_len);
+                        }
+                        out_len += name_len;
+                    }
+                    offset += (ssize_t)name_len;
+                }
+                result = too_small ? -ERANGE : (ssize_t)out_len;
+            }
+            free(names);
+        }
     }
 
     write_log("op=listxattr path=%s size=%zu result=%zd",
@@ -2053,6 +2266,7 @@ static const struct fuse_operations caf_oper = {
 
    세그먼트가 아예 없으면(수집기가 아직 안 뜸) 통과시킨다 — 기존 동작 그대로다.
    크기는 같고 필드 순서·타입만 다른 경우는 이 검사로 못 잡는다.
+   다른 계정이 만들었거나(소유자 불일치) 열 수 없는(EACCES 등) 경우도 거부한다 — 이름 선점 방지.
 
    반환: 0 = 시작해도 됨, -1 = 시작 거부 */
 static int shm_check_size_before_mount(void)
@@ -2060,7 +2274,24 @@ static int shm_check_size_before_mount(void)
     int fd_shm = shm_open(SHM_NAME, O_RDONLY, 0600);
 
     if (fd_shm < 0) {
-        return 0;
+        /* 없는 것(수집기가 아직 안 뜸)만 통과시킨다.
+           권한 없음(EACCES) 등은 다른 계정이 0600 으로 먼저 만든 경우라 원인을 알리고 거부한다. */
+        if (errno == ENOENT) {
+            return 0;
+        }
+
+        int open_errno = errno;
+
+        fprintf(stderr,
+                "[caafs_daemon] 공유 메모리 %s 를 열 수 없습니다: %s\n"
+                "  다른 계정이 먼저 만들었을 수 있습니다. 확인: ls -l /dev/shm%s\n",
+                SHM_NAME,
+                strerror(open_errno),
+                SHM_NAME);
+        write_log("[ERROR] shm_open failed errno=%d msg=%s — refusing to start",
+                  open_errno,
+                  strerror(open_errno));
+        return -1;
     }
 
     struct stat shm_stat;
@@ -2075,6 +2306,19 @@ static int shm_check_size_before_mount(void)
         write_log("[ERROR] shm fstat failed errno=%d msg=%s — refusing to start",
                   errno,
                   strerror(errno));
+        result = -1;
+    } else if (!shm_owner_ok(&shm_stat)) {
+        fprintf(stderr,
+                "[caafs_daemon] 공유 메모리 %s 의 소유자가 다릅니다: uid %u (데몬 uid %u)\n"
+                "  다른 계정이 만든 문맥을 믿을 수 없어 시작하지 않습니다.\n"
+                "  확인: ls -l /dev/shm%s\n",
+                SHM_NAME,
+                (unsigned)shm_stat.st_uid,
+                (unsigned)getuid(),
+                SHM_NAME);
+        write_log("[ERROR] shm owner mismatch: uid %u != %u — refusing to start",
+                  (unsigned)shm_stat.st_uid,
+                  (unsigned)getuid());
         result = -1;
     } else if ((size_t)shm_stat.st_size != sizeof(Context)) {
         fprintf(stderr,

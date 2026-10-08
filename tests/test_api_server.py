@@ -24,6 +24,10 @@ class _FakePosixIpcExistentialError(Exception):
     resolves to a real exception type instead of raising AttributeError itself."""
 
 
+class _FakePosixIpcBusyError(Exception):
+    """posix_ipc.BusyError 대역 — 세마포어 획득 시간 초과."""
+
+
 def load_api_server():
     # flask/flask_cors are real (installed via pip) so routes run through the
     # actual Flask dispatcher and test_client(). posix_ipc is POSIX-only and
@@ -31,9 +35,14 @@ def load_api_server():
     # into it (get_current_context) hits AttributeError, which the route
     # already treats as "shared memory unavailable", matching real behavior
     # when the C daemon isn't running.
+    # BusyError 도 넣어 둔다 — get_current_context() 의 `except posix_ipc.BusyError`
+    # 절이 평가될 때 스텁에 이름이 없으면 AttributeError 가 새로 난다.
     sys.modules.setdefault(
         "posix_ipc",
-        types.SimpleNamespace(ExistentialError=_FakePosixIpcExistentialError),
+        types.SimpleNamespace(
+            ExistentialError=_FakePosixIpcExistentialError,
+            BusyError=_FakePosixIpcBusyError,
+        ),
     )
     spec = importlib.util.spec_from_file_location("api_server", MODULE_PATH)
     module = importlib.util.module_from_spec(spec)
@@ -549,6 +558,214 @@ EMPTY_CONTEXT = {
 
 def _no_xattr(_path, _key):
     raise OSError(61, "No data available")
+
+
+class RoomApiTests(unittest.TestCase):
+    """방 등록 — 지문은 서버 안에만 있고 브라우저에는 이름·상태만 간다."""
+
+    AP1, AP2, AP3 = "00:11:22:33:44:01", "00:11:22:33:44:02", "00:11:22:33:44:03"
+    TOKEN = "room:연구실~보통~001122334401=-50;001122334402=-60;001122334403=-70"
+
+    def setUp(self):
+        api_server._room_scans.clear()
+        api_server._room_scan_stamp = None
+        api_server._room_captures.clear()
+        self.client = api_server.app.test_client()
+        # 테스트 중에는 공유 메모리를 읽는 스레드를 띄우지 않는다
+        patcher = mock.patch.object(api_server, "start_room_scan_thread")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _context(self, stamp, s1=-50, s2=-60, s3=-70):
+        return {"wifi": [{"bssid": self.AP1, "signal": s1}, {"bssid": self.AP2, "signal": s2},
+                         {"bssid": self.AP3, "signal": s3}],
+                "updated_at": {"wifi": stamp}}
+
+    def _fill(self, count):
+        for stamp in range(1, count + 1):
+            api_server.room_scan_observe(self._context(stamp))
+
+    def test_capture_ready_without_exposing_fingerprint(self):
+        self._fill(3)
+        with mock.patch.object(api_server, "get_current_context", return_value=self._context(3)):
+            response = self.client.post("/api/room-capture", json={"name": "연구실", "range": "보통"})
+        self.assertEqual(200, response.status_code)
+        body = response.get_json()
+        self.assertEqual("ready", body["status"])
+        self.assertEqual(3, body["ap_count"])
+        text = response.get_data(as_text=True).lower()
+        self.assertNotIn("001122334401", text)
+        self.assertNotIn("00:11:22:33:44:01", text)
+
+    def test_capture_pending_then_completes(self):
+        self._fill(1)
+        with mock.patch.object(api_server, "get_current_context", return_value=self._context(1)):
+            ref = self.client.post("/api/room-capture", json={"name": "연구실"}).get_json()["ref"]
+            self.assertEqual("pending", self.client.get(f"/api/room-capture/{ref}").get_json()["status"])
+        with mock.patch.object(api_server, "get_current_context", return_value=self._context(3)):
+            api_server.room_scan_observe(self._context(2))
+            self.assertEqual("ready", self.client.get(f"/api/room-capture/{ref}").get_json()["status"])
+
+    def test_capture_rejects_bad_name_and_range(self):
+        self.assertEqual(400, self.client.post("/api/room-capture", json={"name": "a:b"}).status_code)
+        self.assertEqual(400, self.client.post("/api/room-capture", json={"name": "a", "range": "크게"}).status_code)
+        self.assertEqual(404, self.client.get("/api/room-capture/nope").status_code)
+
+    def _save(self, root, network, blob=""):
+        target = Path(root) / "file.txt"
+        target.touch()
+        payload = {"target_file": str(target), "policy_root": root, "rule_id": "r1", "start": "X", "end": "X",
+                   "wifi": "X", "bt": "X", "network": network, "action": "deny", "mode": "mismatch"}
+        with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                mock.patch.object(api_server, "read_policy_blob", return_value=blob), \
+                mock.patch.object(api_server.os, "setxattr", create=True) as setxattr:
+            response = self.client.post("/api/policy", json=payload)
+        written = setxattr.call_args[0][2].decode() if setxattr.called else None
+        return response, written
+
+    def test_save_with_ref_writes_fingerprint_but_returns_name_only(self):
+        self._fill(3)
+        with mock.patch.object(api_server, "get_current_context", return_value=self._context(3)):
+            ref = self.client.post("/api/room-capture", json={"name": "연구실"}).get_json()["ref"]
+        with tempfile.TemporaryDirectory() as root:
+            response, written = self._save(root, f"room:연구실@{ref}")
+        self.assertEqual(200, response.status_code, response.get_json())
+        self.assertIn("room:연구실~보통~001122334401=-50", written)     # 저장본에는 지문
+        body = response.get_data(as_text=True)
+        self.assertNotIn("001122334401", body)                          # 응답에는 없다
+        self.assertEqual("room:연구실", response.get_json()["policy"]["network"])
+
+    def test_save_with_name_reuses_existing_fingerprint(self):
+        with tempfile.TemporaryDirectory() as root:
+            response, written = self._save(root, "room:연구실", blob=f"r0|X|X|X|X|X|{self.TOKEN}|X|deny|false")
+        self.assertEqual(200, response.status_code, response.get_json())
+        self.assertIn(self.TOKEN, written)
+
+    def test_save_rejects_unknown_room(self):
+        with tempfile.TemporaryDirectory() as root:
+            unknown_ref, _ = self._save(root, "room:연구실@nope")
+            unknown_name, _ = self._save(root, "room:없는방")
+            bad_token, _ = self._save(root, "room:a~크게~001122334401=-50")
+        for response in (unknown_ref, unknown_name, bad_token):
+            self.assertEqual(400, response.status_code)
+            self.assertEqual("invalid_room_condition", response.get_json()["error"])
+
+    def test_stored_room_token_must_be_complete(self):
+        self.assertIsNotNone(api_server.parse_policy_string(f"r|X|X|X|X|X|{self.TOKEN}|X|deny"))
+        self.assertIsNone(api_server.parse_policy_string("r|X|X|X|X|X|room:연구실|X|deny"))
+        self.assertIsNone(api_server.parse_policy_string("r|X|X|X|X|X|room:a~크게~001122334401=-50|X|deny"))
+
+    def test_strip_and_preview(self):
+        self.assertEqual("room:연구실,gw:aa", api_server.strip_room_fingerprints(f"{self.TOKEN},gw:aa"))
+        row = PriorityPreviewTests._policy("/f", "r", "deny", network=self.TOKEN)
+        api_server.annotate_priority_preview([row], self._context(1), 12, 0, 1)
+        self.assertTrue(row["preview_unavailable"])
+        self.assertFalse(row["context_match_now"])
+        stripped = api_server.strip_policy_for_response(row)
+        self.assertEqual("room:연구실", stripped["network"])
+        self.assertTrue(stripped["has_room"])
+
+
+class NetworkKindAndTests(unittest.TestCase):
+    """network 필드 — 종류가 다르면 AND, 같으면 OR (tests/c/test_fuse_policy.c test_network_kinds_are_anded 와 같은 표)."""
+
+    CONTEXT = {"gateway": {"gw_mac": "00:11:22:33:44:55", "subnet": "192.168.0.20/24", "tun0": 1}}
+
+    def _matches(self, network):
+        policy = PriorityPreviewTests._policy("/f", "n", "deny", network=network)
+        return api_server.policy_matches_now(policy, self.CONTEXT, 12, 0, 1)
+
+    def test_different_kinds_are_anded(self):
+        self.assertTrue(self._matches("gw:00:11:22:33:44:55,vpn:on"))
+        self.assertFalse(self._matches("gw:00:11:22:33:44:55,vpn:off"))
+        self.assertFalse(self._matches("gw:ff:ff:ff:ff:ff:ff,vpn:on"))
+        self.assertTrue(self._matches("gw:00:11:22:33:44:55,subnet:192.168.0.20/24,vpn:on"))
+
+    def test_same_kind_is_ored(self):
+        self.assertTrue(self._matches("gw:ff:ff:ff:ff:ff:ff,gw:00:11:22:33:44:55"))
+        self.assertTrue(self._matches("gw:ff:ff:ff:ff:ff:ff,gw:00:11:22:33:44:55,vpn:on"))
+        self.assertFalse(self._matches("gw:ff:ff:ff:ff:ff:ff,gw:ee:ee:ee:ee:ee:ee"))
+
+    def test_value_without_prefix_is_its_own_kind(self):
+        self.assertFalse(self._matches("office"))
+        self.assertFalse(self._matches("office,vpn:on"))
+
+
+class WifiKOfNTests(unittest.TestCase):
+    """wifi 필드 min<K> 토큰 — tests/c/test_fuse_policy.c 의 test_wifi_* 와 같은 표.
+
+    로컬 관리 비트(첫 바이트 & 0x02)가 꺼진 BSSID 를 쓴다. AA:BB:.. 는 0xAA 라 켜져 있다.
+    """
+
+    # 1e:.. 는 로컬 관리 MAC(이동형 기기), 58:86:94:00:00:a1/a2 는 같은 기기 A
+    SCAN = ["1e:39:29:21:55:d3", "58:86:94:00:00:a1", "58:86:94:00:00:a2",
+            "64:e5:99:30:77:fa", "88:36:6c:45:d3:d8", "00:08:9f:19:be:60"]
+
+    def _matches(self, wifi, scan=None, mode="match"):
+        policy = PriorityPreviewTests._policy("/f", "k", "deny", wifi=wifi, mode=mode)
+        context = {"wifi": [{"bssid": b} for b in (self.SCAN if scan is None else scan)]}
+        return api_server.policy_matches_now(policy, context, 12, 0, 1)
+
+    def test_k_of_n_counts_physical_aps(self):
+        self.assertTrue(self._matches("min3,58:86:94:00:00:a1,64:e5:99:30:77:fa,88:36:6c:45:d3:d8"))
+        # 같은 기기 A 의 BSSID 둘은 한 대
+        self.assertFalse(self._matches("min3,58:86:94:00:00:a1,58:86:94:00:00:a2,64:e5:99:30:77:fa"))
+        self.assertTrue(self._matches("min2,58:86:94:00:00:a1,58:86:94:00:00:a2,64:e5:99:30:77:fa"))
+        # 등록했지만 안 보이는 AP 는 세지 않는다
+        self.assertFalse(self._matches("min2,64:e5:99:30:77:fa,00:00:00:00:00:01"))
+        # 대소문자 무시
+        self.assertTrue(self._matches("min1,64:E5:99:30:77:FA"))
+
+    def test_locally_administered_is_not_counted(self):
+        self.assertFalse(self._matches("min2,1e:39:29:21:55:d3,64:e5:99:30:77:fa"))
+        self.assertFalse(self._matches("min1,1e:39:29:21:55:d3"))
+        # 토큰 없는 옛 OR 은 그대로 센다
+        self.assertTrue(self._matches("1e:39:29:21:55:d3"))
+
+    def test_without_token_keeps_legacy_or(self):
+        self.assertTrue(self._matches("00:00:00:00:00:01,64:e5:99:30:77:fa"))
+        self.assertFalse(self._matches("64:E5:99:30:77:FA"))
+
+    def test_malformed_min_token_never_matches(self):
+        for wifi in ("min0,64:e5:99:30:77:fa", "min17,64:e5:99:30:77:fa", "minX,64:e5:99:30:77:fa",
+                     "min,64:e5:99:30:77:fa", "64:e5:99:30:77:fa,min1", "min1"):
+            self.assertFalse(self._matches(wifi), wifi)
+            # 저장된 줄로 읽으면 잘못된 줄이다
+            self.assertIsNone(api_server.parse_policy_string(f"r|X|X|{wifi}|X|X|X|X|deny"), wifi)
+
+    def test_mismatch_mode(self):
+        field = "min3,58:86:94:00:00:a1,64:e5:99:30:77:fa,88:36:6c:45:d3:d8"
+        self.assertFalse(self._matches(field, mode="mismatch"))
+        without_c = [b for b in self.SCAN if b != "88:36:6c:45:d3:d8"]
+        self.assertTrue(self._matches(field, scan=without_c, mode="mismatch"))
+
+    def test_connected_ap_is_not_a_wifi_candidate(self):
+        # C 판정과 같다 — 연결 AP 는 network 의 connected_wifi: 로만 본다
+        policy = PriorityPreviewTests._policy("/f", "k", "deny", wifi="64:e5:99:30:77:fa")
+        context = {"wifi": [], "connected_wifi": {"bssid": "64:e5:99:30:77:fa"}}
+        self.assertFalse(api_server.policy_matches_now(policy, context, 12, 0, 1))
+
+    def test_save_rejects_k_above_physical_ap_count(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "file.txt"
+            target.touch()
+            client = api_server.app.test_client()
+            base = {"target_file": str(target), "policy_root": root, "rule_id": "r1",
+                    "start": "X", "end": "X", "bt": "X", "action": "deny"}
+            # 기기 A 두 BSSID + 로컬 관리 MAC → 물리 AP 1대. min2 는 거부
+            bad = client.post("/api/policy", json=dict(
+                base, wifi="min2,58:86:94:00:00:a1,58:86:94:00:00:a2,1e:39:29:21:55:d3"))
+            malformed = client.post("/api/policy", json=dict(base, wifi="min0,58:86:94:00:00:a1"))
+            with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
+                    mock.patch.object(api_server.os, "setxattr", create=True) as setxattr:
+                good = client.post("/api/policy", json=dict(
+                    base, wifi="min2,58:86:94:00:00:a1,64:e5:99:30:77:fa"))
+        self.assertEqual(400, bad.status_code)
+        self.assertEqual("invalid_policy_condition", bad.get_json()["error"])
+        self.assertEqual(400, malformed.status_code)
+        self.assertEqual(200, good.status_code)
+        written = setxattr.call_args[0][2].decode()
+        self.assertIn("|min2,58:86:94:00:00:a1,64:e5:99:30:77:fa|", written)
 
 
 class PolicyApiRouteTests(unittest.TestCase):

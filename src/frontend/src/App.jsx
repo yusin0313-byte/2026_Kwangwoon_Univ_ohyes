@@ -14,6 +14,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  MapPin,
   Network,
   Pencil,
   Plus,
@@ -42,6 +43,27 @@ import {
   POLICY_MODE_MATCH,
   POLICY_MODE_MISMATCH
 } from "./policyMode";
+import {
+  clampMinK,
+  defaultMinK,
+  formatWifiCondition,
+  hasNoMargin,
+  isLocallyAdministered,
+  normalizeWifiForSave,
+  physicalApCount,
+  serializeWifiCondition,
+  splitWifiCondition
+} from "./wifiCondition";
+import {
+  DEFAULT_ROOM_RANGE,
+  isValidRoomName,
+  joinNetworkRooms,
+  replaceRoomToken,
+  ROOM_RANGES,
+  roomTokenName,
+  roomTokenRef,
+  splitNetworkRooms
+} from "./roomCondition";
 
 const API_BASE_URL = "http://localhost:5000/api";
 const ACTIONS = ["deny", "read_only", "auto_run", "show"];
@@ -239,6 +261,8 @@ function App() {
     }
     const payload = {
       ...normalizedForm,
+      // wifi 는 min<K> 토큰을 붙여 저장한다 — 토큰 없는 옛 값도 여기서 K-of-N 으로 바뀐다
+      wifi: normalizeWifiForSave(normalizedForm.wifi),
       mode: normalizePolicyMode(policyForm.mode),
       target_file: targetFile,
       rule_id: ruleId,
@@ -363,6 +387,7 @@ function App() {
             onChange={setPolicyForm}
             onTargetSelect={selectPolicyTarget}
             onSubmit={submitPolicy}
+            requestJson={requestJson}
           />
         </section>
 
@@ -604,7 +629,7 @@ function ContextList({ icon: Icon, title, items, emptyText, renderItem, action, 
   );
 }
 
-function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onTargetSelect, onSubmit }) {
+function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, onToggleHiddenProcesses, onChange, onTargetSelect, onSubmit, requestJson }) {
   const [isFileBrowserOpen, setIsFileBrowserOpen] = useState(false);
   const [targetKind, setTargetKind] = useState("file");
   const wifiOptions = useMemo(() => context.wifi || [], [context.wifi]);
@@ -659,6 +684,18 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
   }, [context.visible_processes, context.hidden_processes, context.process, showHiddenProcesses]);
 
   const update = (field, value) => onChange((prev) => ({ ...prev, [field]: value }));
+
+  // network 칸은 room 토큰과 나머지를 나눠 보여 주고, 바뀌면 다시 합친다.
+  // 체크박스 목록에는 room 토큰이 후보로 없어서, 그대로 넘기면 선택이 안 보인 채 저장된다.
+  const networkParts = splitNetworkRooms(form.network);
+  const updateNetworkOthers = (value) => onChange((prev) => ({
+    ...prev,
+    network: joinNetworkRooms(splitNetworkRooms(value).others, splitNetworkRooms(prev.network).rooms)
+  }));
+  const updateNetworkRooms = (rooms) => onChange((prev) => ({
+    ...prev,
+    network: joinNetworkRooms(splitNetworkRooms(prev.network).others, rooms)
+  }));
 
   return (
     <section className="rounded-2xl border border-caafs-line bg-caafs-panel/95 p-5 shadow-2xl shadow-slate-950/30 sm:p-6">
@@ -747,16 +784,10 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
           endValue={form.end}
           onChange={(value) => update("weekdays", value)}
         />
-        <MultiContextSelector
-          label="Wi-Fi 문맥"
+        <WifiContextSelector
           value={form.wifi}
           onChange={(value) => update("wifi", value)}
-          emptyText="감지된 Wi-Fi가 없습니다."
-          options={wifiOptions.map((item, index) => ({
-            key: `${item.bssid}-${index}`,
-            value: item.bssid,
-            label: `${item.ssid || "Unknown SSID"} / ${item.bssid}`
-          }))}
+          scanned={wifiOptions}
         />
         <MultiContextSelector
           label="Bluetooth 문맥"
@@ -781,11 +812,17 @@ function PolicyForm({ context, form, policyRoot, loading, showHiddenProcesses, o
           }))}
         />
         <MultiContextSelector
-          label="Network 문맥"
-          value={form.network}
-          onChange={(value) => update("network", value)}
+          label="Network 문맥 (종류가 다르면 모두 만족)"
+          value={joinNetworkRooms(networkParts.others, [])}
+          onChange={updateNetworkOthers}
           emptyText="감지된 망 정보가 없습니다."
           options={networkOptions}
+        />
+        <RoomSelector
+          rooms={networkParts.rooms}
+          onChange={updateNetworkRooms}
+          roomRoot={form.target_file ? parentDirectory(form.target_file) : ""}
+          requestJson={requestJson}
         />
         <MultiContextSelector
           label="Device 문맥"
@@ -1172,7 +1209,7 @@ function PolicyTable({ policies, scanRootPolicy, scanPath, loading, onScanPathCh
                       <td className="px-4 py-3">{policy.start_t || policy.start || "-"}</td>
                       <td className="px-4 py-3">{policy.end_t || policy.end || "-"}</td>
                       <td className="px-4 py-3 whitespace-nowrap">{formatWeekdays(policy.weekdays)}</td>
-                      <td className="px-4 py-3">{formatContextCondition(policy.wifi)}</td>
+                      <td className="px-4 py-3">{formatWifiCondition(policy.wifi)}</td>
                       <td className="px-4 py-3">{formatContextCondition(policy.bt)}</td>
                       <td className="max-w-xs break-all px-4 py-3">{formatContextCondition(policy.process)}</td>
                       <td className="max-w-xs break-all px-4 py-3">{formatContextCondition(policy.network)}</td>
@@ -1273,6 +1310,18 @@ function PriorityStatusBadge({ policy }) {
     return (
       <span className="rounded-full bg-red-500/10 px-2 py-1 text-xs font-semibold text-red-200">
         ⚠ 파싱 실패
+      </span>
+    );
+  }
+
+  // 방 조건은 직전 안/밖 상태를 데몬만 알고 있어 여기서 판정하면 실제와 갈린다(서버가 preview_unavailable 로 알려 준다)
+  if (policy.preview_unavailable) {
+    return (
+      <span
+        className="rounded-full bg-slate-700/40 px-2 py-1 text-xs font-semibold text-slate-300"
+        title="방 조건은 FUSE 데몬이 판정합니다. 지금 적용 중인지는 화면에서 알 수 없습니다."
+      >
+        📍 미리보기 불가
       </span>
     );
   }
@@ -1571,18 +1620,257 @@ function MultiContextSelector({ label, value, onChange, options, emptyText }) {
         ) : (
           <div className="max-h-40 overflow-y-auto pt-1">
             {options.map((option) => (
-              <label key={option.key} className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
+              // option.disabled: 고를 수 없는 후보(흐리게 + 이유 note). 이미 선택된 값이면 해제만 된다
+              <label key={option.key} className={`flex items-start gap-2 rounded-md px-2 py-2 text-sm transition ${
+                option.disabled && !selectedSet.has(option.value)
+                  ? "cursor-not-allowed text-slate-500"
+                  : "cursor-pointer text-slate-200 hover:bg-slate-800/80"
+              }`}>
                 <input
                   type="checkbox"
                   checked={selectedSet.has(option.value)}
+                  disabled={option.disabled && !selectedSet.has(option.value)}
                   onChange={() => toggleValue(option.value)}
                   className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30"
                 />
-                <span className="min-w-0 break-all">{option.label}</span>
+                <span className="min-w-0 break-all">
+                  {option.label}
+                  {option.note && <span className="block text-xs text-slate-500">{option.note}</span>}
+                </span>
               </label>
             ))}
           </div>
         )}
+      </div>
+    </fieldset>
+  );
+}
+
+// Wi-Fi 조건 — BSSID 선택 + "물리 AP K 대 이상" 입력.
+// 저장값은 "min<K>,bssid,..." (wifiCondition.js). 로컬 관리 MAC 은 판정에서 빠지므로 고를 수 없다.
+function WifiContextSelector({ value, onChange, scanned }) {
+  const { k: storedK, bssids } = splitWifiCondition(value);
+  const n = physicalApCount(bssids);
+  // 토큰이 없으면(새 선택·옛 정책) 기본 K 를 쓴다
+  const k = storedK > 0 ? clampMinK(storedK, n) : defaultMinK(n);
+
+  // BSSID 선택이 바뀌면 K 를 다시 정한다.
+  // 사용자가 K 를 기본값에서 바꾼 적이 없으면 새 기본값을 따르고, 바꿨으면 범위 안으로만 자른다.
+  const changeBssids = (csv) => {
+    const next = splitWifiCondition(csv).bssids;
+    const nextN = physicalApCount(next);
+    const followsDefault = storedK === 0 || storedK === defaultMinK(n);
+    const nextK = followsDefault ? defaultMinK(nextN) : clampMinK(storedK, nextN);
+    onChange(serializeWifiCondition(next, nextK));
+  };
+
+  const changeK = (event) => {
+    onChange(serializeWifiCondition(bssids, clampMinK(Number(event.target.value), n)));
+  };
+
+  const options = scanned.map((item, index) => {
+    const mobile = isLocallyAdministered(item.bssid);
+    return {
+      key: `${item.bssid}-${index}`,
+      value: item.bssid,
+      label: `${item.ssid || "Unknown SSID"} / ${item.bssid}`,
+      disabled: mobile,
+      note: mobile ? "이동형·가상 AP 일 수 있어 판정에서 제외됩니다" : ""
+    };
+  });
+
+  return (
+    <div className="block">
+      <MultiContextSelector
+        label="Wi-Fi 문맥"
+        value={bssids.length ? bssids.join(",") : EMPTY_CONTEXT_VALUE}
+        onChange={changeBssids}
+        emptyText="감지된 Wi-Fi가 없습니다."
+        options={options}
+      />
+      {bssids.length > 0 && (
+        <label className="mt-2 flex items-center gap-2 text-xs text-slate-400">
+          선택한 AP {n}대 중
+          <input
+            type="number"
+            min={1}
+            max={Math.max(n, 1)}
+            value={k}
+            onChange={changeK}
+            className="w-14 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+          />
+          대 이상 보이면 조건 충족 (같은 공유기의 여러 BSSID 는 한 대로 셉니다)
+        </label>
+      )}
+      {bssids.length > 0 && hasNoMargin(k, n) && (
+        // 여유(n − K)가 0 이면 AP 하나만 흔들려도 판정이 바뀐다 (2026-09-30 측정)
+        <p className="mt-1 text-xs text-amber-300">
+          여유가 없어 AP 하나만 잠깐 안 잡혀도 판정이 바뀔 수 있습니다. 서로 다른 AP 를 4대 이상 고르는 것을 권장합니다.
+        </p>
+      )}
+    </div>
+  );
+}
+
+// 방 조건 — 저장된 방 고르기 + "지금 위치를 방으로" 등록.
+// 지문(BSSID·세기)은 서버 메모리와 정책 xattr 에만 있고, 여기에는 이름과 ref 만 온다.
+// 등록은 서버가 이미 모아 둔 최근 스캔으로 하므로 보통 바로 끝난다. 막 이동해 온 직후라
+// 지금과 비슷한 스캔이 3회 안 모였으면 pending 이고, 5초마다 다시 물어 자동으로 끝난다.
+const ROOM_POLL_MS = 5000;
+const ROOM_POLL_LIMIT = 24;   // 5초 × 24 = 2분 넘게 pending 이면 그만 묻는다
+
+function RoomSelector({ rooms, onChange, roomRoot, requestJson }) {
+  const [savedRooms, setSavedRooms] = useState([]);
+  const [name, setName] = useState("");
+  const [range, setRange] = useState(DEFAULT_ROOM_RANGE);
+  const [captures, setCaptures] = useState({});   // ref → 서버가 준 등록 상태 + polls(물어본 횟수)
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  // 대상이 바뀌면 그 폴더 범위에 저장된 방 이름을 다시 받는다(서버도 같은 범위에서 지문을 찾는다)
+  useEffect(() => {
+    if (!roomRoot) {
+      setSavedRooms([]);
+      return undefined;
+    }
+    let cancelled = false;
+    requestJson(`/rooms?path=${encodeURIComponent(roomRoot)}&_=${Date.now()}`)
+      .then((data) => { if (!cancelled) setSavedRooms(data.rooms || []); })
+      .catch(() => { if (!cancelled) setSavedRooms([]); });
+    return () => { cancelled = true; };
+  }, [roomRoot, requestJson]);
+
+  // pending 인 등록을 5초 뒤 다시 묻는다. 상태가 바뀌면 이 효과가 다시 돌아 다음 5초를 건다
+  useEffect(() => {
+    const pending = Object.values(captures).filter(
+      (item) => item.status === "pending" && (item.polls || 0) < ROOM_POLL_LIMIT
+    );
+    if (pending.length === 0) return undefined;
+    const timerId = window.setTimeout(async () => {
+      for (const item of pending) {
+        try {
+          const data = await requestJson(`/room-capture/${encodeURIComponent(item.ref)}`);
+          setCaptures((prev) => ({ ...prev, [item.ref]: { ...data, polls: (prev[item.ref]?.polls || 0) + 1 } }));
+        } catch {
+          // 404 = 만료(30분)·서버 재시작. 더 묻지 않는다
+          setCaptures((prev) => ({ ...prev, [item.ref]: { ...prev[item.ref], status: "expired" } }));
+        }
+      }
+    }, ROOM_POLL_MS);
+    return () => window.clearTimeout(timerId);
+  }, [captures, requestJson]);
+
+  const register = async () => {
+    const trimmed = name.trim();
+    if (!isValidRoomName(trimmed)) {
+      setError("방 이름은 한글 약 10자(31바이트) 이하, , | : ~ ; = 없이 입력하세요.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const data = await requestJson("/room-capture", {
+        method: "POST",
+        body: JSON.stringify({ name: trimmed, range })
+      });
+      setCaptures((prev) => ({ ...prev, [data.ref]: { ...data, polls: 0 } }));
+      // 같은 이름이 이미 골라져 있으면 새 등록으로 바꾼다
+      onChange(replaceRoomToken(rooms, `room:${data.name}@${data.ref}`));
+      setName("");
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // 후보 = 저장된 방 + 지금 골라 둔 방(새로 등록한 것 포함). 이름당 하나
+  const selectedByName = new Map(rooms.map((token) => [roomTokenName(token), token]));
+  const candidateNames = [...new Set([...savedRooms, ...selectedByName.keys()])];
+
+  const toggle = (roomName) => {
+    if (selectedByName.has(roomName)) {
+      onChange(rooms.filter((token) => roomTokenName(token) !== roomName));
+    } else {
+      onChange(replaceRoomToken(rooms, `room:${roomName}`));
+    }
+  };
+
+  // 새로 등록한 방의 상태 문구
+  const describe = (token) => {
+    const ref = roomTokenRef(token);
+    if (!ref) return "저장된 방";
+    const capture = captures[ref];
+    if (!capture) return "등록 정보가 없습니다 — 다시 등록하세요";
+    if (capture.status === "ready") return `새로 등록 · AP ${capture.ap_count}대 · ${capture.range}`;
+    if (capture.status === "expired") return "등록이 만료됐습니다 — 다시 등록하세요";
+    if ((capture.polls || 0) >= ROOM_POLL_LIMIT) return "2분 안에 지문을 못 모았습니다 — 다시 등록하세요";
+    return `지문 모으는 중 (비슷한 스캔 ${capture.scans_used || 0}/3회) — 그대로 두면 끝납니다`;
+  };
+
+  return (
+    <fieldset className="block">
+      <div className="flex items-center gap-2">
+        <MapPin className="h-4 w-4 text-sky-300" />
+        <span className="text-sm font-medium text-slate-300">방 조건 (Wi-Fi 세기로 방 안인지 판정)</span>
+        <span className="ml-auto rounded-full bg-sky-400/10 px-2 py-0.5 text-xs text-sky-100">{rooms.length}</span>
+      </div>
+      <div className="mt-2 space-y-2 rounded-lg border border-slate-700 bg-slate-950/60 p-2">
+        {candidateNames.length === 0 ? (
+          <p className="px-2 py-2 text-sm text-slate-500">
+            {roomRoot ? "이 폴더 범위에 저장된 방이 없습니다." : "대상을 먼저 고르면 저장된 방을 보여 줍니다."}
+          </p>
+        ) : (
+          candidateNames.map((roomName) => {
+            const token = selectedByName.get(roomName);
+            return (
+              <label key={roomName} className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-2 text-sm text-slate-200 transition hover:bg-slate-800/80">
+                <input
+                  type="checkbox"
+                  checked={Boolean(token)}
+                  onChange={() => toggle(roomName)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-900 text-sky-400 focus:ring-sky-400/30"
+                />
+                <span className="min-w-0 break-all">
+                  {roomName}
+                  {token && <span className="block text-xs text-slate-500">{describe(token)}</span>}
+                </span>
+              </label>
+            );
+          })
+        )}
+        <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 px-2 pt-2">
+          <input
+            type="text"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="방 이름 (예: 연구실)"
+            className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-sm text-slate-100"
+          />
+          <select
+            value={range}
+            onChange={(event) => setRange(event.target.value)}
+            className="rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-sm text-slate-100"
+          >
+            {ROOM_RANGES.map((item) => (
+              <option key={item.value} value={item.value}>{item.label}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={register}
+            disabled={busy}
+            className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 px-3 py-1.5 text-sm font-semibold text-sky-100 transition hover:bg-sky-400/10 disabled:opacity-60"
+          >
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <MapPin className="h-4 w-4" />}
+            지금 위치를 방으로
+          </button>
+        </div>
+        {error && <p className="px-2 text-xs text-red-300">{error}</p>}
+        <p className="px-2 text-xs text-slate-500">
+          방 안에서 누르세요. 방 안·밖은 FUSE 데몬만 판정하므로 정책 목록에는 ‘미리보기 불가’로 표시됩니다.
+          방 위치 정보(지문)는 화면에 보이지 않습니다.
+        </p>
       </div>
     </fieldset>
   );

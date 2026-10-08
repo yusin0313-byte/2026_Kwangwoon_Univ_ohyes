@@ -10,11 +10,37 @@ import shutil
 from urllib import request as urllib_request
 from urllib.error import URLError
 from datetime import datetime
+import sys
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 방 조건(room:) 계산은 src/room_match.py 를 api_server 와 같이 쓴다
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+import room_match  # noqa: E402
+
+# auto_run 의 방 판정 — 최근 3회 스캔·지문별 직전 안/밖을 감시 루프 동안 들고 있다(데몬과 같은 3상태)
+ROOM_JUDGE = room_match.RoomJudge()
 HEADER_FILE_PATH = os.path.join(BASE_DIR, "..", "include", "caafs_socket.h")
 MOUNT_POINT = os.environ.get("CAAFS_DATA_ROOT", "/tmp/fuse_root")
 CONTEXT_API_URL = os.environ.get("CAAFS_CONTEXT_API", "http://127.0.0.1:5000/api/context")
+
+# 문맥 축별 갱신시간 임계(초). 키는 GET /api/context 의 "updated_at" 키와 같다.
+# 값은 src/policy_eval.c 의 *_TIMEOUT_SEC 과 반드시 같아야 한다 — 한쪽만 바꾸면
+# 데몬 판정과 auto_run 판정이 갈린다.
+CONTEXT_TIMEOUT_SEC = {
+    "bt": 30,
+    "connected_bt": 30,
+    "wifi": 90,
+    "connected_wifi": 90,
+    "process": 5,
+    "gateway": 90,
+    "device": 30,
+}
+
+# 문맥 API 가 이 횟수만큼 연속으로 실패하면 문맥을 모르는 것으로 보고
+# 열린 auto_close 창을 닫는다. 1회 실패(재시작 순간 등)는 견딘다.
+CONTEXT_FAIL_LIMIT = 2
 
 def get_socket_path_from_header(header_path, define_macro):
     """C 헤더 파일에서 소켓 경로 동적 추출"""
@@ -163,6 +189,13 @@ class ContextRegistry:
             return None
         if any(ContextRegistry._parse_context_condition(value) is None
                for value in (wifi, bt, process, network, device)):
+            return None
+        # wifi 의 min<K> 토큰 형식이 틀리면 잘못된 줄 — C 데몬도 이런 줄은 무시한다
+        if _split_wifi_condition(ContextRegistry._parse_context_condition(wifi)) is None:
+            return None
+        # network 의 room: 토큰 형식이 틀려도 잘못된 줄 — C 데몬과 같다
+        if any(token.startswith(room_match.ROOM_TOKEN_PREFIX) and room_match.parse_token(token) is None
+               for token in ContextRegistry._parse_context_condition(network)):
             return None
 
         return {
@@ -626,6 +659,86 @@ def _matches_context_condition(required, available):
     return bool(set(required) & set(available))
 
 
+def _matches_network_condition(required, available):
+    """network 필드 판정 — 종류(첫 ':' 앞, 없으면 값 전체)가 **다르면 AND, 같으면 OR**.
+
+    src/policy_eval.c 의 network_matches(), api_server.py 의 _network_condition_matches() 와 같은 규칙.
+    2026-09-30 변경 — 전에는 전부 OR 였다.
+    """
+    if not required:
+        return True
+    groups = {}
+    for token in required:
+        groups.setdefault(token.split(":", 1)[0], []).append(token)
+    available = set(available)
+    return all(any(token in available for token in tokens) for tokens in groups.values())
+
+
+# ----------------------------------------------------------------------------
+# wifi 필드의 K-of-N (min<K> 토큰) — src/policy_eval.c 의 wifi_min_k()/wifi_matches(),
+# src/backend/api_server.py 의 split_wifi_condition()/_wifi_condition_matches() 와 같은 규칙.
+# 한쪽을 바꾸면 셋 다 바꾼다.
+# ----------------------------------------------------------------------------
+WIFI_MIN_K_MAX = 16          # include/caafs_struct.h 의 WIFI_CONTEXT_NEEDED 사본
+WIFI_DEVICE_KEY_LEN = 14     # BSSID 앞 5바이트 "aa:bb:cc:dd:ee" — 같은 AP 로 보는 키
+
+
+def _parse_wifi_min_token(token):
+    """'min3' → 3 / min 토큰이 아니면 0 / min 인데 형식이 틀리면 -1."""
+    text = str(token).strip()
+    if not text.startswith("min"):
+        return 0
+    digits = text[3:]
+    if not digits.isdigit():
+        return -1
+    k = int(digits)
+    return k if 1 <= k <= WIFI_MIN_K_MAX else -1
+
+
+def _split_wifi_condition(values):
+    """wifi 조건 목록 → (K, 등록 BSSID 목록). 잘못된 min 토큰이면 None.
+
+    K 가 0 이면 토큰이 없는 옛 형식(OR)이다. 빈 목록(X)은 (0, []).
+    """
+    if not values:
+        return 0, []
+    k = _parse_wifi_min_token(values[0])
+    if k < 0 or any(_parse_wifi_min_token(item) != 0 for item in values[1:]):
+        return None
+    if k == 0:
+        return 0, list(values)
+    if len(values) < 2:
+        return None          # 토큰만 있고 BSSID 가 없다
+    return k, list(values[1:])
+
+
+def _bssid_is_locally_administered(bssid):
+    """첫 바이트의 로컬 관리 비트(0x02) — 이동형·가상 AP. 형식이 이상해도 True(세지 않는다)."""
+    try:
+        return bool(int(str(bssid)[:2], 16) & 0x02)
+    except ValueError:
+        return True
+
+
+def _matches_wifi_condition(required, scanned_bssids):
+    """wifi 조건 판정. 토큰이 없으면 옛 OR, min<K> 면 물리 AP K 대 이상."""
+    if not required:
+        return True
+    split = _split_wifi_condition(required)
+    if split is None:
+        return False
+    k, registered = split
+    if k == 0:
+        return bool(set(registered) & set(scanned_bssids))
+    wanted = {b.strip().lower() for b in registered}
+    seen_devices = {
+        b.strip().lower()[:WIFI_DEVICE_KEY_LEN]
+        for b in scanned_bssids
+        if b and not _bssid_is_locally_administered(b) and b.strip().lower() in wanted
+    }
+    return len(seen_devices) >= k
+
+
 def policy_matches_context(policy, context, current_hour, current_minute=0, iso_weekday=None):
     """Evaluate the AND condition set, then apply the optional whole-policy mode."""
     iso_weekday = datetime.now().isoweekday() if iso_weekday is None else iso_weekday
@@ -647,10 +760,10 @@ def policy_matches_context(policy, context, current_hour, current_minute=0, iso_
             time_matches = True
             break
     has_schedule_constraint = bool(weekdays) or any(start_t != -1 for start_t, _end_t in policy["time_ranges"])
+    # wifi 후보는 스캔 목록만 — C 판정(wifi_matches)이 연결 AP 를 안 본다.
+    # 연결 AP 조건은 network 의 connected_wifi: 가 따로 본다.
     wifi_values = [item.get("bssid", "") for item in context.get("wifi", [])]
     connected_wifi = context.get("connected_wifi") or {}
-    if connected_wifi.get("bssid"):
-        wifi_values.append(connected_wifi["bssid"])
 
     bt_values = [item.get("mac", "") for item in context.get("bt", [])]
     # 연결된 BT 는 여기 섞지 않는다 — network 의 connected_bt: 조건이 따로 본다.
@@ -672,6 +785,10 @@ def policy_matches_context(policy, context, current_hour, current_minute=0, iso_
     for item in context.get("connected_bt", []):
         if item.get("mac"):
             network_values.append(f"connected_bt:{item['mac']}")
+    # 방 조건 — 지금 그 방 안이면 그 토큰을 "있는 값" 으로 넣는다. 그러면 아래 종류별 AND/OR 가 그대로 적용된다
+    for token in policy.get("network", []):
+        if token.startswith(room_match.ROOM_TOKEN_PREFIX) and ROOM_JUDGE.inside(token, context):
+            network_values.append(token)
 
     device_values = [
         "device:{subsystem}:{model}:{serial}:{name}".format(
@@ -685,10 +802,10 @@ def policy_matches_context(policy, context, current_hour, current_minute=0, iso_
 
     all_conditions_match = all((
         time_matches,
-        _matches_context_condition(policy["wifi"], wifi_values),
+        _matches_wifi_condition(policy["wifi"], wifi_values),
         _matches_context_condition(policy["bt"], bt_values),
         _matches_context_condition(policy["process"], process_values),
-        _matches_context_condition(policy["network"], network_values),
+        _matches_network_condition(policy["network"], network_values),
         _matches_context_condition(policy["device"], device_values),
     ))
     mode = policy.get("mode", "match")
@@ -697,6 +814,128 @@ def policy_matches_context(policy, context, current_hour, current_minute=0, iso_
                                                         ("wifi", "bt", "process", "network", "device"))
         return has_condition and not all_conditions_match
     return mode == "match" and all_conditions_match
+
+
+def referenced_context_axes(policy):
+    """정책이 실제로 쓰는 문맥 축의 updated_at 키 목록.
+
+    조건이 X(빈 목록)인 축은 넣지 않는다 — 안 그러면 감지기 없는 축이나
+    시간 조건만 쓰는 정책까지 낡음으로 잠긴다. network 는 토큰 접두어마다
+    보는 갱신시각이 다르다(policy_eval.c 의 policy_context_timeout() 과 같다).
+    """
+    axes = []
+    for field in ("wifi", "bt", "process", "device"):
+        if policy.get(field):
+            axes.append(field)
+
+    for token in policy.get("network", []):
+        if token.startswith(("gw:", "subnet:", "vpn:")):
+            axis = "gateway"
+        elif token.startswith("connected_wifi:"):
+            axis = "connected_wifi"
+        elif token.startswith("connected_bt:"):
+            axis = "connected_bt"
+        elif token.startswith(room_match.ROOM_TOKEN_PREFIX):
+            axis = "wifi"           # 방 판정은 주변 WiFi 스캔으로 한다
+        else:
+            continue            # 모르는 접두어는 데몬도 신선도를 안 본다
+        if axis not in axes:
+            axes.append(axis)
+
+    return axes
+
+
+def _timestamp_expired(now, updated_at, timeout_sec):
+    """policy_eval.c 의 timestamp_expired() 와 같은 규칙.
+    값이 없거나 0 이하(감지기가 한 번도 안 뜸), 미래, 임계 초과면 낡음이다."""
+    if not isinstance(updated_at, (int, float)) or isinstance(updated_at, bool):
+        return True
+    return updated_at <= 0 or updated_at > now or (now - updated_at) > timeout_sec
+
+
+def policy_stale_axes(policy, updated_at, now):
+    """정책이 참조하는 축 가운데 낡은 것의 목록. 비어 있으면 신선하다."""
+    updated_at = updated_at or {}
+    return [
+        axis for axis in referenced_context_axes(policy)
+        if _timestamp_expired(now, updated_at.get(axis), CONTEXT_TIMEOUT_SEC[axis])
+    ]
+
+
+def _monitor_tick(registry_obj, context, fail_count, now=None, now_epoch=None):
+    """감시 루프 한 주기. 다음 주기에 쓸 연속 실패 횟수를 돌려준다.
+
+    판정은 셋이다.
+      True  — 조건 일치: 아직 안 열었으면 연다
+      False — 조건 불일치(문맥 이탈): 열려 있으면 auto_close 로 닫고 재진입 대기
+      None  — 판단 불가(참조 축이 낡음 / 문맥 API 연속 실패)
+              열지 않는다. auto_close 창은 닫는다(fail-close).
+              auto_close 가 아니면 triggered 를 유지한다 — 이탈이 아니므로,
+              다시 신선해졌을 때 같은 파일을 또 열면 안 된다.
+    """
+    if context is None or "error" in context:
+        fail_count += 1
+        if fail_count < CONTEXT_FAIL_LIMIT:
+            print(f"[context unavailable] {fail_count}/{CONTEXT_FAIL_LIMIT} — 이번 주기는 건너뛴다")
+            return fail_count
+        context = None          # 연속 실패: 문맥을 모르는 채로 판정한다
+    else:
+        fail_count = 0
+
+    now = datetime.now() if now is None else now
+    now_epoch = time.time() if now_epoch is None else now_epoch
+
+    for registry_key, policy in list(registry_obj.registry.items()):
+        file_path = policy["file_path"]
+        reason = None
+
+        if context is None:
+            if referenced_context_axes(policy):
+                state, reason = None, "context unavailable"
+            else:
+                # 시간 조건만 쓰는 정책은 문맥 없이도 판정할 수 있다(데몬과 같다).
+                state = policy_matches_context(
+                    policy, {}, now.hour, now.minute, now.isoweekday())
+        else:
+            stale = policy_stale_axes(policy, context.get("updated_at"), now_epoch)
+            if stale:
+                state, reason = None, f"context stale ({','.join(stale)})"
+            else:
+                state = policy_matches_context(
+                    policy, context, now.hour, now.minute, now.isoweekday())
+
+        if state is True and registry_key not in registry_obj.triggered:
+            print(f"[auto_run] context matched, opening: {file_path}")
+            try:
+                session = open_auto_run_session(
+                    file_path,
+                    track_window=policy.get("auto_close", False),
+                )
+                if policy.get("auto_close"):
+                    registry_obj.processes[registry_key] = session
+                registry_obj.triggered.add(registry_key)
+            except Exception as e:
+                print(f"[auto_run failed] {file_path}: {e}")
+        elif state is False and registry_key in registry_obj.triggered:
+            if policy.get("auto_close"):
+                # 닫기가 실패해도 감시 스레드는 계속 돌아야 한다 —
+                # 여기서 예외가 새면 auto_run 까지 같이 멈춘다.
+                try:
+                    close_auto_run_process(registry_obj, registry_key)
+                except Exception as e:
+                    print(f"[auto_close failed] {file_path}: {e}")
+            registry_obj.triggered.remove(registry_key)
+            print(f"[auto_run reset] {file_path}")
+        elif (state is None and registry_key in registry_obj.triggered
+              and policy.get("auto_close")):
+            print(f"[auto_close] {reason}: {file_path}")
+            try:
+                close_auto_run_process(registry_obj, registry_key)
+            except Exception as e:
+                print(f"[auto_close failed] {file_path}: {e}")
+            registry_obj.triggered.remove(registry_key)
+
+    return fail_count
 # ====================================================================
 # ⏰ [모듈 2] 문맥 모니터링 및 자동 실행 스레드
 # ====================================================================
@@ -737,43 +976,12 @@ def legacy_context_monitor_thread(registry_obj):
 # ====================================================================
 def context_monitor_thread(registry_obj):
     """Run auto_run policies when all configured context dimensions match."""
+    fail_count = 0              # 문맥 API 연속 실패 횟수
     while True:
         registry_obj.refresh_registry()
-        now = datetime.now()
         context = fetch_current_context()
-
-        if context is None or "error" in context:
-            time.sleep(10)
-            continue
-
-        for registry_key, policy in list(registry_obj.registry.items()):
-            file_path = policy["file_path"]
-            is_active_context = policy_matches_context(
-                policy, context, now.hour, now.minute, now.isoweekday())
-
-            if is_active_context and registry_key not in registry_obj.triggered:
-                print(f"[auto_run] context matched, opening: {file_path}")
-                try:
-                    session = open_auto_run_session(
-                        file_path,
-                        track_window=policy.get("auto_close", False),
-                    )
-                    if policy.get("auto_close"):
-                        registry_obj.processes[registry_key] = session
-                    registry_obj.triggered.add(registry_key)
-                except Exception as e:
-                    print(f"[auto_run failed] {file_path}: {e}")
-            elif not is_active_context and registry_key in registry_obj.triggered:
-                if policy.get("auto_close"):
-                    # 닫기가 실패해도 감시 스레드는 계속 돌아야 한다 —
-                    # 여기서 예외가 새면 auto_run 까지 같이 멈춘다.
-                    try:
-                        close_auto_run_process(registry_obj, registry_key)
-                    except Exception as e:
-                        print(f"[auto_close failed] {file_path}: {e}")
-                registry_obj.triggered.remove(registry_key)
-                print(f"[auto_run reset] {file_path}")
-
+        # 판정·열기·닫기는 _monitor_tick() 이 한다(테스트하려고 떼어냈다).
+        fail_count = _monitor_tick(registry_obj, context, fail_count)
         time.sleep(10)
 
 

@@ -2,12 +2,22 @@ import ctypes
 import errno
 import mmap
 import os
+import re
+import secrets
+import sys
 import threading
+import time
 from datetime import datetime
 
 import posix_ipc
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+
+# 방 조건(room:) 계산은 src/room_match.py 를 external_app 과 같이 쓴다
+_SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+import room_match  # noqa: E402
 
 
 # --- C header-compatible constants ---
@@ -15,7 +25,7 @@ MAX_BT_DEVICE = 20
 MAX_CONNECTED_BT = 8
 BT_NAME_SIZE = 248
 WIFI_SCAN_MAX = 32
-WIFI_CONTEXT_NEEDED = 5
+WIFI_CONTEXT_NEEDED = 16  # include/caafs_struct.h 와 같아야 한다 (다르면 Context 필드가 밀린다)
 DEVICE_MAX = 64
 MAX_PROCESS_CONTEXT = 256
 PROCESS_NAME_SIZE = 128
@@ -23,6 +33,8 @@ PROCESS_PATH_SIZE = 256
 
 SHM_NAME = "/caafs_context"
 SEM_NAME = "/caafs_sema"
+# 세마포어 대기 상한(초). FUSE 데몬의 SHM_SEMA_TIMEOUT_MS 와 같은 값이다.
+SEM_ACQUIRE_TIMEOUT_SEC = 0.2
 XATTR_KEY = "user.cafs.policy"
 # 정책 blob 의 상한(바이트). ext4 는 xattr 값 하나가 한 블록(4096B)을 못 넘고,
 # 헤더·엔트리·이름 몫을 빼면 실제 최대는 4032 언저리다. 거기서 규칙 한 줄 남짓을
@@ -186,7 +198,12 @@ def get_current_context():
         shm = posix_ipc.SharedMemory(SHM_NAME)
         map_file = mmap.mmap(shm.fd, shm.size, mmap.MAP_SHARED, mmap.PROT_READ)
 
-        sem.acquire()
+        # 무한 대기하지 않는다 — 수집기가 세마포어를 쥔 채 죽으면 요청 스레드가 영원히 매달린다.
+        # 획득에 실패했으면 release 하면 안 되므로 아래 try/finally 밖에서 돌려준다.
+        try:
+            sem.acquire(timeout=SEM_ACQUIRE_TIMEOUT_SEC)
+        except posix_ipc.BusyError:
+            return {"error": "Semaphore is busy. The context aggregator may be stuck or died while holding it."}
 
         try:
             ctx = Context.from_buffer_copy(map_file)
@@ -302,6 +319,200 @@ def get_current_context():
             map_file.close()
         if shm:
             shm.close_fd()
+
+
+# ============================================================================
+# 방 조건(room:) — 등록(지문 만들기)·저장 시 지문 채워 넣기·응답에서 지문 빼기
+#
+# 지문(BSSID·세기)은 위치 정보라 **이 서버 밖(브라우저)으로 내보내지 않는다.**
+#   - 등록: 평소 모아 둔 최근 스캔으로 지문을 만들어 서버 메모리에 두고 ref 만 돌려준다
+#   - 저장: network 의 "room:이름@ref" / "room:이름" 을 서버에서 실제 지문 토큰으로 바꿔 넣는다
+#   - 조회: 저장된 지문 토큰을 "room:이름" 으로 줄여서 돌려준다
+# 계획서 plans/PLAN_wifi_방등록_2026-09-30.md "API" 절.
+# ============================================================================
+ROOM_SCAN_BUFFER_SIZE = 10          # 15초 주기 × 10 ≈ 2.5분
+ROOM_SCAN_POLL_SEC = 5              # 공유 메모리를 보는 간격 — 새 스캔(wifi_updated_at 변화)만 쌓는다
+ROOM_CAPTURE_TTL_SEC = 30 * 60      # 등록하고 저장하지 않은 지문은 30분 뒤 버린다
+
+_room_scan_lock = threading.Lock()
+_room_scans = []                    # 최근 것부터 {bssid12: dBm}
+_room_scan_stamp = None
+_room_scan_thread = None
+
+_room_capture_lock = threading.Lock()
+_room_captures = {}                 # ref → {name, range, token, used, created}
+
+# 저장된 지문 토큰 "room:이름~범위~지문" 을 "room:이름" 으로 줄이는 패턴(쉼표·파이프·줄바꿈 전까지)
+_ROOM_TOKEN_FULL_RE = re.compile(r"room:([^~,|\n]*)~[^,|\n]*")
+
+
+def room_scan_observe(context):
+    """문맥에 새 WiFi 스캔이 있으면 버퍼에 넣는다(최근 것부터, 최대 ROOM_SCAN_BUFFER_SIZE)."""
+    global _room_scan_stamp
+    if not context or "error" in context:
+        return
+    stamp = (context.get("updated_at") or {}).get("wifi")
+    with _room_scan_lock:
+        if not stamp or stamp == _room_scan_stamp:
+            return
+        _room_scans.insert(0, room_match.scan_from_context(context))
+        del _room_scans[ROOM_SCAN_BUFFER_SIZE:]
+        _room_scan_stamp = stamp
+
+
+def _room_scan_loop():
+    while True:
+        try:
+            room_scan_observe(get_current_context())
+        except Exception as e:      # 스캔 보관이 죽어도 API 는 계속 돈다
+            print(f"[room scan] {e}")
+        time.sleep(ROOM_SCAN_POLL_SEC)
+
+
+def start_room_scan_thread():
+    """스캔 보관 스레드를 한 번만 띄운다(서버 시작 때, 또는 첫 등록 요청 때)."""
+    global _room_scan_thread
+    if _room_scan_thread is None:
+        _room_scan_thread = threading.Thread(target=_room_scan_loop, daemon=True)
+        _room_scan_thread.start()
+
+
+def _room_capture_try_build(entry):
+    """보관한 스캔으로 지문을 만들어 본다. 됐으면 entry["token"] 을 채운다."""
+    with _room_scan_lock:
+        scans = list(_room_scans)
+    token, used = room_match.build_fingerprint_token(entry["name"], entry["range"], scans)
+    entry["used"] = used
+    if token is not None:
+        entry["token"] = token
+
+
+def _room_capture_public(ref, entry):
+    """브라우저로 보내는 등록 상태 — 지문(BSSID·세기)은 넣지 않는다."""
+    fingerprint = room_match.parse_token(entry["token"]) if entry.get("token") else None
+    return {
+        "ref": ref,
+        "name": entry["name"],
+        "range": entry["range"],
+        "status": "ready" if fingerprint else "pending",
+        "scans_used": entry.get("used", 0),
+        "ap_count": len(fingerprint["aps"]) if fingerprint else 0,
+    }
+
+
+def _room_captures_expire(now=None):
+    now = time.time() if now is None else now
+    for ref in [r for r, e in _room_captures.items() if now - e["created"] > ROOM_CAPTURE_TTL_SEC]:
+        del _room_captures[ref]
+
+
+def strip_room_fingerprints(value):
+    """문자열 안의 지문 토큰을 "room:이름" 으로 줄인다 — API 응답용."""
+    if not isinstance(value, str) or "room:" not in value:
+        return value
+    return _ROOM_TOKEN_FULL_RE.sub(lambda m: f"room:{m.group(1)}", value)
+
+
+def strip_policy_for_response(policy):
+    """정책 dict(또는 그 목록 행)의 network·raw_policy 에서 지문을 뺀다."""
+    if not isinstance(policy, dict):
+        return policy
+    stripped = dict(policy)
+    for key in ("network", "raw_policy"):
+        if key in stripped:
+            stripped[key] = strip_room_fingerprints(stripped[key])
+    if "has_room" not in stripped:
+        stripped["has_room"] = "room:" in str(policy.get("network", ""))
+    return stripped
+
+
+def _room_tokens_in_blob(blob):
+    """정책 blob 의 network 칸들에서 지문 토큰 목록."""
+    tokens = []
+    for policy in parse_policy_blob(blob):
+        for token in (policy.get("network") or "").split(","):
+            token = token.strip()
+            if token.startswith(room_match.ROOM_TOKEN_PREFIX) and room_match.parse_token(token):
+                tokens.append(token)
+    return tokens
+
+
+def _iter_policy_blobs(storage_root):
+    """storage_root 아래 정책 blob 들 — (경로, blob). 숨김 폴더(.qa_* 등)는 건너뛴다."""
+    for current, dirs, files in os.walk(storage_root):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in [None] + files:
+            path = current if name is None else os.path.join(current, name)
+            try:
+                yield path, os.getxattr(path, XATTR_KEY).decode("utf-8")
+            except (OSError, AttributeError):
+                continue
+
+
+def find_room_token_by_name(name, storage_target_file, storage_root):
+    """저장된 정책에서 그 이름의 지문 토큰을 찾는다 — 대상 파일의 기존 것 우선, 없으면 범위 안 다른 정책."""
+    try:
+        own_blob = read_policy_blob(storage_target_file)
+    except (OSError, AttributeError):
+        own_blob = ""
+    for token in _room_tokens_in_blob(own_blob):
+        if room_match.token_name(token) == name:
+            return token
+    for _path, blob in _iter_policy_blobs(storage_root):
+        for token in _room_tokens_in_blob(blob):
+            if room_match.token_name(token) == name:
+                return token
+    return None
+
+
+def list_room_names(storage_root):
+    names = set()
+    for _path, blob in _iter_policy_blobs(storage_root):
+        for token in _room_tokens_in_blob(blob):
+            names.add(room_match.token_name(token))
+    return sorted(names)
+
+
+def resolve_room_tokens(network, storage_target_file, storage_root):
+    """저장 직전 network 칸의 방 토큰을 실제 지문 토큰으로 바꾼다. 못 바꾸면 ValueError.
+
+      room:이름@ref  → 등록해 둔 지문(ready 여야 한다)
+      room:이름      → 저장된 정책의 같은 이름 지문
+      room:이름~…    → 그대로(형식만 검사)
+    """
+    if network in ("X", "", None) or "room:" not in network:
+        return network
+    resolved = []
+    with _room_capture_lock:
+        _room_captures_expire()
+        captures = dict(_room_captures)
+    for token in network.split(","):
+        token = token.strip()
+        if not token.startswith(room_match.ROOM_TOKEN_PREFIX):
+            resolved.append(token)
+            continue
+        if "~" in token:
+            if room_match.parse_token(token) is None:
+                raise ValueError("Invalid room condition.")
+            resolved.append(token)
+            continue
+        body = token[len(room_match.ROOM_TOKEN_PREFIX):]
+        name, _, ref = body.partition("@")
+        if not room_match.room_name_is_valid(name):
+            raise ValueError("Invalid room name.")
+        if ref:
+            entry = captures.get(ref)
+            if entry is None or entry["name"] != name:
+                raise ValueError("Room capture not found or expired. Register the room again.")
+            if not entry.get("token"):
+                raise ValueError("Room capture is still collecting scans. Try again shortly.")
+            resolved.append(entry["token"])
+        else:
+            found = find_room_token_by_name(name, storage_target_file, storage_root)
+            if found is None:
+                raise ValueError(f"Unknown room '{name}'. Register it first.")
+            resolved.append(found)
+    return ",".join(resolved)
 
 
 def create_app():
@@ -505,7 +716,8 @@ def create_app():
             })
 
         return jsonify({
-            "policies": policies,
+            # 지문(BSSID·세기)은 브라우저로 내보내지 않는다 — room:이름 으로 줄인다
+            "policies": [strip_policy_for_response(policy) for policy in policies],
             "scan_root_effective_policy": scan_root_effective_policy
         }), 200
 
@@ -570,6 +782,8 @@ def create_app():
         try:
             for field in CONTEXT_CONDITION_FIELDS:
                 payload[field] = normalize_context_condition(payload.get(field))
+            # wifi 는 min<K> 토큰 형식과 K ≤ 물리 AP 수를 추가로 본다
+            payload["wifi"] = normalize_wifi_condition(payload["wifi"])
             payload["mode"] = normalize_policy_mode(payload.get("mode"))
         except ValueError as e:
             return jsonify({"error": "invalid_policy_condition", "message": str(e)}), 400
@@ -579,6 +793,12 @@ def create_app():
                 "error": "invalid_policy_condition",
                 "message": "At least one time, weekday, or context condition is required for mismatch mode."
             }), 400
+
+        # network 의 방 조건(room:이름@ref / room:이름)을 서버가 가진 실제 지문으로 바꿔 넣는다
+        try:
+            payload["network"] = resolve_room_tokens(payload["network"], storage_target_file, storage_policy_root)
+        except ValueError as e:
+            return jsonify({"error": "invalid_room_condition", "message": str(e)}), 400
 
         policy_string = format_policy_string(payload)
         with POLICY_WRITE_LOCK:
@@ -640,10 +860,64 @@ def create_app():
         return jsonify({
             "message": "Policy applied successfully.",
             "target_file": logical_target_file,
-            "policy": parse_policy_string(policy_string),
-            "policies": existing_policies,
-            "raw_policy": next_policy_blob
+            # 응답에는 지문을 싣지 않는다 — room:이름 으로 줄인다
+            "policy": strip_policy_for_response(parse_policy_string(policy_string)),
+            "policies": [strip_policy_for_response(policy) for policy in existing_policies],
+            "raw_policy": strip_room_fingerprints(next_policy_blob)
         }), 200
+
+    # ---- 방 조건 등록 ----------------------------------------------------
+    @app.post("/api/room-capture")
+    def api_room_capture():
+        """지금 위치를 방으로 — 최근 스캔으로 지문을 만들어 서버에 두고 ref 만 돌려준다."""
+        payload = request.get_json(silent=True) or {}
+        name = str(payload.get("name") or "").strip()
+        rng = room_match.range_name(payload.get("range") or room_match.DEFAULT_RANGE)
+        if not room_match.room_name_is_valid(name):
+            return jsonify({
+                "error": "invalid_room_name",
+                "message": "방 이름은 비어 있지 않고 31바이트(한글 약 10자) 이하, , | : ~ ; = 와 탭·줄바꿈 없이."
+            }), 400
+        if rng is None:
+            return jsonify({"error": "invalid_room_range", "message": "범위는 좁게 / 보통 / 넓게 중 하나."}), 400
+
+        start_room_scan_thread()
+        room_scan_observe(get_current_context())      # 스레드가 막 떴어도 지금 스캔은 들어가게
+
+        entry = {"name": name, "range": rng, "token": None, "used": 0, "created": time.time()}
+        _room_capture_try_build(entry)
+        ref = secrets.token_hex(8)
+        with _room_capture_lock:
+            _room_captures_expire()
+            _room_captures[ref] = entry
+        return jsonify(_room_capture_public(ref, entry)), 200
+
+    @app.get("/api/room-capture/<ref>")
+    def api_room_capture_status(ref):
+        """등록 상태 — pending 이면 그사이 모인 스캔으로 다시 만들어 본다(자동 완료)."""
+        with _room_capture_lock:
+            _room_captures_expire()
+            entry = _room_captures.get(ref)
+        if entry is None:
+            return jsonify({"error": "room_capture_not_found", "message": "등록 요청이 없거나 만료됐습니다."}), 404
+        if not entry.get("token"):
+            room_scan_observe(get_current_context())
+            _room_capture_try_build(entry)
+        return jsonify(_room_capture_public(ref, entry)), 200
+
+    @app.get("/api/rooms")
+    def api_rooms():
+        """저장된 정책들에 있는 방 이름 목록 — 이름만."""
+        directory_path = request.args.get("path", "").strip()
+        if not directory_path:
+            return jsonify({"error": "missing_path", "message": "Query parameter 'path' is required."}), 400
+        try:
+            _logical, storage_path = resolve_policy_storage_path(directory_path)
+        except ValueError as e:
+            return jsonify({"error": "path_outside_policy_roots", "message": str(e)}), 403
+        if not os.path.isdir(storage_path):
+            return jsonify({"error": "invalid_path", "message": "The supplied path is not a valid directory."}), 400
+        return jsonify({"rooms": list_room_names(storage_path)}), 200
 
     @app.delete("/api/policy")
     def api_delete_policy():
@@ -985,6 +1259,13 @@ def parse_policy_string(policy_string):
             normalize_context_condition(value)
             for value in (wifi, bt, process, network, device)
         )
+        # 저장된 wifi 의 min 토큰 형식이 틀리면 잘못된 줄로 본다(C 는 이런 줄을 무시한다)
+        wifi = normalize_wifi_condition(wifi, check_count=False)
+        # network 의 방 토큰은 지문까지 온전해야 한다 — 틀리면 잘못된 줄(C 데몬도 그 줄을 무시한다).
+        # 이름만 있는 "room:이름" 은 저장 직전 resolve_room_tokens() 가 지문으로 바꾸므로 저장본에는 없다
+        for token in ([] if network == "X" else network.split(",")):
+            if token.startswith(room_match.ROOM_TOKEN_PREFIX) and room_match.parse_token(token) is None:
+                raise ValueError("invalid room token")
     except ValueError:
         return None
     action = "deny" if raw_action == "hide" else raw_action
@@ -1096,6 +1377,81 @@ def normalize_context_condition(value):
     return ",".join(values)
 
 
+# ----------------------------------------------------------------------------
+# wifi 필드의 K-of-N (min<K> 토큰) — src/policy_eval.c 의 wifi_min_k()/wifi_matches() 와 같은 규칙.
+# 한쪽을 바꾸면 다른 쪽과 src/external_app.py 도 같이 바꾼다.
+#   "aa:..,bb:.."       → 토큰 없음. 옛 OR 판정
+#   "min3,aa:..,bb:.."  → 등록 BSSID 중 로컬 관리 MAC 을 빼고, 지금 보이는 것을
+#                         앞 5바이트(기기 키) 단위로 세어 K 대 이상이면 참
+# ----------------------------------------------------------------------------
+WIFI_DEVICE_KEY_LEN = 14   # "aa:bb:cc:dd:ee" — 같은 AP 의 SSID 별 BSSID 는 보통 여기까지 같다
+
+
+def parse_wifi_min_token(token):
+    """'min3' → 3 / min 토큰이 아니면 0 / min 인데 형식이 틀리면 -1 (K 는 1~WIFI_CONTEXT_NEEDED)."""
+    text = str(token).strip()
+    if not text.startswith("min"):
+        return 0
+    digits = text[3:]
+    if not digits.isdigit():
+        return -1
+    k = int(digits)
+    return k if 1 <= k <= WIFI_CONTEXT_NEEDED else -1
+
+
+def bssid_is_locally_administered(bssid):
+    """첫 바이트의 로컬 관리 비트(0x02). 형식이 이상해도 True — 세지 않는 쪽이 안전하다."""
+    try:
+        return bool(int(str(bssid)[:2], 16) & 0x02)
+    except ValueError:
+        return True
+
+
+def wifi_device_key(bssid):
+    return str(bssid).strip().lower()[:WIFI_DEVICE_KEY_LEN]
+
+
+def split_wifi_condition(values):
+    """wifi CSV 목록 → (K, 등록 BSSID 목록). 잘못된 min 토큰이면 ValueError.
+
+    K 가 0 이면 토큰이 없는 옛 형식이고 등록 목록은 전체다.
+    """
+    if not values:
+        return 0, []
+    k = parse_wifi_min_token(values[0])
+    if k < 0:
+        raise ValueError("Wi-Fi min token must be min1 through min%d." % WIFI_CONTEXT_NEEDED)
+    if any(parse_wifi_min_token(item) != 0 for item in values[1:]):
+        raise ValueError("Wi-Fi min token may only be the first item.")
+    if k == 0:
+        return 0, list(values)
+    registered = list(values[1:])
+    if not registered:
+        raise ValueError("Wi-Fi min token needs at least one BSSID.")
+    return k, registered
+
+
+def wifi_physical_ap_count(bssids):
+    """로컬 관리 MAC 을 빼고 기기 키 종류 수 — K 가 가질 수 있는 최댓값."""
+    return len({wifi_device_key(b) for b in bssids if not bssid_is_locally_administered(b)})
+
+
+def normalize_wifi_condition(value, check_count=True):
+    """wifi 필드 정규화 + min 토큰 검사.
+
+    check_count=True(저장할 때)면 K 가 등록 목록의 물리 AP 수를 넘을 때도 거부한다 —
+    절대 만족할 수 없는 정책이기 때문이다. 저장된 값을 읽을 때는 형식만 본다(C 판정과 같음).
+    """
+    normalized = normalize_context_condition(value)
+    if normalized == "X":
+        return normalized
+    k, registered = split_wifi_condition(normalized.split(","))
+    if check_count and k > 0 and k > wifi_physical_ap_count(registered):
+        raise ValueError(
+            "Wi-Fi min%d needs at least %d physical APs; locally administered BSSIDs are not counted." % (k, k))
+    return normalized
+
+
 def parse_context_condition(raw_value):
     """Return CSV values, or None for a malformed stored xattr field."""
     try:
@@ -1160,6 +1516,53 @@ def _context_condition_matches(raw_value, available_values):
     if not values:
         return True
     return bool(set(values) & set(available_values))
+
+
+def network_kind_groups(values):
+    """network 토큰을 종류(첫 ':' 앞, 없으면 값 전체)별로 묶는다 — {종류: [토큰...]} (순서 유지)."""
+    groups = {}
+    for token in values:
+        kind = token.split(":", 1)[0]
+        groups.setdefault(kind, []).append(token)
+    return groups
+
+
+def _network_condition_matches(raw_value, available_values):
+    """network 필드 판정 — 종류가 **다르면 AND, 같으면 OR** (policy_eval.c 의 network_matches() 와 같다).
+
+    2026-09-30 변경 — 전에는 전부 OR 였다. 같은 규칙이 external_app.py 에도 있다.
+    """
+    values = parse_context_condition(raw_value)
+    if values is None:
+        return False
+    if not values:
+        return True
+    available = set(available_values)
+    return all(any(token in available for token in tokens)
+               for tokens in network_kind_groups(values).values())
+
+
+def _wifi_condition_matches(raw_value, scanned_bssids):
+    """wifi 필드 미리보기 판정 — policy_eval.c 의 wifi_matches() 와 같은 규칙."""
+    values = parse_context_condition(raw_value)
+    if values is None:
+        return False
+    if not values:
+        return True
+    try:
+        k, registered = split_wifi_condition(values)
+    except ValueError:
+        return False
+    if k == 0:
+        # 옛 OR — 완전 일치(대소문자 구분) 그대로
+        return bool(set(registered) & set(scanned_bssids))
+    wanted = {b.strip().lower() for b in registered}
+    seen_devices = {
+        wifi_device_key(b)
+        for b in scanned_bssids
+        if b and not bssid_is_locally_administered(b) and b.strip().lower() in wanted
+    }
+    return len(seen_devices) >= k
 def _parse_time_token(raw_value, allow_legacy=True):
     text = str(raw_value).strip()
     # 분을 안 적은 옛 값(H / HH)은 00분으로 읽는다 — 시작·끝이 같은 규칙이다.
@@ -1264,10 +1667,10 @@ def _schedule_matches(policy, current_hour, current_minute=0, iso_weekday=None):
 
 
 def policy_matches_now(policy, context, current_hour, current_minute=0, iso_weekday=None):
+    # wifi 후보는 스캔 목록만 — C 판정(wifi_matches)이 연결 AP 를 안 본다.
+    # 연결 AP 조건은 network 의 connected_wifi: 가 따로 본다.
     wifi_values = [item.get("bssid", "") for item in context.get("wifi", [])]
     connected_wifi = context.get("connected_wifi") or {}
-    if connected_wifi.get("bssid"):
-        wifi_values.append(connected_wifi["bssid"])
     bt_values = [item.get("mac", "") for item in context.get("bt", [])]
     # 연결된 BT 는 여기 섞지 않는다 — network 의 connected_bt: 조건이 따로 본다.
 
@@ -1300,10 +1703,10 @@ def policy_matches_now(policy, context, current_hour, current_minute=0, iso_week
     ]
     all_conditions_match = all((
         _schedule_matches(policy, current_hour, current_minute, iso_weekday),
-        _context_condition_matches(policy.get("wifi"), wifi_values),
+        _wifi_condition_matches(policy.get("wifi"), wifi_values),
         _context_condition_matches(policy.get("bt"), bt_values),
         _context_condition_matches(policy.get("process"), process_values),
-        _context_condition_matches(policy.get("network"), network_values),
+        _network_condition_matches(policy.get("network"), network_values),
         _context_condition_matches(policy.get("device"), device_values),
     ))
     try:
@@ -1337,8 +1740,11 @@ def annotate_priority_preview(rows, context, current_hour, current_minute=0, iso
     """
     by_target = {}
     for row in rows:
+        # 방 조건이 걸린 정책은 미리보기를 하지 않는다 — 3상태(직전 유지)를 데몬만 알아서
+        # 여기서 판정하면 화면이 실제와 갈린다(2026-09-30 사용자 결정)
+        row["preview_unavailable"] = "room:" in str(row.get("network", ""))
         row["context_match_now"] = (
-            False if "parse_error" in row else policy_matches_now(
+            False if "parse_error" in row or row["preview_unavailable"] else policy_matches_now(
                 row, context, current_hour, current_minute, iso_weekday
             )
         )
@@ -1372,4 +1778,5 @@ app = create_app()
 
 
 if __name__ == "__main__":
+    start_room_scan_thread()     # 방 등록을 대기 없이 하려고 평소에 최근 스캔을 모아 둔다
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))

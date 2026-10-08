@@ -17,6 +17,23 @@
 #include "caafs_socket.h"
 #include "caafs_struct.h"
 
+/*
+ * 화면 배치(행 번호). 주변 WiFi 목록이 2행부터 최대 WIFI_CONTEXT_NEEDED 줄을
+ * 쓰고 바로 아래 구분선이 오므로, 그 뒤 행들은 목록 길이 기준으로 계산한다.
+ *   0행            : 시각·동작 표시
+ *   1 ~ N+2행      : [WIFI] 목록과 위아래 구분선
+ *   N+4, N+5행     : 연결된 WiFi
+ *   N+7행          : 스캔 실패 표시
+ */
+#define TUI_WIFI_LIST_ROW 2
+#define TUI_CONNECTED_ROW (WIFI_CONTEXT_NEEDED + 4)
+#define TUI_SCAN_FAIL_ROW (WIFI_CONTEXT_NEEDED + 7)
+
+/* 스캔 주기(초). 30 → 15 — 방을 나간 뒤 판정이 바뀌기까지의 시간을 줄인다.
+ * 스캔 한 번에 sleep(5) 가 들어가므로 여유가 있다. 신선도 임계(90초)와는 무관.
+ * 스캔 중 몇 초는 연결된 WiFi 처리량이 잠깐 떨어질 수 있다 — 문제가 되면 30 으로 되돌린다 */
+#define WIFI_SCAN_INTERVAL_SEC 15
+
 /*============================ socket =============================*/
 
 /* Aggregator에 데이터를 전송하기 위한 소켓 */
@@ -48,6 +65,45 @@ static int set_socket(void)
 }
 
 /*============================ WIFI =============================*/
+
+/*
+ * 세기 내림차순으로 정렬된 목록에서 WIFI_SIGNAL_FLOOR 이상인 앞부분 개수.
+ * 정렬돼 있으므로 "뒤를 자르는 것" 이고, 그래서 "빈 항목이 목록 끝" 계약이 유지된다.
+ */
+static int count_above_floor(const Wifi *wifis, int count)
+{
+    int n = 0;
+    while (n < count && wifis[n].signal >= WIFI_SIGNAL_FLOOR) {
+        n++;
+    }
+    return n;
+}
+
+/*
+ * wpa_supplicant 가 사라진 AP 를 "스캔 1번 안 보이면" 바로 지우게 한다(기본 2번).
+ * 기본값이면 방을 나간 뒤에도 옛 AP 가 스캔 두 번 동안 목록에 남는다.
+ * 매 주기 다시 거는 이유 — wpa_supplicant 가 재시작되면 설정이 기본값으로 돌아간다.
+ * 연결 중인 AP 는 wpa_supplicant 가 만료시키지 않으므로 연결은 끊기지 않는다.
+ * 반환: 1 = OK, 0 = 실패(판정이 느려질 뿐 계속 돈다)
+ */
+static int set_bss_expiration(void)
+{
+    FILE *fp = popen("wpa_cli set bss_expiration_scan_count 1 2>/dev/null", "r");
+    if (fp == NULL) {
+        return 0;
+    }
+
+    char line[128] = {0};
+    int ok = 0;
+    /* 출력은 "Selected interface ..." 다음 줄에 OK/FAIL 이 온다 */
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (strncmp(line, "OK", 2) == 0) {
+            ok = 1;
+        }
+    }
+    pclose(fp);
+    return ok;
+}
 
 /* 신호 세기를 내림차순으로 정렬하기 위한 비교 함수 */
 static int cmp(const void *a, const void *b)
@@ -149,17 +205,24 @@ static int scan_wifi(Wifi *wifis)
           sizeof(Wifi),
           cmp);
 
-    int print_count =
-        count >= WIFI_CONTEXT_NEEDED
-            ? WIFI_CONTEXT_NEEDED
-            : count;
+    /* 화면에는 공유 메모리로 보내는 것과 같은 목록(하한 이상, 최대 N개)을 그린다 */
+    int print_count = count_above_floor(wifis, count);
+    if (print_count > WIFI_CONTEXT_NEEDED) {
+        print_count = WIFI_CONTEXT_NEEDED;
+    }
 
     mvprintw(1,
              0,
              "============================== [WIFI] ==============================");
 
+    /* 직전 스캔이 더 많았으면 그 줄과 구분선이 남으므로 목록 영역을 먼저 지운다 */
+    for (int row = TUI_WIFI_LIST_ROW; row <= TUI_WIFI_LIST_ROW + WIFI_CONTEXT_NEEDED; row++) {
+        move(row, 0);
+        clrtoeol();
+    }
+
     for (int i = 0; i < print_count; i++) {
-        mvprintw(i + 2,
+        mvprintw(TUI_WIFI_LIST_ROW + i,
                  0,
                  "[WIFI] BSSID: %s, %d dBm, SSID: %s",
                  wifis[i].bssid,
@@ -167,7 +230,7 @@ static int scan_wifi(Wifi *wifis)
                  wifis[i].ssid);
     }
 
-    mvprintw(print_count + 2,
+    mvprintw(TUI_WIFI_LIST_ROW + print_count,
              0,
              "====================================================================");
 
@@ -314,14 +377,17 @@ static int send_wifi_context(const Wifi *wifis,
     event.type = WIFI;
     event.timestamp = time(NULL);
 
+    /* 공유 메모리로는 하한 이상만 보낸다. 나머지 칸은 memset 으로 0 → 목록 끝 */
+    int send_count = count_above_floor(wifis, wifi_count);
+
     memcpy(event.data.wifi_context.Wifis,
            wifis,
-           sizeof(Wifi) * wifi_count);
+           sizeof(Wifi) * send_count);
 
     scan_connected_wifi(
         &event.data.wifi_context.connected_Wifi,
         wifis,
-        wifi_count
+        wifi_count          /* 연결 AP 세기는 하한과 무관하게 전체에서 찾는다 */
     );
 
     ssize_t result =
@@ -368,16 +434,16 @@ static int send_connected_wifi_event(const Wifi *scanned_wifis,
         scanned_count
     );
 
-    mvprintw(9,
+    mvprintw(TUI_CONNECTED_ROW,
              0,
              "===================== [CONNECTED WIFI] =====================");
 
     if (event.data.connected_Wifi.bssid[0] == '\0') {
-        mvprintw(10,
+        mvprintw(TUI_CONNECTED_ROW + 1,
                  0,
                  "(not connected)                                      ");
     } else {
-        mvprintw(10,
+        mvprintw(TUI_CONNECTED_ROW + 1,
                  0,
                  "BSSID: %s, SSID: %s, Signal: %d dBm",
                  event.data.connected_Wifi.bssid,
@@ -430,7 +496,7 @@ int main(void)
     }
 
     struct itimerspec timer_spec = {
-        .it_interval = {30, 0},
+        .it_interval = {WIFI_SCAN_INTERVAL_SEC, 0},
         .it_value = {1, 0}
     };
 
@@ -495,6 +561,9 @@ int main(void)
 
         refresh();
 
+        /* 스캔 전에 만료 설정을 다시 건다. 결과는 0행 오른쪽에 표시 */
+        mvprintw(0, 50, "bss_exp=1 %s", set_bss_expiration() ? "OK  " : "FAIL");
+
         int wifi_count =
             scan_wifi(wifis);
 
@@ -512,12 +581,11 @@ int main(void)
             consecutive_scan_failures++;
 
             /*
-             * 12행에 찍는 이유 — 1행은 scan_wifi() 가 성공할 때마다 그리는
-             * 구분선 자리이고(:145 부근), 2~7행은 AP 목록, 9·10행은 전송
-             * 상태가 쓴다. 겹치면 복구 직후 한 주기 동안 구분선이 지워진 채
-             * 남는다.
+             * TUI_SCAN_FAIL_ROW 에 찍는 이유 — 위쪽은 AP 목록·구분선과
+             * 연결 WiFi 표시가 쓴다(파일 머리 화면 배치 참고). 겹치면 복구
+             * 직후 한 주기 동안 구분선이 지워진 채 남는다.
              */
-            mvprintw(12,
+            mvprintw(TUI_SCAN_FAIL_ROW,
                      0,
                      "[WIFI] scan failed (%d) - retry next cycle",
                      consecutive_scan_failures);
@@ -529,7 +597,7 @@ int main(void)
             if (consecutive_scan_failures > 0) {
                 consecutive_scan_failures = 0;
 
-                move(12, 0);
+                move(TUI_SCAN_FAIL_ROW, 0);
                 clrtoeol();
                 refresh();
             }

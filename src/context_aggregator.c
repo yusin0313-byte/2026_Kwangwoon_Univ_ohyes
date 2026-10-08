@@ -21,7 +21,17 @@ static struct sockaddr_un addr;
 
 static int set_socket_env(void)
 {
-    unlink(AGGREGATOR_SOCKET);
+    /* 지난 실행이 남긴 소켓 파일을 지운다.
+       /tmp 는 sticky 라 다른 계정이 만들어 둔 파일은 못 지운다 — 그 경우 아래 bind 가
+       "Address already in use" 로만 실패해 원인이 안 보이므로 여기서 먼저 알린다. */
+    if (unlink(AGGREGATOR_SOCKET) == -1 && errno != ENOENT) {
+        fprintf(stderr,
+                "[SOCKET] cannot remove %s: %s\n"
+                "         another account may have created it. check: ls -l %s\n",
+                AGGREGATOR_SOCKET,
+                strerror(errno),
+                AGGREGATOR_SOCKET);
+    }
 
     fprintf(stdout, "Aggregator's set_socket()\n");
     fprintf(stdout, "Aggregator sock_path: %s\n", AGGREGATOR_SOCKET);
@@ -44,9 +54,16 @@ static int set_socket_env(void)
              "%s",
              AGGREGATOR_SOCKET);
 
-    if (bind(aggregator_sock_fd,
-             (struct sockaddr *)&addr,
-             sizeof(addr)) < 0) {
+    /* 소켓 파일 권한은 bind 시점의 umask 를 따른다(unix(7)).
+       077 로 두면 srwx------ — 같은 계정과 root(sudo 로 뜨는 wifi_detector)만 보낼 수 있다.
+       bind 뒤 chmod 하면 그 사이에 틈이 생기므로 umask 로 처음부터 좁혀 만든다. */
+    mode_t old_umask = umask(077);
+    int bind_result = bind(aggregator_sock_fd,
+                           (struct sockaddr *)&addr,
+                           sizeof(addr));
+    umask(old_umask);
+
+    if (bind_result < 0) {
         fprintf(stderr,
                 "[SOCKET] bind failed: %s\n",
                 strerror(errno));
@@ -69,9 +86,23 @@ static int shm_init(void)
 {
     fprintf(stdout, "shm settings.\n");
 
+    /* 이름이 이미 있으면 먼저 지운다. 누가 만들었든 그 객체를 이어 쓰지 않기 위해서다.
+       /dev/shm 도 sticky 라 다른 계정이 만든 것은 못 지운다 — 그러면 시작하지 않는다. */
+    if (shm_unlink(SHM_NAME) == -1 && errno != ENOENT) {
+        fprintf(stderr,
+                "[SHM] cannot remove %s: %s\n"
+                "      another account may own it. check: ls -l /dev/shm%s\n",
+                SHM_NAME,
+                strerror(errno),
+                SHM_NAME);
+        return -1;
+    }
+
+    /* O_EXCL — 지운 직후 다른 프로세스가 같은 이름을 만들었으면 EEXIST 로 실패한다.
+       O_EXCL 이 없으면 이미 있는 객체를 그대로 열고, 권한 인자 0600 은 무시된다. */
     int fd_shm =
         shm_open(SHM_NAME,
-                 O_CREAT | O_RDWR,
+                 O_CREAT | O_EXCL | O_RDWR,
                  0600);
 
     if (fd_shm < 0) {
@@ -113,9 +144,28 @@ static int shm_init(void)
 
     memset(curr_context, 0, shm_size);
 
+    /* 이전 실행이 세마포어를 쥔 채 죽었으면 값 0 인 채 남아 있다. 먼저 지워 항상 새로 만든다.
+       다른 계정이 만든 것이라 못 지우면 시작하지 않는다 — 이어 쓰면 그 계정이 세마포어를 쥔다.
+       이미 떠 있는 FUSE 데몬은 옛 세마포어·공유 메모리 객체를 계속 쥐므로 같이 다시 띄워야 한다. */
+    if (sem_unlink(SEM_NAME) == -1 && errno != ENOENT) {
+        fprintf(stderr,
+                "[SHM] cannot remove semaphore %s: %s\n"
+                "      another account may own it. check: ls -l /dev/shm/sem.%s\n",
+                SEM_NAME,
+                strerror(errno),
+                SEM_NAME + 1);
+
+        munmap(curr_context, shm_size);
+        curr_context = NULL;
+
+        close(fd_shm);
+        return -1;
+    }
+
+    /* O_EXCL — glibc sem_open 은 O_EXCL 이 없으면 이미 있는 파일을 그대로 연다. */
     shm_sema =
         sem_open(SEM_NAME,
-                 O_CREAT,
+                 O_CREAT | O_EXCL,
                  0600,
                  1);
 

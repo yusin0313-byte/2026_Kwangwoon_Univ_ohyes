@@ -181,15 +181,17 @@ bash QA/autorun/run.sh --only 1              # auto_run/auto_close 조합 테스
 
 | 파일 | 역할 |
 |---|---|
-| `QA/테스트_매트릭스.md` | 모듈·기능 127개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
+| `QA/테스트_매트릭스.md` | 모듈·기능 135개 항목 전수 목록. **기능을 추가하면 여기에 항목을 추가한다** |
 | `QA/수동_체크리스트.md` | 하드웨어·GUI 등 사람이 직접 봐야 하는 것 (정본) |
 | `QA/manual_qa.sh` | 위 체크리스트를 대화형으로 진행. 자동 가능한 건 스크립트가 하고 사람은 `p/f/h/s` 판정만 |
-| `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다. **값과 신선도는 독립이다** — 값을 안 줘도 갱신시각은 찍히고(감지기는 "0개" 를 보고한다), 감지기 정지는 `--stale <축>` 으로 명시할 때만 만들어진다. `--show` 가 축별 신선도를 같이 보여준다 (2026-09-20 변경) |
+| `QA/tools/fake_context.py` | 공유 메모리에 가짜 문맥 주입 — **WiFi 동글·USB 없이 문맥 조건을 검증**한다. **값과 신선도는 독립이다** — 값을 안 줘도 갱신시각은 찍히고(감지기는 "0개" 를 보고한다), 감지기 정지는 `--stale <축>` 으로 명시할 때만 만들어진다. `--show` 가 축별 신선도를 같이 보여준다 (2026-09-20 변경). `--wifi` 항목마다 `BSSID=dBm` 으로 AP 별 세기를 줄 수 있다(2026-10-01 추가 — 방 조건 e2e 용) |
 | `QA/tools/fake_wpa_cli.sh` | PATH 를 가로채 **WiFi 스캔 실패를 주입**한다 — `wifi_detector` 재시도(`C2-1`) 확인용. `sudo env "PATH=..."` 로 띄워야 먹는다 (2026-09-20 추가) |
 | `QA/tools/qa_lib.sh` | e2e 공통 함수(마운트·assert·집계) |
 | `QA/tools/stale_read_probe.py` | 열어 둔 fd 를 잡은 채 **페이지 캐시를 버리며** 읽는다 — 안 버리면 `caf_read` 가 호출되지 않아 낡아도 계속 읽힌다(`E27`). `08_stale_read` 가 쓴다 (2026-09-22 추가) |
+| `QA/tools/hold_sema.py` | 세마포어 `/caafs_sema` 를 **잡고 버티거나(`hold <초>`) 잡은 채 죽는다(`die`)** — 대기 상한(`E30`) 손 확인용. `die` 뒤에는 `./test.sh stop` 이나 수집기·데몬 재시작으로만 풀린다 (2026-09-23 추가) |
+| `QA/tools/wifi_survey.sh` | 방 안·복도·옆방에서 `wpa_cli` 스캔 → **WiFi 상위 W개 겹침으로 방 안팎이 갈리는지** 판정(`scan <장소>` / `report [W]` / `fingerprint <방안 지점...>` 세기 지문). 2026-09-23 측정 — 겹침 방식은 문 앞에서 불안정, 세기 지문(방 안 두 곳 등록)은 방 안 거리 4~11 / 문 앞 17~19 로 갈림. 설계안 `plans/PLAN_wifi_세기지문_방구분_2026-09-23.md`(착수 미정), 결과 `QA/.wifi_survey/*.csv` 는 BSSID 가 남으니 커밋 금지 (2026-09-23 추가) |
 | `QA/autorun/` | `auto_run`/`auto_close` 를 **USB 없이** 15가지 조건으로 검증 → `QA/.last_autorun.md` |
-| `QA/e2e/01~08_*.sh` | 시나리오별 자동 검증. `08` 은 **열어 둔 fd** 가 문맥이 낡으면 막히는지 본다(`E26`) |
+| `QA/e2e/01~10_*.sh` | 시나리오별 자동 검증. `08` 은 **열어 둔 fd** 가 문맥이 낡으면 막히는지 본다(`E26`). `09` 는 세마포어가 갇혀도 데몬·API 가 안 멈추는지 본다(`E30`, 2026-09-23 추가). `10` 은 방 조건 `room:` 의 안·사이(직전 유지)·밖·낡음(`D20`, 2026-10-01 추가·우분투 PASS 7) |
 
 주의사항:
 
@@ -255,6 +257,22 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   `process_detector`. 각각 독립적으로 동작하며 신호 소스 하나씩을 폴링한다(D-Bus를 통한 BlueZ,
   `wpa_cli`, 기본 라우트/VPN 인터페이스, `libudev`, `/proc`). 결과를 `DetectorType`으로 태그된
   `DGRAM_Event`로 만들어 aggregator 소켓에 `sendto()`한다.
+  감지기가 **누구에게(wpa_supplicant·BlueZ·udev·커널) 어떤 통로로(제어 소켓·D-Bus·netlink·`/proc`)** 묻는지와
+  "어떻게 수집하나요" 예상 질문은 `Doc/claude/감지기_정보원.md`에 있다(2026-10-08 작성).
+  감지기별 수집 수단·패키지·권한·측정 해상도·상한·제약은 `Doc/claude/감지기_사양.md`에 있다
+  (2026-09-27 작성 — 예: `wifi:` 조건은 가장 센 AP 16개(`WIFI_CONTEXT_NEEDED`, 2026-09-30 5 → 16)하고만 비교하고, `subnet:`은 호스트 IP 문자열 완전 일치다).
+  **WiFi 로 장소를 판정하는 방식 전체(현재 규칙·한계·계획·예상 질문)는 `Doc/claude/WiFi_장소판정.md`**,
+  계획 정본은 `plans/PLAN_wifi_장소판정_2026-09-30.md`다(2026-09-30 작성 — 감지기 정리 → K-of-N → 검증 측정 → 방 등록 4단계).
+  **1단계는 코드에 들어갔다**(2026-09-30 우분투 확인 — 빌드·`make test` 통과, `bss_exp=1 OK`, 핫스팟을 끄면 빠르게 사라짐.
+  `make qa` 는 `09_sema_timeout` 1건 FAIL(WiFi 무관, 별도 확인). `wifi_detector` 가 15초 주기로 스캔하고,
+  -80 dBm(`WIFI_SIGNAL_FLOOR`) 미만은 공유 메모리로 안 보내며, 매 주기 `wpa_cli set bss_expiration_scan_count 1` 을 건다.
+  15초 스캔이 연결된 WiFi 통신을 방해하면 `WIFI_SCAN_INTERVAL_SEC` 를 30 으로 되돌린다).
+  **2단계(`wifi` 의 `min<K>` K-of-N)도 코드에 들어갔다**(2026-09-30 우분투 확인 — `make test` 통과·e2e `02` PASS 14·`npm test` 19 통과·웹 UI 확인. 판정 네 곳이 같은 규칙이다:
+  `policy_eval.c` `wifi_min_k()`/`wifi_matches()`, `api_server.py` `split_wifi_condition()`/`_wifi_condition_matches()`,
+  `external_app.py` `_split_wifi_condition()`/`_matches_wifi_condition()`, 프론트 `src/frontend/src/wifiCondition.js`.
+  **판정 쪽 파이썬 두 곳은 이제 연결 AP 를 `wifi` 후보에 넣지 않는다**(C 와 맞춤). 확인은 `make test`·`make qa`·
+  `cd src/frontend && npm test`. 웹 UI 기본 K 는 **여유(n−K) 1 을 남긴다**(n=3→2, 4 이상→3, 여유 0 이면 경고 — 2026-09-30 정지 측정 근거, `npm test` 재실행 필요).
+  3단계(측정)는 연구실·집 일부 완료, 4단계(방 등록)는 착수 전).
 
   **값이 안 변해도 주기적으로 보내야 한다**(2026-09-20 확인 — `gateway_detector.c:272`는 30초
   주기마다 변화 여부와 무관하게 보내고, `dev_detector.c:327`은 udev 이벤트가 없어도 10초마다
@@ -333,6 +351,9 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   - **조건이 `X`(무제약)인 축은 검사하지 않는다.** 안 그러면 감지기 없이 도는
     `./test.sh webui` 구성과 시간 조건만 쓰는 정책까지 전부 잠긴다.
   - 갱신시각이 `0`(감지기가 한 번도 안 뜸)이거나 **미래**인 것도 stale로 친다.
+  - **하드웨어가 없는 축을 정책에 쓰면 그 기기에서는 항상 차단된다**(2026-09-27 확인 — WiFi 감지기는
+    스캔 실패 시 안 보내고 BT 감지기는 어댑터가 없으면 종료해 갱신시각이 멈춘다. 의도된 fail-close이니
+    WiFi·BT 없는 데스크톱에서는 그 축을 `X`로 두면 된다).
   - 그래서 `gateway_detector`(30초)와 `dev_detector`(10초)의 **주기 재전송이 전제 조건**이다.
     값이 안 변해도 보내야 조용한 축이 오판으로 잠기지 않는다.
   - **막힌 이유가 팝업에서 구분된다** (2026-09-22 — 차단 세 경로(`caf_read`·`caf_open`·
@@ -348,10 +369,18 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
     FUSE 기본 설정이라 같은 fd 로 같은 오프셋을 다시 읽으면 `caf_read` 가 **호출되지
     않는다.** `posix_fadvise(DONTNEED)` 로 캐시를 버리면 막히고 안 버리면 계속 읽힌다.
     **"열어놓고 나가기" 가 작은 파일에서는 그대로 뚫린다** — `caf_open` 에서
-    `fi->direct_io = 1` 이면 닫히나 성능·`mmap` 영향을 봐야 해서 보류.
-    매트릭스 `E27`, `기타/고칠것_우선순위.md` P0-38).
-  - **`api_server.py`의 미리보기와 `external_app.py`의 `auto_run`은 신선도를 보지 않는다** —
-    웹 UI 표시·자동 실행이 데몬 판정과 갈린다(매트릭스 `F10`·`H19`).
+    `fi->direct_io = 1` 이면 닫히나 ~~성능·`mmap` 영향을 봐야 해서 보류.~~
+    **안 켜기로 했다**(2026-09-23 결정 — 범위 밖 한계로 두고 `README.md` 위협 모델
+    "이미 읽어간 데이터" 행이 그 한계다. 켜야 하면 `caf_open` 한 줄 + 성능·`mmap` 확인).
+    매트릭스 `E27` 🔒, `기타/할일_원본/고칠것_우선순위.md` P0-38).
+  - **`api_server.py`의 미리보기는 신선도를 보지 않는다** — 웹 UI 표시가 데몬 판정과 갈린다
+    (매트릭스 `F10`).
+  - **`external_app.py`의 `auto_run`/`auto_close`는 신선도를 본다**(2026-09-30 구현, 우분투 미확인 —
+    `make test-python`·`make qa-autorun` 을 돌려야 한다. 매트릭스 `H19`). 임계는
+    `CONTEXT_TIMEOUT_SEC` 로 **`policy_eval.c:381-385` 의 사본**이라 한쪽을 바꾸면 다른 쪽도 바꾼다.
+    참조 축이 낡으면 "판단 불가"로 열지 않고 `auto_close` 창은 닫는다(`auto_close` 가 아니면
+    `triggered` 유지 — 다시 신선해져도 재오픈 안 함). 문맥 API 가 **2회 연속** 실패해도 같다
+    (`CONTEXT_FAIL_LIMIT`, 시간 조건만 쓰는 정책은 계속 판정). 계획서 `plans/PLAN_auto_run_신선도_2026-09-30.md`.
 
   정책 검사가 걸린 콜백은 `open`/`read`/`write`/`truncate`/`create`/`unlink`/`rename`/`mkdir`/
   `rmdir`/`chmod`/`readdir`(hide)/`getattr`·`opendir`(hide 계열만 `-ENOENT`)/`setxattr`·
@@ -375,6 +404,10 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   - **`setxattr`/`removexattr`**(`:1732`, `:1823`) — `user.cafs.policy`는 문맥과 무관하게
     무조건 `-EACCES`다. **마운트를 통해서는 정책을 못 바꾼다**(`api_server.py`는 백업 경로로
     직접 쓰므로 영향 없음). 다른 이름의 xattr은 일반 수정 정책 판정을 거친다.
+    **읽기도 막는다**(2026-09-30 추가, 2026-10-01 우분투 확인 — `caf_getxattr`은 `user.cafs.policy`면 `-ENODATA`,
+    `caf_listxattr`은 목록에서 그 이름을 뺀다. 정책 조건(BSSID·MAC·방 지문)이 위치 정보라서다.
+    ext4의 `trusted.*`처럼 마운트 사용자에게는 없는 것으로 보인다. 데몬·`api_server.py`·`external_app.py`·
+    QA(`qa_backing_path`)는 백킹을 읽으므로 영향 없음. 매트릭스 `E32`, e2e `02` 케이스 9)
   - **`copy_file_range`**(`:1866`) — 원본·사본 양쪽을 판정한 뒤 커널 복사를 돌리고,
     첫 조각(`off_out == 0`)에서 **원본의 정책 xattr을 사본에 승계한다.** 핸들러가 없으면
     커널이 read/write로 폴백하지만, 구현한 이상 여기서 직접 판정해야 우회가 안 생긴다.
@@ -448,11 +481,28 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   (2026-09-23 추가·실측 — 100B·1MB 시작 거부, 세그먼트 없음 정상 마운트. `테스트결과/09231509/`).
   **세그먼트가 없으면(수집기 미실행) 예전처럼 마운트한다.** 마운트 뒤 `shm_attach()`에서도
   한 번 더 보고, 그때 다르면 종료 대신 매핑만 하지 않는다(정책 파일 거부).
+  **이름 선점도 막는다**(2026-09-30 구현, 우분투 미확인 — 매트릭스 `E31`). 수집기는 시작할 때
+  공유 메모리 객체·세마포어를 지우고 `O_EXCL` 로 새로 만들며, **못 지우면(다른 계정 소유) 시작하지
+  않는다.** 수집기 소켓은 umask 077 로 `bind` 해 `srwx------`(같은 계정·root 만 전송). 데몬은
+  `shm_open` 이 `ENOENT` 외로 실패하거나 소유자가 자기 계정이 아니면(`shm_owner_ok()`) 시작을
+  거부한다. **그래서 수집기를 재시작하면 데몬도 재시작해야 한다** — 데몬은 `caf_init` 에서 한 번만
+  붙어 옛 객체를 보다가 90초 안에 전부 stale 로 차단된다(결함 아님). 같은 계정의 다른 프로세스는
+  범위 밖이다. 손 확인은 `QA/수동_체크리스트.md` §5-1, 계획서 `plans/PLAN_공유메모리_선점방지_2026-09-30.md`.
   크기가 다른 것은 **수집기와 데몬이 서로 다른 `caafs_struct.h`로 빌드됐다**는 뜻이다 —
   루트 `Makefile`의 `%.o:%.c` 규칙에 헤더 의존성이 없어 헤더만 바꾸면 둘 다 재빌드되지 않고,
   한쪽 `.c`만 고치면 그쪽만 새 헤더로 빌드된다. **헤더를 바꿨으면 `make clean && make`.**
   `fake_context.py`는 `api_server.py`의 `ctypes` 사본으로 크기를 정하므로, 사본이 어긋나면
   e2e 에서 데몬이 안 뜬다. 크기는 같고 필드 순서·타입만 다른 경우는 못 잡는다.
+  **세마포어 대기에는 상한이 있다**(2026-09-23 구현, 우분투 미확인 — 매트릭스 `E30`).
+  데몬 `shm_snapshot()`은 `sem_timedwait` 200ms(`SHM_SEMA_TIMEOUT_MS`), `api_server.py`는
+  `acquire(timeout=0.2)`다. 못 얻으면 데몬은 문맥 없이 판정해 **문맥 조건이 있는 정책 줄만
+  `DENY`(`CONTEXT_TIMEOUT`)**, 시간 조건만 있는 줄은 평소대로이고 판정마다 200ms가 걸린다.
+  API는 `{"error": …}`를 돌려준다. **수집기는 시작할 때 `sem_unlink`로 옛 세마포어를 버린다** —
+  쥔 채 죽어 값 0 으로 남은 것을 새로 만들기 위해서다. 그래서 **수집기만 다시 띄우면 데몬도
+  다시 띄워야 한다**(떠 있는 데몬은 옛 세마포어를 계속 쓴다). `./test.sh stop`은 끝에
+  `/dev/shm/caafs_context`·`sem.caafs_sema`를 지운다. 재현은 `QA/tools/hold_sema.py`, 자동 검사는
+  e2e `09_sema_timeout` — **둘 다 아직 우분투에서 안 돌렸다.** `make clean && make` 뒤
+  `make test-c`·`make test-python`·`make qa`를 돌려야 한다(`test_fuse_integration.c`의 가로채기도 바뀌었다).
 - **`include/policy_eval.h`**는 `enum PolicyStatus`, 액션 문자열 상수
   `POLICY_ACTION_CONTEXT_TIMEOUT`(`"CONTEXT_TIMEOUT"`), `policy_eval_line()`과
   `policy_eval_line_at()`을 선언한다. 구현은 `src/policy_eval.c`에 있고 `caafs_daemon`과
@@ -479,7 +529,7 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
 | 필드 | 의미 | 값 예시 |
 |---|---|---|
 | `start` / `end` | 시각 범위, 쉼표로 여러 구간. `H` 또는 `H:MM` — **분은 두 자리·1분 단위**. 분을 안 적으면 00분(`18` = 18:00) | `9,13` / `09:15,22:30` |
-| `wifi` | 주변 WiFi BSSID 목록 | `aa:bb:cc:dd:ee:ff` |
+| `wifi` | 주변 WiFi BSSID 목록. 첫 항목에 `min<K>` 를 두면 **물리 AP K 대 이상**(로컬 관리 MAC 제외, 앞 5바이트가 같으면 한 대). 없으면 하나만 맞아도 참(2026-09-30 추가·우분투 확인 — 매트릭스 `D18`) | `min3,aa:bb:cc:dd:ee:ff,…` |
 | `bt` | 주변 블루투스 MAC 목록 | `11:22:33:44:55:66` |
 | `process` | 실행 중 프로세스 경로 목록 | `/usr/bin/chrome` |
 | `network` | 접두어 있는 네트워크 조건 | `gw:<mac>`, `subnet:<cidr>`, `vpn:on`/`vpn:off`, `connected_wifi:<bssid>`, `connected_bt:<mac>` |
@@ -495,6 +545,16 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
 - `show`는 명시적 허용이며, 부모 폴더의 제한 상속을 현재 노드에서 끊는 override 역할을 한다.
 - 어느 조건 필드든 `X`(또는 빈 값)이면 "제약 없음" / 항상 매칭됨을 뜻한다. 조건들은 전부 **AND**로
   결합된다.
+- **필드 안의 값끼리는 OR** 다 — 단 **`network` 필드는 접두어(종류)가 다르면 AND, 같으면 OR** 다
+  (2026-09-30 변경, 2026-10-01 우분투 확인 — 전에는 전부 OR 라 `gw:…,vpn:on` 이 "둘 중 하나" 였고 지금은 "둘 다".
+  판정 세 곳 `network_matches()`·`_network_condition_matches()`·`_matches_network_condition()` 이 같은 규칙.
+  매트릭스 `D19`). 접두어 없는 값은 값 전체가 한 종류라 문맥에 없으면 불일치다
+- **`network` 의 `room:` 토큰(방 조건)** — `room:<이름>~<범위>~<BSSID12자리>=<dBm>;…` 처럼 **지문을 정책 안에** 담는다
+  (2026-10-01 판정 코어 구현·우분투 확인. 같은 날 등록 API·`auto_run` 도 구현·우분투 확인(`make test` 파이썬 151 통과, e2e `02` PASS 16) — 웹 UI 는 정책 폼의 방 조건(`RoomSelector`, `src/frontend/src/roomCondition.js`)이다 — 같은 날 `npm test`·빌드·e2e `10_room` 통과, **실제 방에서 안·밖이 갈리는지는 미확인**(`QA/수동_체크리스트.md` §5-3). API: `POST /api/room-capture`(이름·범위 → 최근 스캔으로 지문을 만들어 **서버 메모리에만** 두고 `ref`), `GET /api/room-capture/<ref>`(pending 이면 다시 시도), `GET /api/rooms?path=`(이름 목록). 정책 저장 때 `room:이름@ref`·`room:이름` 을 서버가 지문으로 바꿔 넣고, 모든 응답에서는 `room:이름` 으로 줄인다(지문은 브라우저로 안 나간다). `room:` 정책은 미리보기 불가. 파이썬 판정은 `src/room_match.py` 하나를 api_server·external_app 이 같이 쓴다(C 와 같은 규칙·같은 테스트 표).
+  계획 `plans/PLAN_wifi_방등록_2026-09-30.md` 묶음 3, 매트릭스 `D20`). 계산은 `src/room_match.c`(순수 함수:
+  거리·중앙값·3상태), 상태(최근 3회 스캔·지문별 직전 안/밖)는 데몬 `daemon_room_judge()` 가 들고
+  `policy_set_room_judge()` 로 `policy_eval.c` 에 등록한다(등록이 없으면 상태 없이 "거리 ≤ T_in"). 범위 좁게 8/12·보통 10/14·넓게 12/16,
+  신선도는 `wifi_updated_at`(90초). **`src/room_match.c` 가 생겨 `make clean && make` 가 필요하다**
 - 시간 범위는 넘어갈 수 있다: `start > end`이면 `분 >= start || 분 <= end`로 매칭한다(밤을 넘기는
   범위). **밤을 넘긴 구간에 요일 조건이 걸리면 시작한 날의 요일로 판정한다**
   (`policy_eval.c:200` — 금요일 23시 시작 구간은 토요일 새벽까지 "금요일"이다).
@@ -524,8 +584,12 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
   (`policy_eval_line()`, FUSE 데몬과 C 테스트가 공유), Python의 `api_server.py`
   (`parse_policy_string()` / `format_policy_string()`), 그리고 `external_app.py`의
   `ContextRegistry._parse_policy()`. 포맷을 바꾸면 셋 다 맞춰야 한다.
-- `auto_run` / `auto_close`는 FUSE 데몬이 아니라 `external_app.py`가 집행한다(마운트 경로를 주기적으로
-  재스캔 → 전 문맥 AND 평가 → `xdg-open`, 문맥 이탈 시 창 종료).
+- `auto_run` / `auto_close`는 FUSE 데몬이 아니라 `external_app.py`가 집행한다(**백킹 디렉터리**
+  `CAAFS_DATA_ROOT`(기본 `/tmp/fuse_root`)를 10초마다 재스캔 → 신선도·전 문맥 AND 평가 → `xdg-open`,
+  문맥 이탈·낡음 시 창 종료). **여는 경로도 백킹 경로라 데몬을 거치지 않는다** — `deny`·`read_only`·
+  `CONTEXT_TIMEOUT` 이 이 흐름에는 안 걸리고 `external_app` 판정이 전부다
+  (2026-09-30 확인 — `external_app.py:16`, `test.sh:6,315`. 예전 문구 "마운트 경로" 는 틀렸다).
+  판정·열기·닫기는 `_monitor_tick()` 한 주기 함수에 있다.
   **닫을 때는 파일명으로 창을 다시 찾는다**(`find_windows_for_file()`, 2026-08-25 변경) — 열 때
   잡아둔 창 ID 를 쓰면 LibreOffice 로고 창을 닫게 되어 `.docx`/`.pptx` 가 안 닫혔다. `wmctrl -ic`
   뒤에는 반환값이 아니라 **창이 실제로 사라졌는지**를 다시 조회해 판정한다(저장 대화상자에 막히면
@@ -541,7 +605,9 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
   다시 띄운다. `import uno` 는 **함수 안에서** 한다 — `python3-uno` 가 없는 PC 에서
   최상단 import 는 모듈 전체를 죽여 `auto_run` 과 팝업까지 못 쓰게 만든다.
   한계: 사용자가 LibreOffice 를 **먼저** 열어 두면 단일 인스턴스라 리스너가 안 붙고,
-  `read_only` 가 같이 걸린 파일은 `store()` 를 데몬이 막아 대화상자가 다시 뜬다.
+  ~~`read_only` 가 같이 걸린 파일은 `store()` 를 데몬이 막아 대화상자가 다시 뜬다.~~
+  (2026-09-30 — 백킹 경로로 열므로 데몬이 `store()` 를 볼 수 없어 성립하지 않을 가능성이 높다.
+  우분투에서 `read_only`+`auto_close` `.docx` 를 수정 후 이탈시켜 확인할 것)
   UNO 호출에는 타임아웃이 없다.
   **재스캔은 점(`.`)으로 시작하는 디렉터리를 통째로 건너뛴다**(`refresh_registry()`의
   `dirs[:] = [d for d in dirs if not d.startswith('.')]`). 숨김 폴더 안의 파일에 `auto_run`을
@@ -569,3 +635,20 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
 `test.sh`/`Run_All.sh`/`qa_lib.sh`는 전부 `CAAFS_LOG_FILE`을 명시한다. 로그는 **실행할 때마다
 새로 시작**하고 직전 것은 `fuse_log.txt.1`로 남는다. 경위는
 `트러블슈팅/2026-08-18_fuse_log가_루트에_쌓인다.md`.
+
+## 프로젝트 산출물 (`산출물/`)
+
+회사 프로젝트 형식의 단계별 산출물 17종(수행계획서·요구사항 정의서·추적표·아키텍처/상세/인터페이스/데이터/화면
+설계서·테스트 계획/결과서·설치/운영/사용자 매뉴얼·보안 위협분석서·위험 관리대장·완료 보고서)이 있다
+(2026-09-26 작성 — 코드 기준 요약본이며 정본은 이 파일·헤더·`QA/테스트_매트릭스.md` 등이다. 목록과 정본 관계는
+`산출물/00_산출물_목록.md`). 요구사항 ID(`FR-*`/`NFR-*`)와 이슈 ID(`IS-*`)는 여기서만 쓴다.
+**기능·결함 상태가 바뀌면 `03`(추적표)·`10`(결과서)·`15`(관리대장)를 같이 고친다.**
+팀원·일정·승인자는 `(작성 필요)` 로 비어 있다.
+
+## 할 일·고칠 것 (`기타/`)
+
+**정본은 `기타/미해결_현황_2026-09-30.md` 하나다**(2026-09-30 이관 — 옛 `고칠것_우선순위.md`·`다음_할일`·
+`까먹을까봐`·`아이디어_백로그`·`완성도_점검` 은 `기타/할일_원본/`, 검토 문서는 `기타/검토/` 에 동결했다.
+새 항목·상태 변경은 현황 문서에만 적는다). 위쪽은 우선순위별 한 줄, 가운데는 상세, 맨 아래 부록이
+끝난 것·기각·원본 위치다. 옛 번호 `#n` 은 그대로 쓰고 새 항목은 `N`n, 탐지기 확장안
+(`Doc/claude/CAAFS_탐지기_확장_계획.pdf`)은 `X`n 이다. 원본 문서는 지우거나 고치지 않고 취소선·덧붙이기만 한다.

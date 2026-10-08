@@ -39,3 +39,9 @@ fuse_log.txt.1
 # QA/autorun 산출물 (시험 문서·케이스별 리포트·종합표)
 QA/.autorun/
 QA/.last_autorun.md
+
+# QA/tools/wifi_survey.sh 측정 결과 (건물 AP 의 BSSID·SSID 포함)
+QA/.wifi_survey/
+
+# 웹 Claude 에 올릴 사본 번들 (웹붙여넣기/만들기.sh 로 생성)
+/웹붙여넣기/

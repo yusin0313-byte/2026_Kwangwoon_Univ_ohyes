@@ -38,6 +38,13 @@ enum PolicyStatus {
  * context 가 NULL 이면 CTX_STALE_ALL 이다. */
 unsigned int policy_context_stale_mask(const Context *context, time_t now);
 
+/* 방 조건(network 칸의 room: 토큰) 판정 함수. 1 = 그 방 안, 0 = 밖.
+ * 3상태(사이 구간에서 직전 유지)는 상태가 필요해 FUSE 데몬이 자기 함수를 등록한다
+ * (fuse_passthrough.c 의 daemon_room_judge). 등록이 없으면(테스트 등) 상태 없이
+ * "지금 스캔 한 번의 거리 ≤ T_in" 으로 판정한다. 토큰 형식은 include/room_match.h. */
+typedef int (*policy_room_judge_fn)(const char *room_token, const Context *context);
+void policy_set_room_judge(policy_room_judge_fn judge);
+
 /* Evaluate one serialized policy line against a context snapshot.
  * current_minute 은 하루 기준 분(0~1439) 이다 — 시(hour)가 아니다.
  * 정책의 시간 값은 "H" 또는 "H:M" 이며, 분을 안 적으면 00분이다.

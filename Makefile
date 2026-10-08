@@ -14,7 +14,7 @@ LDFLAGS_FUSE := -lpthread -lrt $(shell pkg-config --libs fuse3)
 
 # [소스 및 오브젝트]
 SRCS_CTX  := src/context_aggregator.c
-SRCS_FUSE := src/fuse_passthrough.c src/policy_eval.c
+SRCS_FUSE := src/fuse_passthrough.c src/policy_eval.c src/room_match.c
 
 OBJS_CTX  := $(SRCS_CTX:.c=.o)
 OBJS_FUSE := $(SRCS_FUSE:.c=.o)

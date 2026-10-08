@@ -105,6 +105,30 @@ def split_csv(raw_value):
     return [item.strip() for item in raw_value.split(",") if item.strip()]
 
 
+def split_wifi_entries(raw_value, default_signal):
+    """--wifi 값을 [(BSSID, 세기)] 로. 항목마다 `BSSID=dBm` 으로 세기를 따로 줄 수 있다.
+
+    방 조건(room:)은 AP 별 세기로 판정하므로 AP 마다 다른 세기가 필요하다.
+    `=` 가 없으면 --wifi-signal 값을 쓴다(예전 호출과 같다).
+    세기가 정수가 아니거나 0 이면 ValueError — 0 은 '목록 끝' 표시라 쓸 수 없다.
+    """
+    entries = []
+    for item in split_csv(raw_value):
+        bssid, sep, signal_text = item.partition("=")
+        bssid = bssid.strip()
+        if not sep:
+            entries.append((bssid, default_signal))
+            continue
+        try:
+            signal = int(signal_text.strip())
+        except ValueError:
+            raise ValueError(f"세기가 정수가 아닙니다: {item}")
+        if signal == 0:
+            raise ValueError(f"세기에 0 을 쓸 수 없습니다: {item}")
+        entries.append((bssid, signal))
+    return entries
+
+
 def is_aggregator_running():
     """context_aggregator 가 떠 있는지 확인한다. 판단 불가면 False."""
     try:
@@ -285,10 +309,11 @@ def build_context(args):
     stale_axes = parse_stale_axes(args.stale)
 
     # --- 주변 WiFi -------------------------------------------------------
-    wifi_list = split_csv(args.wifi)[:WIFI_CONTEXT_NEEDED]
-    for index, bssid in enumerate(wifi_list):
+    # 항목마다 BSSID=dBm 으로 세기를 줄 수 있다(방 조건용). 형식 검사는 main() 이 먼저 했다
+    wifi_list = split_wifi_entries(args.wifi, args.wifi_signal)[:WIFI_CONTEXT_NEEDED]
+    for index, (bssid, signal) in enumerate(wifi_list):
         context.Wifis[index].bssid = to_bytes(bssid, 18)
-        context.Wifis[index].signal = args.wifi_signal   # 0 이면 안 됨 (위 주석 참고)
+        context.Wifis[index].signal = signal   # 0 이면 안 됨 (위 주석 참고)
         context.Wifis[index].ssid = to_bytes(f"QA_AP_{index}", 33)
     # 값이 없어도 갱신시각은 찍는다 — AP 가 안 잡히는 곳에서도 감지기는 돈다
     context.wifi_updated_at = axis_updated_at(stale_axes, "wifi", now)
@@ -552,7 +577,13 @@ def build_parser():
     mode.add_argument("--unlink", action="store_true", help="공유 메모리·세마포어 제거")
 
     axes = parser.add_argument_group("문맥 축 (지정하지 않은 축은 비워진다)")
-    axes.add_argument("--wifi", help=f"주변 WiFi BSSID, 쉼표 구분 (최대 {WIFI_CONTEXT_NEEDED})")
+    axes.add_argument(
+        "--wifi",
+        help=(
+            f"주변 WiFi BSSID, 쉼표 구분 (최대 {WIFI_CONTEXT_NEEDED}). "
+            "AP 별 세기는 BSSID=dBm (예: 00:11:22:33:44:01=-50,00:11:22:33:44:02=-60)"
+        ),
+    )
     axes.add_argument("--connected-wifi", help="연결된 WiFi BSSID")
     axes.add_argument("--bt", help=f"주변 BT MAC, 쉼표 구분 (최대 {MAX_BT_DEVICE})")
     axes.add_argument("--connected-bt", help=f"연결된 BT MAC, 쉼표 구분 (최대 {MAX_CONNECTED_BT})")
@@ -628,6 +659,13 @@ def main():
             "       0 으로 채운 항목은 조건 검사에서 보이지 않습니다.",
             file=sys.stderr,
         )
+        return 2
+
+    # --wifi 의 AP 별 세기(BSSID=dBm) 형식 검사 — 공유 메모리에 쓰기 전에 막는다
+    try:
+        split_wifi_entries(args.wifi, args.wifi_signal)
+    except ValueError as error:
+        print(f"[중단] --wifi: {error}", file=sys.stderr)
         return 2
 
     if args.clear:
