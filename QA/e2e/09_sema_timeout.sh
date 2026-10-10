@@ -241,7 +241,9 @@ qa_case "5. 수집기를 다시 띄우면 세마포어가 새로 만들어진다
         qa_info "context_aggregator 가 없어 건너뜀 — make"
     else
         # 가짜 터미널에서 2초만 띄웠다 내린다. 시작할 때 sem_unlink → 새로 만든다.
-        ( cd "$QA_ARTIFACTS" && TERM=xterm timeout -s TERM 2 \
+        # --foreground 필수 — 없으면 timeout 이 script 를 백그라운드로 돌려 터미널을 못 잡고
+        # 수집기를 아예 못 띄운다(로그가 비고 세마포어가 안 바뀐다).
+        ( cd "$QA_ARTIFACTS" && TERM=xterm timeout --foreground -s TERM 2 \
               script -qfc "$QA_ROOT/context_aggregator" /dev/null ) \
               >"$QA_ARTIFACTS/aggregator.log" 2>&1
         # script 가 죽어도 자식이 남을 수 있다 — 남으면 뒤이은 e2e 의 사전 점검에 걸린다

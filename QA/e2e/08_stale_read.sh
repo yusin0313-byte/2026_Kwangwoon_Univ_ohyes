@@ -65,14 +65,16 @@ assert_open_fd_blocks_when_stale() {
 }
 
 # 열어 둔 fd 에 대해 **정책만** 바꿨을 때 막히는지 본다(E28).
-# 정책은 백킹 파일에 직접 쓴다 — 웹 UI 와 같은 경로라 데몬은 변화를 모르고,
-# read 판정 캐시의 TTL(1초)로만 막힌다. 대기 창을 2초로 좁혀 둔 이유는 probe 머리 주석.
+# 정책은 백킹 파일에 직접 쓰고, 웹 UI 처럼 정책 세대 토큰도 올린다 — 데몬은 토큰이
+# 바뀌어야 정책 파싱 캐시를 버린다. 대기 창을 2초로 좁혀 둔 이유는 probe 머리 주석.
 assert_open_fd_blocks_when_policy_changes() {
     local relative_path="$1" policy="$2" label="$3"
     local probe output status
 
     probe="$QA_LIB_DIR/stale_read_probe.py"
-    output="$(python3 "$probe" --policy \
+    # 토큰 파일 위치를 데몬과 맞춘다(qa_lib.sh 가 데몬에 넘기는 값과 같은 파일)
+    output="$(CAAFS_POLICY_GENERATION_FILE="$QA_POLICY_GENERATION_FILE" \
+              python3 "$probe" --policy \
                   "$(qa_view_path "$relative_path")" \
                   "$QA_LIB_DIR/fake_context.py" "$OTHER_BSSID" \
                   "$(qa_backing_path "$relative_path")" "$policy" 2>&1)"
@@ -87,7 +89,7 @@ assert_open_fd_blocks_when_policy_changes() {
         *) qa_fail "$label" \
                    "정책을 걸면 2초 안에 EACCES" \
                    "$output" \
-                   "src/fuse_passthrough.c read_policy_status — 캐시 TTL(cached_at)" ;;
+                   "src/fuse_passthrough.c policy_cache_sync_external_generation — 정책 세대 토큰" ;;
     esac
 }
 # ---------------------------------------------------------------------------

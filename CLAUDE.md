@@ -264,7 +264,7 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   **WiFi 로 장소를 판정하는 방식 전체(현재 규칙·한계·계획·예상 질문)는 `Doc/claude/WiFi_장소판정.md`**,
   계획 정본은 `plans/PLAN_wifi_장소판정_2026-09-30.md`다(2026-09-30 작성 — 감지기 정리 → K-of-N → 검증 측정 → 방 등록 4단계).
   **1단계는 코드에 들어갔다**(2026-09-30 우분투 확인 — 빌드·`make test` 통과, `bss_exp=1 OK`, 핫스팟을 끄면 빠르게 사라짐.
-  `make qa` 는 `09_sema_timeout` 1건 FAIL(WiFi 무관, 별도 확인). `wifi_detector` 가 15초 주기로 스캔하고,
+  ~~`make qa` 는 `09_sema_timeout` 1건 FAIL(WiFi 무관, 별도 확인).~~ (2026-10-10 확인 — 테스트 스크립트 문제였고 고쳤다, `make qa` FAIL 0) `wifi_detector` 가 15초 주기로 스캔하고,
   -80 dBm(`WIFI_SIGNAL_FLOOR`) 미만은 공유 메모리로 안 보내며, 매 주기 `wpa_cli set bss_expiration_scan_count 1` 을 건다.
   15초 스캔이 연결된 WiFi 통신을 방해하면 `WIFI_SCAN_INTERVAL_SEC` 를 30 으로 되돌린다).
   **2단계(`wifi` 의 `min<K>` K-of-N)도 코드에 들어갔다**(2026-09-30 우분투 확인 — `make test` 통과·e2e `02` PASS 14·`npm test` 19 통과·웹 UI 확인. 판정 네 곳이 같은 규칙이다:
@@ -385,7 +385,14 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   정책 검사가 걸린 콜백은 `open`/`read`/`write`/`truncate`/`create`/`unlink`/`rename`/`mkdir`/
   `rmdir`/`chmod`/`readdir`(hide)/`getattr`·`opendir`(hide 계열만 `-ENOENT`)/`setxattr`·
   `removexattr`/`copy_file_range`다. 이 중 셋은 성격이 다르다:
-  - **`read`**(`:1521`) — 이미 열어 둔 파일도 문맥이 바뀌면 여기서 막힌다. 매 read마다
+  - **`read`**(`:1521`) — 이미 열어 둔 파일도 문맥이 바뀌면 여기서 막힌다.
+    **(2026-10-10 확인 — 아래 판정 캐시·TTL 1초는 머지로 없어졌다. 지금 `read_policy_status()`
+    (`:2963`)는 매 read 판정하고, **정책 파싱 캐시**만 쓴다. 이 캐시는 정책 세대 토큰 파일
+    (`CAAFS_POLICY_GENERATION_FILE`, 기본 `/tmp/caafs-policy-generation`)이 바뀔 때만 버려진다
+    — `api_server.py`·`qa_set_policy` 는 쓸 때 토큰을 올리므로 즉시 반영되고, 토큰 없이 백킹에
+    직접 `setfattr` 하면 다른 토큰 갱신·데몬 재시작 전까지 반영이 안 된다. 직접 쓰는 도구는
+    `src/policy_generation.py` 의 `begin/finish_policy_cache_update()` 로 감싸면 된다)**
+    ~~매 read마다
     조상까지 xattr을 훑지 않도록 `read_policy_status()`(`:1477`)가 `(문맥 세대, 경로) → 판정`을
     `__thread` 1엔트리로 캐시하고, `ctx_watch()`가 변화를 감지하면 `ctx_generation`을 올려
     무효화한다. **반영 지연은 문맥 변화 최대 0.2초, 정책 변경 최대 1초**.
@@ -393,7 +400,7 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
     웹 UI 의 정책 변경(백킹 파일에 직접 씀, `E28`)과 `ctx_watch` 정지(세대가 영영 안 올라
     fail-open, `E29`). 전체 스택에서는 `process_detector` 가 1초마다 보내 세대가 이미 매초
     오르므로 부하 차이가 없다. 2026-09-23 우분투 확인 — `make test-c` PASS, e2e PASS 77 / FAIL 0,
-    정책을 건 뒤 열어 둔 fd 가 0.4초 만에 막혔다).
+    정책을 건 뒤 열어 둔 fd 가 0.4초 만에 막혔다).~~
     **세대를 올리는 조건은 넷이다**(2026-09-20 확장) — 문맥 **값** 변화(`memcmp`), **낡음 상태**
     변화(`policy_context_stale_mask()`, `policy_eval.c:401`), **스냅샷 실패**(전 축 낡음으로
     취급), **분 경계**(시간 조건은 분 해상도라 1분마다 재평가). 판정이 값·신선도·현재
@@ -493,7 +500,7 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   한쪽 `.c`만 고치면 그쪽만 새 헤더로 빌드된다. **헤더를 바꿨으면 `make clean && make`.**
   `fake_context.py`는 `api_server.py`의 `ctypes` 사본으로 크기를 정하므로, 사본이 어긋나면
   e2e 에서 데몬이 안 뜬다. 크기는 같고 필드 순서·타입만 다른 경우는 못 잡는다.
-  **세마포어 대기에는 상한이 있다**(2026-09-23 구현, 우분투 미확인 — 매트릭스 `E30`).
+  **세마포어 대기에는 상한이 있다**(2026-09-23 구현, 2026-10-10 우분투 확인 — e2e `09` PASS 17. 매트릭스 `E30`).
   데몬 `shm_snapshot()`은 `sem_timedwait` 200ms(`SHM_SEMA_TIMEOUT_MS`), `api_server.py`는
   `acquire(timeout=0.2)`다. 못 얻으면 데몬은 문맥 없이 판정해 **문맥 조건이 있는 정책 줄만
   `DENY`(`CONTEXT_TIMEOUT`)**, 시간 조건만 있는 줄은 평소대로이고 판정마다 200ms가 걸린다.
@@ -501,8 +508,8 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   쥔 채 죽어 값 0 으로 남은 것을 새로 만들기 위해서다. 그래서 **수집기만 다시 띄우면 데몬도
   다시 띄워야 한다**(떠 있는 데몬은 옛 세마포어를 계속 쓴다). `./test.sh stop`은 끝에
   `/dev/shm/caafs_context`·`sem.caafs_sema`를 지운다. 재현은 `QA/tools/hold_sema.py`, 자동 검사는
-  e2e `09_sema_timeout` — **둘 다 아직 우분투에서 안 돌렸다.** `make clean && make` 뒤
-  `make test-c`·`make test-python`·`make qa`를 돌려야 한다(`test_fuse_integration.c`의 가로채기도 바뀌었다).
+  e2e `09_sema_timeout`(2026-10-10 확인 — 케이스 5 는 `timeout --foreground` 가 있어야 수집기가 뜬다.
+  스크립트를 고쳐 `make qa` 전체 PASS 106 / FAIL 0).
 - **`include/policy_eval.h`**는 `enum PolicyStatus`, 액션 문자열 상수
   `POLICY_ACTION_CONTEXT_TIMEOUT`(`"CONTEXT_TIMEOUT"`), `policy_eval_line()`과
   `policy_eval_line_at()`을 선언한다. 구현은 `src/policy_eval.c`에 있고 `caafs_daemon`과

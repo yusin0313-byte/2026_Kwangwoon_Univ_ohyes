@@ -339,9 +339,9 @@ class PriorityPreviewTests(unittest.TestCase):
         self.assertTrue(api_server._time_matches("09:30", "10:30", 10 * 60 + 30))
         self.assertFalse(api_server._time_matches("09:30", "10:30", 10 * 60 + 31))
 
-        # legacy 정수 시각의 끝은 해당 시각의 59분까지다.
-        self.assertTrue(api_server._time_matches("9", "18", 18 * 60 + 59))
-        self.assertFalse(api_server._time_matches("9", "18", 19 * 60))
+        # 분을 안 적은 옛 값은 00분이다 — 끝이 18 이면 18:00 까지
+        self.assertTrue(api_server._time_matches("9", "18", 18 * 60))
+        self.assertFalse(api_server._time_matches("9", "18", 18 * 60 + 1))
 
         # 밤을 넘기는 구간도 분 단위
         self.assertTrue(api_server._time_matches("22:30", "06:00", 6 * 60))
@@ -566,6 +566,55 @@ def _no_xattr(_path, _key):
     raise OSError(61, "No data available")
 
 
+def _authenticated_client(testcase):
+    """관리자 인증(서명 토큰 교환 → 세션·CSRF)을 마친 test client 를 돌려준다.
+
+    /api/policy 는 관리자 인증 뒤에만 쓸 수 있다. 저장 경로를 시험하는 테스트는
+    이 client 를 써야 401 이 아니라 원래 보려던 응답을 받는다.
+    """
+    # 기존 CRUD 회귀 테스트도 실제 서명 교환을 거쳐 인증 경계 안에서 실행한다.
+    key_directory = tempfile.TemporaryDirectory()
+    testcase.addCleanup(key_directory.cleanup)
+    private_key = Ed25519PrivateKey.generate()
+    public_key_path = Path(key_directory.name) / "public.pem"
+    public_key_path.write_bytes(private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+    app = api_server.create_app({
+        "TESTING": True,
+        "CAAFS_POLICY_MANAGER_PUBLIC_KEY": str(public_key_path),
+        "CAAFS_AUTH_PROCESS_UID": 4242,
+    })
+    client = app.test_client()
+    now = int(time.time())
+    payload = {
+        "jti": f"route-tests-authorization-{time.time_ns()}",   # 한 프로세스에서 여러 번 불러도 겹치지 않게
+        "iat": now,
+        "exp": now + 300,
+        "aud": "caafs-policy-manager",
+        "action": "open",
+        "target_uid": 4242,
+        "server_instance": app.extensions["caafs_admin_auth"].instance_id,
+    }
+    payload_bytes = json.dumps(
+        payload, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    token = ".".join((
+        base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii"),
+        base64.urlsafe_b64encode(private_key.sign(payload_bytes)).rstrip(b"=").decode("ascii"),
+    ))
+    exchange = client.post(
+        "/api/auth/exchange",
+        json={"token": token},
+        headers={"Origin": "http://127.0.0.1:5173"},
+    )
+    testcase.assertEqual(200, exchange.status_code)
+    client.environ_base["HTTP_ORIGIN"] = "http://127.0.0.1:5173"
+    client.environ_base["HTTP_X_CSRF_TOKEN"] = exchange.get_json()["csrf_token"]
+    return client
+
+
 class RoomApiTests(unittest.TestCase):
     """방 등록 — 지문은 서버 안에만 있고 브라우저에는 이름·상태만 간다."""
 
@@ -625,7 +674,10 @@ class RoomApiTests(unittest.TestCase):
         with mock.patch.object(api_server.os, "getxattr", side_effect=_no_xattr, create=True), \
                 mock.patch.object(api_server, "read_policy_blob", return_value=blob), \
                 mock.patch.object(api_server.os, "setxattr", create=True) as setxattr:
-            response = self.client.post("/api/policy", json=payload)
+            # 정책 저장은 관리자 인증이 필요하다 — 테스트당 한 번만 교환한다
+            if not hasattr(self, "auth_client"):
+                self.auth_client = _authenticated_client(self)
+            response = self.auth_client.post("/api/policy", json=payload)
         written = setxattr.call_args[0][2].decode() if setxattr.called else None
         return response, written
 
@@ -755,7 +807,7 @@ class WifiKOfNTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / "file.txt"
             target.touch()
-            client = api_server.app.test_client()
+            client = _authenticated_client(self)   # 정책 저장은 관리자 인증이 필요하다
             base = {"target_file": str(target), "policy_root": root, "rule_id": "r1",
                     "start": "X", "end": "X", "bt": "X", "action": "deny"}
             # 기기 A 두 BSSID + 로컬 관리 MAC → 물리 AP 1대. min2 는 거부
@@ -781,46 +833,7 @@ class PolicyApiRouteTests(unittest.TestCase):
     with create=True; everything else (paths, JSON body) is real."""
 
     def setUp(self):
-        # 기존 CRUD 회귀 테스트도 실제 서명 교환을 거쳐 인증 경계 안에서 실행한다.
-        self.key_directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.key_directory.cleanup)
-        self.private_key = Ed25519PrivateKey.generate()
-        public_key_path = Path(self.key_directory.name) / "public.pem"
-        public_key_path.write_bytes(self.private_key.public_key().public_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo,
-        ))
-        self.app = api_server.create_app({
-            "TESTING": True,
-            "CAAFS_POLICY_MANAGER_PUBLIC_KEY": str(public_key_path),
-            "CAAFS_AUTH_PROCESS_UID": 4242,
-        })
-        self.client = self.app.test_client()
-        now = int(time.time())
-        payload = {
-            "jti": "existing-route-tests-authorization-0001",
-            "iat": now,
-            "exp": now + 300,
-            "aud": "caafs-policy-manager",
-            "action": "open",
-            "target_uid": 4242,
-            "server_instance": self.app.extensions["caafs_admin_auth"].instance_id,
-        }
-        payload_bytes = json.dumps(
-            payload, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-        token = ".".join((
-            base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii"),
-            base64.urlsafe_b64encode(self.private_key.sign(payload_bytes)).rstrip(b"=").decode("ascii"),
-        ))
-        exchange = self.client.post(
-            "/api/auth/exchange",
-            json={"token": token},
-            headers={"Origin": "http://127.0.0.1:5173"},
-        )
-        self.assertEqual(200, exchange.status_code)
-        self.client.environ_base["HTTP_ORIGIN"] = "http://127.0.0.1:5173"
-        self.client.environ_base["HTTP_X_CSRF_TOKEN"] = exchange.get_json()["csrf_token"]
+        self.client = _authenticated_client(self)
 
     def _base_payload(self, target_file, policy_root, **overrides):
         payload = {

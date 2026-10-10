@@ -10,8 +10,10 @@
 
 - 기본(stale) 모드 — 값은 그대로 두고 갱신시각만 민다(= 감지기가 멎은 상태). E26
 - --policy 모드   — 문맥은 그대로 두고 **백킹 파일에 정책만 건다**(= 웹 UI 가 정책을
-                    저장한 상태). 데몬은 이 변화를 모르므로 read 판정 캐시의 TTL(1초)
-                    로만 막힌다. E28
+                    저장한 상태). 웹 UI(api_server.py)와 똑같이 정책 세대 토큰
+                    (CAAFS_POLICY_GENERATION_FILE)을 UPDATING → COMMITTED 로 올린다.
+                    데몬은 이 토큰이 바뀌어야 정책 파싱 캐시를 버린다 — 토큰 없이
+                    xattr 만 쓰면 반영되지 않는다. E28
 
 종료 코드
     0  BLOCKED         바뀐 뒤 차단됐다 (정상)
@@ -27,13 +29,21 @@ import subprocess
 import sys
 import time
 
+# 웹 UI 와 같은 토큰 발행 함수를 쓰려고 저장소 루트를 import 경로에 넣는다
+# (QA/tools/ → 저장소 루트). 파일 위치는 CAAFS_POLICY_GENERATION_FILE 환경변수로 받는다.
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+from src.policy_generation import (  # noqa: E402
+    begin_policy_cache_update,
+    finish_policy_cache_update,
+)
+
 # ctx_watch 폴링이 0.2초다. 넉넉히 4초까지 기다린다.
 POLL_INTERVAL_SEC = 0.2
 MAX_WAIT_STEPS = 20
 
-# --policy 모드는 2초까지만 기다린다. 더 기다리면 **고치기 전 코드도 통과한다** —
-# 문맥을 주입하고 5초가 지나면 process 축이 낡으면서 세대가 올라 캐시가 깨지기 때문이다.
-# TTL 은 1초라 2초면 충분하다.
+# --policy 모드는 2초까지만 기다린다. 토큰이 바뀌면 다음 read 에서 바로 반영되므로
+# 2초면 충분하다. 길게 기다리면 문맥 쪽 변화(5초 뒤 process 축 낡음 등)로 막혀
+# "정책 변경이 반영됐다" 와 구분이 안 된다.
 POLICY_MAX_WAIT_STEPS = 10
 
 # 분 경계에서도 세대가 오른다(시간 조건용). 검사 도중 분이 바뀌면 역시 고치기 전
@@ -100,13 +110,20 @@ def run_policy(view_path, fake_context, bssid, backing_path, policy):
     read_once = open_reader(view_path)
 
     try:
-        read_once()   # 여기서 read 판정 캐시가 찬다
+        read_once()   # 여기서 정책 파싱 캐시가 찬다(정책 없음)
     except OSError as error:
         print("PREMISE_FAILED errno=%d" % error.errno)
         return 2
 
-    # 웹 UI 와 같은 경로 — 데몬을 거치지 않고 백킹 파일에 직접 쓴다
-    os.setxattr(backing_path, "user.cafs.policy", policy.encode())
+    # 웹 UI 와 같은 경로 — 데몬을 거치지 않고 백킹 파일에 직접 쓰되,
+    # api_server.py 처럼 앞뒤로 정책 세대 토큰을 올려 데몬에 변경을 알린다
+    token = begin_policy_cache_update()
+    committed = False
+    try:
+        os.setxattr(backing_path, "user.cafs.policy", policy.encode())
+        committed = True
+    finally:
+        finish_policy_cache_update(token, committed=committed)
 
     return wait_until_blocked(read_once, POLICY_MAX_WAIT_STEPS)
 

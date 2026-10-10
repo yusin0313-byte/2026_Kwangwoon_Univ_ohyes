@@ -366,12 +366,13 @@ static void test_e6_time_lookup_failure_is_a_daemon_decision(void)
 {
     section("E6 — 시간 조회 실패 시 fail-open (F-9)");
 
-    /* 음수 시각은 조건 유무와 무관하게 불일치다.
+    /* 시간 조건이 X 면 시각을 보지 않는다 — 잘못된 시각이어도 정책은 그대로 적용된다
+       (fail-close. 시간과 무관한 정책이 시계 오류로 풀리면 안 된다).
        데몬은 이 값을 넘기지 않는다 — fuse_passthrough.c:526 이 0시 0분·월요일(iso 1)로
        초기화하고, 시각 조회가 실패해도 로그만 남긴 채 그 값으로 계속 평가한다. */
-    expect("E6-1", "시각=-1 은 시간 무제약 정책도 발동시키지 않는다",
+    expect("E6-1", "시각=-1 이어도 시간 무제약 정책은 적용된다",
            policy_eval_line("r|X|X|X|X|X|X|X|deny", -1, NULL, NULL, 0),
-           POLICY_ALLOW);
+           POLICY_DENY);
 
     /* 시간 조건이 있으면 음수 시각은 당연히 불일치 */
     expect("E6-2", "시간 조건이 있으면 시각=-1 은 불일치",

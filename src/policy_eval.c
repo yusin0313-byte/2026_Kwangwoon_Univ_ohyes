@@ -339,7 +339,7 @@ static int wifi_min_k(const char *values)
     return k;
 }
 
-static int wifi_condition_is_valid(char *list)
+static int wifi_condition_is_valid(const char *list)
 {
     const char *values = NULL;
     if (!parse_context_condition(list, &values)) return 0;
@@ -465,7 +465,7 @@ static int room_token_inside(const char *token, const Context *context)
 }
 
 /* network 필드의 room: 토큰 형식 검사 — 틀리면 그 줄은 잘못된 조건(모드와 무관하게 무시) */
-static int network_condition_is_valid(char *list)
+static int network_condition_is_valid(const char *list)
 {
     const char *values = NULL;
     if (!parse_context_condition(list, &values)) return 0;

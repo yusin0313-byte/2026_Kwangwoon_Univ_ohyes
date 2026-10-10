@@ -301,6 +301,8 @@ static void test_readdir_rechecks_context_generation(void)
     shm_context = &test_context;
     shm_sema = &test_semaphore;
     ctx_generation = 100;
+    /* wifi 축을 신선하게 둔다 — 0 이면 갱신시간 초과로 조건과 무관하게 DENY 다 */
+    test_context.wifi_updated_at = time(NULL);
 
     make_directory("/readdir_context");
     make_file("/readdir_context/switch.txt");
@@ -324,6 +326,7 @@ static void test_readdir_rechecks_context_generation(void)
     assert(!contains_entry(&blocked_entries, "switch.txt"));
 
     memset(&test_context, 0, sizeof(test_context));
+    test_context.wifi_updated_at = time(NULL);   /* 값만 지우고 신선도는 유지 */
     ctx_generation++;
 
     DirectoryEntries after_entries = {0};
@@ -346,6 +349,8 @@ static void test_readdir_refreshes_context_during_listing(void)
     shm_context = &test_context;
     shm_sema = &test_semaphore;
     ctx_generation = 200;
+    /* wifi 축을 신선하게 둔다 — 0 이면 갱신시간 초과로 조건과 무관하게 DENY 다 */
+    test_context.wifi_updated_at = time(NULL);
 
     make_directory("/readdir_context_mid");
     make_file("/readdir_context_mid/one.txt");
@@ -418,6 +423,8 @@ static void test_conditional_child_miss_continues_to_parent(void)
     shm_context = &test_context;
     shm_sema = &test_semaphore;
     ctx_generation = 300;
+    /* wifi 축을 신선하게 둔다 — 0 이면 갱신시간 초과로 조건과 무관하게 DENY 다 */
+    test_context.wifi_updated_at = time(NULL);
 
     make_directory("/conditional_parent");
     make_file("/conditional_parent/file.txt");
@@ -445,19 +452,21 @@ static void test_read_cache_rejects_previous_context_generation(void)
     shm_context = &test_context;
     shm_sema = &test_semaphore;
     ctx_generation = 350;
+    /* wifi 축을 신선하게 둔다 — 0 이면 갱신시간 초과로 조건과 무관하게 DENY 다 */
+    test_context.wifi_updated_at = time(NULL);
 
     make_file("/read_context.txt");
     set_policy("/read_context.txt",
                "wifi|X|X|AA:BB:CC:DD:EE:FF|X|deny");
-    assert(read_policy_status("/read_context.txt") == POLICY_ALLOW);
-    assert(read_policy_status("/read_context.txt") == POLICY_ALLOW);
+    assert(read_policy_status("/read_context.txt", NULL, 0) == POLICY_ALLOW);
+    assert(read_policy_status("/read_context.txt", NULL, 0) == POLICY_ALLOW);
 
     snprintf(test_context.Wifis[0].bssid,
              sizeof(test_context.Wifis[0].bssid),
              "%s", "AA:BB:CC:DD:EE:FF");
     test_context.Wifis[0].signal = -40;
     ctx_generation++;
-    assert(read_policy_status("/read_context.txt") == POLICY_DENY);
+    assert(read_policy_status("/read_context.txt", NULL, 0) == POLICY_DENY);
 
     shm_context = NULL;
     shm_sema = NULL;
