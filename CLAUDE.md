@@ -253,6 +253,11 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   `/caafs_sema`로 보호됨)와 `curses` 기반 상태 TUI를 생성한다. Unix `SOCK_DGRAM` 소켓
   (`/tmp/aggregator_sock.sock`)을 `epoll`로 감시하며 각 감지기로부터 `DGRAM_Event` 메시지를 받아
   세마포어로 보호된 상태에서 공유 메모리의 해당 필드에 반영한다.
+  TUI 는 갱신마다 `draw_screen()` 이 `erase()` 후 위에서부터 누적 행으로 전부 다시 그린다(2026-10-13 변경, VM 미확인 —
+  고정 행 번호라 구역끼리 겹치고 줄어든 목록이 화면에 남던 것을 고쳤다. 높이가 모자라면 맨 아래 줄에 잘린 행 수가 뜨니
+  창을 키우면 된다. 값 확인은 화면보다 `GET /api/context`).
+  BT 구역은 장치마다 `NAME` 도 보여 준다(2026-10-13 추가, VM 미확인 — 감지기가 이미 BlueZ `Alias`/`Name` 을 채워 보내던 것을
+  화면에 출력만 했다. 비어 있으면 `-`, 이름 없는 장치는 BlueZ 기본 `Alias` 인 `AA-BB-…` 꼴로 보일 수 있다. `make` 만 다시 하면 된다).
 - **`detector/*.c`** → `bt_detector_dbus`, `wifi_detector`, `gateway_detector`, `dev_detector`,
   `process_detector`. 각각 독립적으로 동작하며 신호 소스 하나씩을 폴링한다(D-Bus를 통한 BlueZ,
   `wpa_cli`, 기본 라우트/VPN 인터페이스, `libudev`, `/proc`). 결과를 `DetectorType`으로 태그된
@@ -375,8 +380,8 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
     매트릭스 `E27` 🔒, `기타/할일_원본/고칠것_우선순위.md` P0-38).
   - **`api_server.py`의 미리보기는 신선도를 보지 않는다** — 웹 UI 표시가 데몬 판정과 갈린다
     (매트릭스 `F10`).
-  - **`external_app.py`의 `auto_run`/`auto_close`는 신선도를 본다**(2026-09-30 구현, 우분투 미확인 —
-    `make test-python`·`make qa-autorun` 을 돌려야 한다. 매트릭스 `H19`). 임계는
+  - **`external_app.py`의 `auto_run`/`auto_close`는 신선도를 본다**(2026-09-30 구현, 2026-10-10 우분투 확인 —
+    `make test-python` 통과, `make qa-autorun` 열기·닫기·재진입 정상. 매트릭스 `H19`). 임계는
     `CONTEXT_TIMEOUT_SEC` 로 **`policy_eval.c:381-385` 의 사본**이라 한쪽을 바꾸면 다른 쪽도 바꾼다.
     참조 축이 낡으면 "판단 불가"로 열지 않고 `auto_close` 창은 닫는다(`auto_close` 가 아니면
     `triggered` 유지 — 다시 신선해져도 재오픈 안 함). 문맥 API 가 **2회 연속** 실패해도 같다
@@ -438,6 +443,17 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   **정책 파일을 읽은 직후 5초 안에 만든 무관한 새 파일에도 붙는다**(알려진 오탐,
   `plans/PLAN_복사시_정책승계_2026-08-26.md` 4-2 미구현).
   동작 원리·상수 근거·경로 판별법은 `Doc/claude/복사시_정책승계.md` 에 그림과 함께 있다.
+
+  **저장 시 정책 보존**(2026-10-13 구현·우분투 확인 — 매트릭스 `E33`, LibreOffice `.pptx` 마운트 저장에서
+  `[POLICY_KEEP]` 확인, 원문 `테스트결과/10131711/`, 경위 `트러블슈팅/2026-10-13_저장하면_정책이_사라진다.md`) — 편집기는
+  "임시 파일 생성 → 쓰기 → `rename`(임시 → 원본)" 으로 저장해 원본 inode 와 함께 정책이
+  버려진다(LibreOffice 실측, `copy_hint` 는 5초가 지나 못 붙인다). 그래서 `caf_rename` 이
+  `rename()` 직전 `rename_keep_policy()` 로 **덮어쓰일 파일의 정책을 정책 없는 들어올 파일에
+  옮긴다**(`[POLICY_KEEP]` 로그). 들어올 파일에 자기 정책이 있으면 그쪽이 이기고,
+  옮기기에 실패하면 `rename` 을 거부한다(fail-close). **의도된 부수 효과: 정책 없는 파일로
+  `mv` 덮어쓰기해도 옛 정책을 물려받는다**(편집기 저장과 구분 불가, 보호가 느는 방향).
+  `auto_run` 으로 연 문서는 백킹 경로라 이 보존이 안 걸린다(`기타/미해결_현황_2026-09-30.md` N41).
+  확인은 `make clean && make`·`make test-c`·`bash QA/e2e/07_move_copy_policy.sh --only 8`.
 
   거부되거나 읽기 전용 제한에 걸린 접근은 Unix 데이터그램 소켓(`EXT_SOCK_PATH`, `/tmp/caafs_ext_sock`)을 통해
   `src/external_app.py`로도 전달되어 데스크톱 팝업을 띄우며, 공유 메모리 문맥이 바뀔 때마다

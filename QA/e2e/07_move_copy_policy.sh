@@ -4,17 +4,18 @@
 # QA-WHAT:  이동·복사 시 정책 거동  (Doc/claude/Questions.md 6번)
 # QA-NEEDS: 리눅스 + fuse3 (마운트). aggregator 는 꺼야 한다
 # QA-RUN:   bash QA/e2e/07_move_copy_policy.sh   (전체는 make qa-e2e)
-# QA-COVERS: E10(rename) E14(setxattr, 결함 F-1) E16(chown/utimens 미구현) M6
+# QA-COVERS: E10(rename) E14(setxattr, 결함 F-1) E16(chown/utimens 미구현) E33(저장 시 정책 보존) M6
 #
 # 07 — 이동·복사 시 정책 거동  (Doc/claude/Questions.md 6번)
 #
-# 검증 항목: E10(rename) E14(setxattr, 결함 F-1) E16(chown/utimens 미구현) M6
+# 검증 항목: E10(rename) E14(setxattr, 결함 F-1) E16(chown/utimens 미구현) E33(저장 시 정책 보존) M6
 #
 # 요약
 #   mv (마운트 내부)          정책이 따라간다   rename(2) 은 inode 를 유지
 #   cp (옵션 없음)            정책이 따라간다   데몬이 pid 로 원본을 이어 붙인다(승계)
 #   cp --preserve=xattr       정책이 따라간다   승계로 붙는다. --preserve 의 setxattr 자체는 막힌다
 #   cp -a                     실패하거나 경고   .chown/.utimens 미구현
+#   임시 → mv 덮어쓰기        정책이 남는다     caf_rename 이 덮어쓰일 파일 정책을 옮긴다(편집기 저장)
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/qa_lib.sh"
 
@@ -136,6 +137,34 @@ qa_case "7. 상속으로만 막힌 파일은 조건이 안 맞을 때 밖으로 
     qa_context --wifi "FF:FF:FF:FF:FF:FF"
     qa_assert_readable "dst/escaped.txt" "payload"
     qa_info "상속 기반 보호는 '조건이 맞지 않는 순간'의 이동 한 번으로 영구히 풀린다"
+fi
+
+# ---------------------------------------------------------------------------
+if qa_should_run 8; then
+qa_case "8. 편집기식 저장(임시 파일 → mv 덮어쓰기)에도 정책이 남는다 (N41)"
+
+    # LibreOffice 는 lu*.tmp 를 만들어 새 내용을 쓴 뒤 rename 으로 원본을 덮는다.
+    # 새 inode 라 xattr 이 없으므로, caf_rename 이 덮어쓰일 파일의 정책을 옮겨 붙여야 한다
+    # (rename_keep_policy). 케이스 2~5 와 무관한 파일을 써서 --only 8 로 돌릴 수 있다.
+    qa_mkfile "dst/save_doc.txt" "before"
+    # show — deny/read_only 면 rename_to 검사에서 먼저 막혀 이 경로까지 오지 않는다
+    qa_set_policy "dst/save_doc.txt" "r_s|X|X|show"
+    inode_before="$(stat -c '%i' "$(qa_backing_path dst/save_doc.txt)")"
+
+    # copy_hint(5초)가 대신 붙여 주는 것을 배제하려고 원본을 읽지 않고 임시 파일을 만든다
+    printf 'after' > "$(qa_view_path dst/lu_save.tmp)"
+    qa_assert_rename_ok "dst/lu_save.tmp" "dst/save_doc.txt"
+
+    inode_after="$(stat -c '%i' "$(qa_backing_path dst/save_doc.txt)")"
+    if [ "$inode_before" != "$inode_after" ]; then
+        qa_pass "원본이 새 inode 로 교체됐다 ($inode_before → $inode_after)"
+    else
+        qa_fail "rename 덮어쓰기인데 inode 가 그대로다" \
+                "inode 변경" "$inode_before 그대로" \
+                "이 케이스의 전제가 깨졌다 — 재현 방식을 확인할 것"
+    fi
+    qa_assert_policy_present "dst/save_doc.txt"
+    qa_assert_readable "dst/save_doc.txt" "after"
 fi
 
 qa_report

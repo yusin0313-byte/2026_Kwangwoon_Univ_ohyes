@@ -2139,6 +2139,93 @@ static void copy_hint_apply(const char *path, const char *fullpath)
 }
 
 /*===========================================================================
+ * 저장 시 정책 보존
+ *
+ *   편집기(LibreOffice·gedit 등)는 원본을 직접 덮어쓰지 않고
+ *
+ *     ① 같은 폴더에 임시 파일 생성 (예: lu102081pfc9.tmp)
+ *     ② 새 내용을 임시 파일에 기록
+ *     ③ rename(임시 → 원본 이름)   ← 원본 inode 는 버려지고 임시 inode 가 이름을 차지
+ *
+ *   으로 저장한다(안전 저장). xattr 은 inode 에 붙어 있어서 ③ 뒤 원본 이름에는
+ *   정책 없는 새 inode 가 남는다 — 저장 한 번에 deny 보호가 풀린다.
+ *   copy_hint(TTL 5초)는 문서를 연 뒤 편집하는 동안 이미 만료돼 있어 못 막는다
+ *   (2026-10-13 우분투 실측 — 열기 15:10:29, 임시 파일 생성 15:10:39).
+ *   그래서 ③ 직전에 덮어쓰이는 파일의 정책을 들어오는 파일에 옮겨 붙인다.
+ *
+ *   의도된 부수 효과(2026-10-13 확정): 정책 없는 파일로 정책 있는 파일을
+ *   mv 덮어쓰기해도 결과 파일은 덮어쓰인 파일의 정책을 물려받는다.
+ *   데몬은 편집기 저장과 mv 를 구분할 수 없고, 보호가 늘어나는 방향이라 수용한다.
+ *===========================================================================*/
+
+/* rename 직전에 덮어쓰일 파일(to)의 정책을 들어올 파일(from)에 옮겨 붙인다.
+   반환: 0 = 옮겼거나 옮길 필요 없음 / 음수 errno = 옮기기 실패 → 호출자는 rename 을 거부한다
+   path_*: 마운트 기준 경로(로그용) / full_*: 백업 기준 실제 경로 */
+static int rename_keep_policy(const char *path_from, const char *path_to,
+                              const char *full_from, const char *full_to)
+{
+    struct stat st_from, st_to;
+
+    /* 1) 대상 확인 — 일반 파일이 일반 파일을 덮어쓰는 경우만 다룬다.
+          대상이 없으면 새 이름으로 옮기는 평범한 rename 이고,
+          디렉터리는 편집기 저장과 무관하다. */
+    if (lstat(full_to, &st_to) == -1 || !S_ISREG(st_to.st_mode)) {
+        return 0;                                  /* 대상 없음(ENOENT 포함)·디렉터리 → 할 일 없음 */
+    }
+    if (lstat(full_from, &st_from) == -1 || !S_ISREG(st_from.st_mode)) {
+        return 0;                                  /* 원본 확인 실패는 뒤의 rename() 이 errno 로 알린다 */
+    }
+
+    /* 2) 덮어쓰일 파일의 정책 크기를 본다. 정책이 없으면 평범한 rename 이다. */
+    ssize_t to_size = lgetxattr(full_to, POLICY_XATTR_NAME, NULL, 0);
+    if (to_size == -1) {
+        if (errno == ENODATA || errno == ENOTSUP) {
+            return 0;                              /* 정책 없음 / xattr 미지원 파일시스템 → 지킬 것 없음 */
+        }
+        write_log("[POLICY_KEEP] failed read to=%s errno=%d msg=%s",
+                  path_to, errno, strerror(errno));
+        return -EIO;                               /* 정책 유무를 모르면 덮어쓰지 않는다(fail-close) */
+    }
+    if (to_size == 0) {
+        return 0;                                  /* 빈 정책 — 옮길 내용 없음 */
+    }
+
+    /* 3) 들어오는 파일에 이미 정책이 있으면 그 정책이 이긴다.
+          예: mv 보호A 보호B → 결과는 보호A 의 정책. 옮겨 온 파일의 의도를 존중한다. */
+    if (lgetxattr(full_from, POLICY_XATTR_NAME, NULL, 0) >= 0) {
+        return 0;                                  /* from 자체 정책 유지 */
+    }
+    if (errno != ENODATA) {
+        write_log("[POLICY_KEEP] failed read from=%s errno=%d msg=%s",
+                  path_from, errno, strerror(errno));
+        return -EIO;                               /* from 상태를 모르면 덮어쓰지 않는다(fail-close) */
+    }
+
+    /* 4) 덮어쓰일 파일의 정책 원문을 읽어 들어올 파일에 그대로 붙인다.
+          정책 길이 상한이 없으므로(evaluate_policy_node 와 같음) 크기만큼 잡는다. */
+    char *policy = malloc((size_t)to_size);
+    if (policy == NULL) {
+        return -ENOMEM;                            /* 메모리 부족 → 정책을 못 옮기니 rename 도 거부 */
+    }
+
+    ssize_t len = lgetxattr(full_to, POLICY_XATTR_NAME, policy, (size_t)to_size);
+    if (len < 0 ||                                 /* 두 번 읽는 사이 정책이 커졌으면 ERANGE */
+        lsetxattr(full_from, POLICY_XATTR_NAME, policy, (size_t)len, 0) == -1) {
+        write_log("[POLICY_KEEP] failed copy from=%s to=%s errno=%d msg=%s",
+                  path_from, path_to, errno, strerror(errno));
+        free(policy);
+        return -EIO;                               /* 보호를 잃느니 저장을 실패시킨다(fail-close) */
+    }
+
+    free(policy);
+
+    /* 5) 정책 파싱 캐시를 버리고, copy_hint 의 [POLICY_COPY] 와 구분되는 로그를 남긴다. */
+    policy_cache_invalidate("rename_keep_policy");
+    write_log("[POLICY_KEEP] from=%s to=%s size=%zd", path_from, path_to, len);
+    return 0;
+}
+
+/*===========================================================================
  * FUSE 콜백 함수
  *===========================================================================*/
 
@@ -2843,6 +2930,15 @@ static int caf_rename(const char *from,
     }
     if (path_result < 0) {
         return path_result;
+    }
+
+    /* 편집기 저장(임시 → 원본 rename)에서 정책이 사라지지 않게 rename 전에 옮겨 붙인다.
+       옮긴 뒤 rename() 이 실패하면 임시 파일에 정책이 남는데, 보호가 더해지는 방향이고
+       편집기가 임시 파일을 지우므로 되돌리지 않는다. */
+    int keep_result = rename_keep_policy(from, to, full_from, full_to);
+    if (keep_result < 0) {
+        log_result("rename", to, keep_result);
+        return keep_result;                        /* 정책을 못 옮겼다 → 저장 실패로 돌려 보호 유지 */
     }
 
     int result = rename(full_from, full_to);

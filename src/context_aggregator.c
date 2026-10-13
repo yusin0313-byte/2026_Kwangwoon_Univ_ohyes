@@ -1,5 +1,7 @@
 #define _DEFAULT_SOURCE
 
+#include <stdarg.h>   /* tui_line() 의 가변 인자 */
+
 #include "context_aggregator.h"
 #include "shm_context.h"
 #include "caafs_socket.h"
@@ -240,6 +242,113 @@ static int shm_init(void)
     return 0;
 }
 
+/*=========================== TUI ===========================*/
+
+/* 구역마다 행 번호를 상수로 박으면 목록 길이(BT 20·WiFi 16 등) 때문에 구역끼리
+   같은 행을 덮는다. 그래서 갱신 때마다 erase 후 위에서부터 차례로 다시 그린다.
+   erase 는 curses 버퍼만 비우고 refresh 가 바뀐 글자만 보내 깜박이지 않는다. */
+static int tui_row = 0;      /* 다음에 그릴 행 */
+static int tui_hidden = 0;   /* 높이가 모자라 못 그린 행 수 */
+
+/* 한 줄 출력 — 폭을 넘으면 잘라 다음 행으로 넘치지 않게 하고,
+   높이를 넘으면 그리지 않고 센다(맨 아래 줄은 잘림 안내용으로 비워 둔다) */
+static void tui_line(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    if (tui_row >= LINES - 1) {
+        tui_hidden++;
+        tui_row++;
+        return;
+    }
+    mvaddnstr(tui_row, 0, buf, COLS > 1 ? COLS - 1 : 1);
+    tui_row++;
+}
+
+/* 공유 메모리 현재 값으로 화면 전체를 다시 그린다.
+   수집기가 유일한 writer·단일 스레드라 자기 값을 읽는 데 세마포어가 필요 없다 */
+static void draw_screen(void)
+{
+    if (curr_context == NULL) return;
+
+    erase();
+    tui_row = 0;
+    tui_hidden = 0;
+
+    time_t now = time(NULL);
+    struct tm *lt = (now != (time_t)-1) ? localtime(&now) : NULL;
+    if (lt != NULL)
+        tui_line("%04d-%02d-%02d %02d:%02d:%02d", lt->tm_year + 1900, lt->tm_mon + 1,
+                 lt->tm_mday, lt->tm_hour, lt->tm_min, lt->tm_sec);
+    else
+        tui_line("TIME ERROR");
+
+    /* 목록형 필드는 "빈 항목이 목록 끝" 계약을 따른다 */
+    int n = 0;
+    while (n < MAX_BT_DEVICE && curr_context->bt[n].rssi != 0) n++;
+    tui_line("=============== BT (%d) ===============", n);
+    for (int i = 0; i < n; i++)
+        /* 이름은 BlueZ Alias/Name 값. 광고에 이름이 없는 장치는 비어 있어 "-" 로 표시 */
+        tui_line("MAC: %s, RSSI: %d, NAME: %s", curr_context->bt[i].mac, curr_context->bt[i].rssi,
+                 curr_context->bt[i].name[0] ? curr_context->bt[i].name : "-");
+    if (n == 0) tui_line("(none)");
+
+    n = 0;
+    while (n < MAX_CONNECTED_BT && curr_context->connected_bt[n].mac[0] != '\0') n++;
+    tui_line("=============== CONNECTED BT (%d) ===============", n);
+    for (int i = 0; i < n; i++)
+        tui_line("MAC: %s, NAME: %s", curr_context->connected_bt[i].mac,
+                 curr_context->connected_bt[i].name);
+    if (n == 0) tui_line("(none)");
+
+    n = 0;
+    while (n < WIFI_CONTEXT_NEEDED && curr_context->Wifis[n].signal != 0) n++;
+    tui_line("=============== WIFI (%d) ===============", n);
+    for (int i = 0; i < n; i++)
+        tui_line("MAC(BSSID): %s, Signal: %d, SSID: %s", curr_context->Wifis[i].bssid,
+                 curr_context->Wifis[i].signal, curr_context->Wifis[i].ssid);
+    if (n == 0) tui_line("(none)");
+
+    tui_line("=============== CONNECTED WIFI ===============");
+    if (curr_context->connected_Wifi.bssid[0] == '\0')
+        tui_line("(not connected)");
+    else
+        tui_line("BSSID: %s, SSID: %s", curr_context->connected_Wifi.bssid,
+                 curr_context->connected_Wifi.ssid);
+
+    tui_line("=============== GATEWAY ===============");
+    tui_line("Gateway MAC: %s, subnet: %s, vpn: %d", curr_context->GW.gw_mac,
+             curr_context->GW.subnet, curr_context->GW.tun0);
+
+    n = curr_context->Devices.count;
+    if (n < 0) n = 0;
+    if (n > MAX_DEV_SHOW) n = MAX_DEV_SHOW;
+    tui_line("=============== DEVICE (%d) ===============", curr_context->Devices.count);
+    for (int i = 0; i < n; i++)
+        tui_line("[%s] %s | %s | %s", curr_context->Devices.list[i].subsystem,
+                 curr_context->Devices.list[i].name, curr_context->Devices.list[i].model,
+                 curr_context->Devices.list[i].serial);
+    if (n == 0) tui_line("(none)");
+
+    n = curr_context->process.count;
+    tui_line("=============== PROCESS (%d) ===============", n);
+    if (n > 10) n = 10;              /* 화면에는 앞 10개만 */
+    for (int i = 0; i < n; i++)
+        tui_line("PID: %d, NAME: %s", curr_context->process.list[i].pid,
+                 curr_context->process.list[i].name);
+
+    /* 잘린 게 있으면 맨 아래 줄에 알린다 */
+    if (tui_hidden > 0 && LINES > 0)
+        mvprintw(LINES - 1, 0, "... %d lines hidden (need %d rows, have %d)",
+                 tui_hidden, tui_row, LINES);
+
+    refresh();
+}
+
 /*=========================== BT ===========================*/
 
 static void shm_update_bt(BTDevice *new_context_bt,
@@ -256,24 +365,9 @@ static void shm_update_bt(BTDevice *new_context_bt,
 
     curr_context->bt_updated_at = updated_at;
 
-    mvprintw(1, 0, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
-
-    int i;
-    for (i = 0; i < MAX_BT_DEVICE; i++)
-    {
-        if (new_context_bt[i].rssi == 0) break;
-
-        mvprintw(2 + i, 0,
-                 "MAC: %s, RSSI: %d",
-                 curr_context->bt[i].mac,
-                 curr_context->bt[i].rssi);
-    }
-
-    mvprintw(2 + MAX_BT_DEVICE, 0, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
-
     trace_shm_write_end();
     sem_post(shm_sema);
-    refresh();
+    draw_screen();   /* 화면은 세마포어 밖에서 전체를 다시 그린다 */
 }
 
 static void shm_update_connected_bt(BTDevice *new_connected_bt,
@@ -294,21 +388,9 @@ static void shm_update_connected_bt(BTDevice *new_connected_bt,
 
     curr_context->connected_bt_updated_at = updated_at;
 
-    mvprintw(2 + MAX_BT_DEVICE, 0, "=============== CONNECTED BT ===============");
-
-    int i;
-    for (i = 0; i < MAX_CONNECTED_BT; i++)
-    {
-        if (curr_context->connected_bt[i].mac[0] == '\0') break;
-
-        mvprintw(3 + MAX_BT_DEVICE + i, 0,
-                 "MAC: %s, NAME: %s",
-                 curr_context->connected_bt[i].mac,
-                 curr_context->connected_bt[i].name);
-    }
     trace_shm_write_end();
     sem_post(shm_sema);
-    refresh();
+    draw_screen();
 }
 
 /*=========================== WIFI ===========================*/
@@ -349,25 +431,9 @@ static void shm_update_wifi(Wifi *new_context_wifi,
         curr_context->connected_wifi_updated_at = updated_at;
     }
 
-    int i;
-    for (i = 0; i < WIFI_CONTEXT_NEEDED; i++)
-    {
-        if (new_context_wifi[i].signal == 0)
-            break;
-
-        mvprintw(3 + MAX_BT_DEVICE + i,
-                 0,
-                 "MAC(BSSID): %s, Signal: %d, SSID: %s",
-                 new_context_wifi[i].bssid,
-                 new_context_wifi[i].signal,
-                 new_context_wifi[i].ssid);
-    }
-
-    mvprintw(3 + MAX_BT_DEVICE * 2, 0, "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
-
     trace_shm_write_end();
     sem_post(shm_sema);
-    refresh();
+    draw_screen();
 }
 
 static void shm_update_connected_wifi(Wifi *connected_wifi,
@@ -389,25 +455,9 @@ static void shm_update_connected_wifi(Wifi *connected_wifi,
 
     curr_context->connected_wifi_updated_at = updated_at;
 
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 1, 0,
-             "=============== CONNECTED WIFI ===============");
-
-    if (curr_context->connected_Wifi.bssid[0] == '\0')
-    {
-        mvprintw(3 + MAX_BT_DEVICE * 2 + 2, 0, "(not connected)");
-    }
-    else
-    {
-        mvprintw(3 + MAX_BT_DEVICE * 2 + 2, 0,
-                 "BSSID: %s, SSID: %s",
-                 curr_context->connected_Wifi.bssid,
-                 curr_context->connected_Wifi.ssid);
-    }
-
     trace_shm_write_end();
     sem_post(shm_sema);
-
-    refresh();
+    draw_screen();
 }
 
 /*=========================== GATEWAY ===========================*/
@@ -430,15 +480,9 @@ static void shm_update_gateway(Gateway *gateway,
 
     curr_context->gateway_updated_at = updated_at;
 
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 4, 0,
-             "Gateway MAC: %s, subnet: %s, vpn: %d",
-             curr_context->GW.gw_mac,
-             curr_context->GW.subnet,
-             curr_context->GW.tun0);
-
     trace_shm_write_end();
     sem_post(shm_sema);
-    refresh();
+    draw_screen();
 }
 
 /*=========================== DEVICE ===========================*/
@@ -461,29 +505,9 @@ static void shm_update_device(DeviceTable *devices,
 
     curr_context->device_updated_at = updated_at;
 
-    int print_count = curr_context->Devices.count;
-
-    if (print_count <0) print_count = 0;
-    if (print_count > MAX_DEV_SHOW) print_count = MAX_DEV_SHOW;
-
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 6, 0,
-             "=============== DEVICE (%d) ===============",
-             curr_context->Devices.count);
-
-
-    for (int i = 0; i < print_count; i++) 
-    {
-        mvprintw(3 + MAX_BT_DEVICE * 2 + 7 + i, 0,
-                 "[%s] %s | %s | %s",
-                 curr_context->Devices.list[i].subsystem,
-                 curr_context->Devices.list[i].name,
-                 curr_context->Devices.list[i].model,
-                 curr_context->Devices.list[i].serial);
-    }
-
     trace_shm_write_end();
     sem_post(shm_sema);
-    refresh();
+    draw_screen();
 }
 
 /*=========================== PROCESS ===========================*/
@@ -554,35 +578,9 @@ static void shm_update_process(ProcessContext *new_context_process,
         curr_context->process_updated_at = updated_at;
     }
 
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 1, 0,
-             "=============== PROCESS ===============");
-
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 2, 0,
-             "Total Process: %d",
-             curr_context->process.count);
-
-    int print_count = curr_context->process.count;
-
-    if (print_count > 10) 
-    {
-        print_count = 10;
-    }
-
-    for (int i = 0; i < print_count; i++) 
-    {
-        mvprintw(3 + MAX_BT_DEVICE * 2 + 3 + i, 0,
-                 "PID: %d, NAME: %s",
-                 curr_context->process.list[i].pid,
-                 curr_context->process.list[i].name);
-    }
-
-    mvprintw(3 + MAX_BT_DEVICE * 2 + 14, 0,
-             "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~");
-
     trace_shm_write_end();
     sem_post(shm_sema);
-
-    refresh();
+    draw_screen();
 }
 
 /*=========================== 종료 처리 ===========================*/
@@ -759,6 +757,7 @@ int main(void)
     initscr();
     noecho();
     curs_set(0);
+    draw_screen();   /* 시작하자마자 모든 구역 제목이 보이게 */
 
     int ticks = 0;
 

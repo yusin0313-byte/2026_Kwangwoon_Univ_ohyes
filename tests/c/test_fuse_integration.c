@@ -509,6 +509,61 @@ static void test_successful_rename_invalidates_inherited_route(void)
            POLICY_SHOW);
 }
 
+/* 정책 원문을 읽는다. 없으면 -1 (errno = ENODATA) */
+static ssize_t read_policy(const char *path, char *buf, size_t size)
+{
+    char fullpath[PATH_MAX];
+    physical_path(fullpath, path);
+    ssize_t len = lgetxattr(fullpath, "user.cafs.policy", buf, size - 1);
+    if (len >= 0) buf[len] = '\0';
+    return len;
+}
+
+/* 편집기 저장 재현: 정책 없는 임시 파일이 정책 있는 원본을 rename 으로 덮어쓴다.
+   원본의 정책이 결과 파일에 남아야 한다 (N41).
+   덮어쓰일 파일 정책을 show 로 두는 이유 — deny/read_only 면 rename_to 검사에서
+   먼저 막혀 rename_keep_policy() 까지 오지 않는다. */
+static void test_rename_over_keeps_target_policy(void)
+{
+    make_file("/save_doc.pptx");
+    set_policy("/save_doc.pptx", "keep|X|X|show");
+    make_file("/lu_save.tmp");                     /* 편집기가 만든 임시 파일 — 정책 없음 */
+
+    assert(caf_rename("/lu_save.tmp", "/save_doc.pptx", 0) == 0);
+
+    char buf[128];
+    assert(read_policy("/save_doc.pptx", buf, sizeof(buf)) > 0);
+    assert(strcmp(buf, "keep|X|X|show") == 0);
+}
+
+/* 들어오는 파일에 자기 정책이 있으면 그 정책이 이긴다 (mv 보호A 보호B). */
+static void test_rename_over_prefers_source_policy(void)
+{
+    make_file("/keep_target.txt");
+    set_policy("/keep_target.txt", "target|X|X|show");
+    make_file("/keep_source.txt");
+    set_policy("/keep_source.txt", "source|X|X|show");
+
+    assert(caf_rename("/keep_source.txt", "/keep_target.txt", 0) == 0);
+
+    char buf[128];
+    assert(read_policy("/keep_target.txt", buf, sizeof(buf)) > 0);
+    assert(strcmp(buf, "source|X|X|show") == 0);
+}
+
+/* 덮어쓰이는 파일에 정책이 없으면 아무것도 붙지 않는다 (평범한 rename). */
+static void test_rename_over_unprotected_target_adds_nothing(void)
+{
+    make_file("/plain_target.txt");
+    make_file("/plain_source.txt");
+
+    assert(caf_rename("/plain_source.txt", "/plain_target.txt", 0) == 0);
+
+    char buf[128];
+    assert(read_policy("/plain_target.txt", buf, sizeof(buf)) == -1);
+    assert(errno == ENODATA);
+}
+
 static void test_external_generation_invalidates_next_access(void)
 {
     make_directory("/external_generation");
@@ -966,6 +1021,9 @@ static void cleanup(void)
         "/rank_reverse.txt",
         "/three_lines.txt",
         "/xattr_hidden.txt",
+        "/save_doc.pptx",          /* test_rename_over_keeps_target_policy 결과 */
+        "/keep_target.txt",        /* test_rename_over_prefers_source_policy 결과 */
+        "/plain_target.txt",       /* test_rename_over_unprotected_target_adds_nothing 결과 */
     };
     const char *directories[] = {
         "/deny_parent",
@@ -1122,6 +1180,9 @@ int main(void)
     test_read_cache_rejects_previous_context_generation();
     test_policy_invalidation_changes_next_cached_decision();
     test_successful_rename_invalidates_inherited_route();
+    test_rename_over_keeps_target_policy();
+    test_rename_over_prefers_source_policy();
+    test_rename_over_unprotected_target_adds_nothing();
     test_external_generation_invalidates_next_access();
     test_generation_read_failure_retries_uncached();
     test_cache_hit_and_disabled_results_are_identical();
