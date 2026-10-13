@@ -34,6 +34,12 @@ import room_match  # noqa: E402
 ROOM_JUDGE = room_match.RoomJudge()
 HEADER_FILE_PATH = os.path.join(BASE_DIR, "..", "include", "caafs_socket.h")
 MOUNT_POINT = os.environ.get("CAAFS_DATA_ROOT", "/tmp/fuse_root")
+
+# 문서를 열어 줄 때 쓰는 마운트 경로(FUSE). test.sh 가 데몬 마운트 위치와 같은 값을 넘긴다.
+# 정책 스캔·백업·복구는 위 MOUNT_POINT(백킹)에서 한다 — 마운트에서는 정책 xattr 이
+# 숨겨져 있어(caf_getxattr) 읽을 수 없기 때문이다.
+# 없으면 백킹으로 연다 — 데몬 없이 도는 QA/autorun 용 폴백. 이때는 데몬 판정을 안 탄다.
+VIEW_ROOT = os.environ.get("CAAFS_MOUNT_DIR") or None
 CONTEXT_API_URL = os.environ.get("CAAFS_CONTEXT_API", "http://127.0.0.1:5000/api/context")
 
 # 문맥 축별 갱신시간 임계(초). 키는 GET /api/context 의 "updated_at" 키와 같다.
@@ -52,6 +58,20 @@ CONTEXT_TIMEOUT_SEC = {
 # 문맥 API 가 이 횟수만큼 연속으로 실패하면 문맥을 모르는 것으로 보고
 # 열린 auto_close 창을 닫는다. 1회 실패(재시작 순간 등)는 견딘다.
 CONTEXT_FAIL_LIMIT = 2
+
+def to_view_path(backing_path):
+    """백킹 경로를 사용자에게 열어 줄 마운트 경로로 바꾼다.
+
+    마운트가 설정되지 않았거나 백킹 루트 밖의 경로면 그대로 돌려준다.
+    """
+    if not VIEW_ROOT:
+        return backing_path                       # 폴백 — 백킹으로 연다(예전 동작)
+    root = os.path.abspath(MOUNT_POINT)
+    path = os.path.abspath(backing_path)
+    if path != root and not path.startswith(root + os.sep):
+        return backing_path                       # 루트 밖 — 바꿀 근거가 없다
+    return os.path.normpath(os.path.join(VIEW_ROOT, os.path.relpath(path, root)))
+
 
 def get_socket_path_from_header(header_path, define_macro):
     """C 헤더 파일에서 소켓 경로 동적 추출"""
@@ -122,6 +142,11 @@ class ContextRegistry:
             # manager here on context entry"), not just the files inside it.
             self._scan_single_file(root, next_registry)
             for file in files:
+                # LibreOffice 잠금 파일은 건너뛴다. 마운트로 연 문서를 읽은 직후(5초 안) LO 가
+                # 잠금 파일을 만들면 copy_hint 가 문서의 정책(auto_run 줄 포함)을 붙여,
+                # 잠금 파일이 auto_run 대상으로 등록돼 따로 열릴 수 있다.
+                if file.startswith(".~lock."):
+                    continue
                 self._scan_single_file(os.path.join(root, file), next_registry)
 
         removed_keys = set(self.registry) - set(next_registry)
@@ -416,7 +441,9 @@ def open_auto_run_session(file_path, track_window=False):
 
     `track_window` 는 옛 호출부 호환용이며 쓰이지 않는다.
     """
-    process = subprocess.Popen(["xdg-open", file_path])
+    # 마운트 경로로 연다 — 열린 문서의 읽기·쓰기·저장이 데몬 판정과
+    # 저장 시 정책 보존(caf_rename, E33)을 탄다. file_path 자체는 백킹 경로(레지스트리 키)다.
+    process = subprocess.Popen(["xdg-open", to_view_path(file_path)])
     return {
         "launcher_process": process,
         "window_id": None,
@@ -469,6 +496,65 @@ def ensure_uno_listener(port=UNO_PORT):
         probe.close()
 
 
+# 문서가 열 때 쓴 필터를 못 알아냈을 때만 쓰는 확장자별 기본 필터
+DEFAULT_EXPORT_FILTERS = {
+    ".pptx": "Impress MS PowerPoint 2007 XML",
+    ".docx": "MS Word 2007 XML",
+}
+
+
+def _document_filter_name(doc, file_path):
+    """문서를 열 때 쓴 필터 이름. 같은 필터로 저장해야 형식이 안 바뀐다."""
+    try:
+        for arg in doc.getArgs():                 # 열 때의 MediaDescriptor
+            if arg.Name == "FilterName" and arg.Value:
+                return arg.Value
+    except Exception:
+        pass                                      # 못 읽으면 확장자 기본값으로
+    return DEFAULT_EXPORT_FILTERS.get(os.path.splitext(file_path)[1].lower())
+
+
+def _uno_property(uno, name, value):
+    prop = uno.createUnoStruct("com.sun.star.beans.PropertyValue")
+    prop.Name = name
+    prop.Value = value
+    return prop
+
+
+def store_document_to_backing(uno, doc, backing_path):
+    """수정된 문서를 백킹 경로에 직접 저장한다.
+
+    문서는 마운트 경로로 열려 있어 doc.store() 는 마운트에 쓴다. 문맥을 벗어난 뒤면
+    데몬이 그 쓰기를 막아 저장 대화상자에 걸린다(파일·폴더의 deny/read_only mismatch,
+    감지기 정지로 CONTEXT_TIMEOUT). storeToURL 은 문서 위치는 그대로 두고 내용만
+    지정한 곳에 쓰므로, 백킹에 쓰면 데몬을 거치지 않는다.
+    의도된 우회 — 이탈 후 닫히기 전(최대 10초) 문맥 밖에서 고친 내용도 같이 저장된다.
+    """
+    props = [_uno_property(uno, "Overwrite", True)]
+    filter_name = _document_filter_name(doc, backing_path)
+    if filter_name:
+        props.append(_uno_property(uno, "FilterName", filter_name))
+    doc.storeToURL(uno.systemPathToFileUrl(os.path.abspath(backing_path)), tuple(props))
+    doc.setModified(False)                        # 안 지우면 close 때 "저장하시겠습니까?" 가 뜬다
+
+
+def remove_stale_lock_file(backing_path):
+    """문서를 닫은 뒤 남은 LibreOffice 잠금 파일(.~lock.<이름>#)을 백킹에서 지운다.
+
+    마운트로 연 문서는 LO 가 잠금 파일 삭제도 마운트로 하는데, 폴더 deny 를 상속 중이면
+    데몬이 막아 남는다 → 다음에 열 때 "사용 중" 대화상자. 문서가 닫혔으니 필요 없는 파일이다.
+    """
+    lock_path = os.path.join(os.path.dirname(backing_path),
+                             f".~lock.{os.path.basename(backing_path)}#")
+    try:
+        os.remove(lock_path)
+        print(f"[auto_close] 잠금 파일 정리: {lock_path}")
+    except FileNotFoundError:
+        pass                                      # LO 가 이미 지웠다 — 정상
+    except OSError as e:
+        print(f"[auto_close] 잠금 파일 정리 실패: {lock_path}: {e}")
+
+
 def save_and_close_libreoffice_document(file_path):
     lower_path = file_path.lower()
 
@@ -514,7 +600,8 @@ def save_and_close_libreoffice_document(file_path):
         components = desktop.getComponents()
         enum = components.createEnumeration()
 
-        target_path = os.path.realpath(file_path)
+        # LibreOffice 가 기억하는 문서 위치는 연 경로(마운트)다. file_path 는 백킹 경로라 바꿔서 비교한다.
+        target_path = os.path.realpath(to_view_path(file_path))
 
         while enum.hasMoreElements():
             doc = enum.nextElement()
@@ -533,9 +620,10 @@ def save_and_close_libreoffice_document(file_path):
 
                 # 수정된 경우 자동 저장
                 if doc.isModified():
-                    print(f"[auto_save] saving: {file_path}")
+                    print(f"[auto_save] saving to backing: {file_path}")
 
-                    doc.store()
+                    # doc.store() 는 마운트에 써서 이탈 직후면 데몬에 막힌다 — 백킹에 직접 쓴다
+                    store_document_to_backing(uno, doc, file_path)
 
                     print(f"[auto_save] saved: {file_path}")
                     print(
@@ -566,6 +654,9 @@ def save_and_close_libreoffice_document(file_path):
 
                 print(f"[auto_close] UNO closed: {file_path}")
 
+                # 마운트로 연 문서의 잠금 파일은 데몬에 막혀 남을 수 있다 — 백킹에서 정리
+                remove_stale_lock_file(file_path)
+
                 return True
 
             except Exception as e:
@@ -587,6 +678,42 @@ def save_and_close_libreoffice_document(file_path):
         )
         return False
 
+# UNO 저장·닫기를 기다리는 최대 시간. 넘으면 대화상자에 막힌 것으로 보고 포기한다
+# (큰 pptx 저장 시간 기준. 우분투에서 너무 짧으면 늘린다)
+UNO_CLOSE_TIMEOUT_SEC = 15
+_stuck_uno_worker = None      # 시간 안에 안 끝난 UNO 작업자 — 살아 있는 동안 UNO 를 다시 안 부른다
+
+
+def _save_and_close_with_timeout(file_path):
+    """UNO 저장·닫기를 별도 스레드로 돌리고 시간 안에 끝나지 않으면 포기한다.
+
+    UNO 호출에는 타임아웃이 없어, LO 에 모달 대화상자가 떠 있으면 감시 스레드 전체가
+    멈춰 다른 auto_run 까지 서 버린다. 파이썬은 스레드를 강제로 못 죽이므로 막힌 작업자는
+    남는다 — 그동안은 새 UNO 호출을 하지 않는다(같은 곳에 또 걸려 스레드가 쌓인다).
+    감시 스레드에서만 불리므로 전역 하나로 충분하다.
+    """
+    global _stuck_uno_worker
+    if _stuck_uno_worker is not None and _stuck_uno_worker.is_alive():
+        print(f"[auto_close] 이전 UNO 작업이 아직 막혀 있다 — UNO 를 건너뛴다: {file_path}")
+        return False                              # 호출자가 wmctrl 폴백으로 넘어간다
+    _stuck_uno_worker = None                      # 끝났으면 다시 UNO 를 쓴다
+
+    result = {"ok": False}
+
+    def work():
+        result["ok"] = save_and_close_libreoffice_document(file_path)
+
+    worker = threading.Thread(target=work, daemon=True)   # daemon — 프로그램 종료를 막지 않게
+    worker.start()
+    worker.join(UNO_CLOSE_TIMEOUT_SEC)
+    if worker.is_alive():
+        _stuck_uno_worker = worker
+        print(f"[auto_close] UNO 응답 없음({UNO_CLOSE_TIMEOUT_SEC}초) — "
+              f"대화상자에 막힌 것으로 본다: {file_path}")
+        return False
+    return result["ok"]
+
+
 def close_auto_run_process(registry_obj, registry_key):
     policy = registry_obj.registry.get(registry_key, {})
     file_path = policy.get("file_path", registry_key)
@@ -595,7 +722,8 @@ def close_auto_run_process(registry_obj, registry_key):
     lower_path = file_path.lower()
 
     if lower_path.endswith(".pptx") or lower_path.endswith(".docx"):
-        success = save_and_close_libreoffice_document(file_path)
+        # 대화상자에 막혀도 감시 루프가 멈추지 않게 시간 제한을 둔다
+        success = _save_and_close_with_timeout(file_path)
 
         if success:
             # 기존 세션 정보만 제거
@@ -1081,6 +1209,11 @@ def main():
 
     # 사용자가 LibreOffice 를 먼저 열어 버리면(단일 인스턴스) 그 뒤로는 리스너를
     # 붙일 수 없다. 그래서 시작할 때 선점해 둔다.
+    if not VIEW_ROOT:
+        # 폴백이 조용히 일어나지 않게 — 손으로 띄우며 환경변수를 빠뜨리면 보호 없이 열린다
+        print("[경고] CAAFS_MOUNT_DIR 이 없다 — auto_run 문서를 백킹 경로로 연다(데몬 판정 없음)")
+    else:
+        print(f"[*] auto_run 문서는 마운트 경로로 연다: {VIEW_ROOT}")
     start_uno_listener()
 
     registry = ContextRegistry(MOUNT_POINT)

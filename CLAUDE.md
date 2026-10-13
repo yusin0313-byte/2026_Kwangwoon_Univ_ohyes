@@ -452,7 +452,7 @@ L 그룹에 항목이 없는 것은 누락이 아니라 의도다. 시연은 `te
   옮긴다**(`[POLICY_KEEP]` 로그). 들어올 파일에 자기 정책이 있으면 그쪽이 이기고,
   옮기기에 실패하면 `rename` 을 거부한다(fail-close). **의도된 부수 효과: 정책 없는 파일로
   `mv` 덮어쓰기해도 옛 정책을 물려받는다**(편집기 저장과 구분 불가, 보호가 느는 방향).
-  `auto_run` 으로 연 문서는 백킹 경로라 이 보존이 안 걸린다(`기타/미해결_현황_2026-09-30.md` N41).
+  `auto_run` 으로 연 문서도 이제 마운트로 열려 이 보존을 탄다(2026-10-13 변경·우분투 확인 — `H21`, 아래 `auto_run` 절).
   확인은 `make clean && make`·`make test-c`·`bash QA/e2e/07_move_copy_policy.sh --only 8`.
 
   거부되거나 읽기 전용 제한에 걸린 접근은 Unix 데이터그램 소켓(`EXT_SOCK_PATH`, `/tmp/caafs_ext_sock`)을 통해
@@ -609,9 +609,14 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
   `ContextRegistry._parse_policy()`. 포맷을 바꾸면 셋 다 맞춰야 한다.
 - `auto_run` / `auto_close`는 FUSE 데몬이 아니라 `external_app.py`가 집행한다(**백킹 디렉터리**
   `CAAFS_DATA_ROOT`(기본 `/tmp/fuse_root`)를 10초마다 재스캔 → 신선도·전 문맥 AND 평가 → `xdg-open`,
-  문맥 이탈·낡음 시 창 종료). **여는 경로도 백킹 경로라 데몬을 거치지 않는다** — `deny`·`read_only`·
-  `CONTEXT_TIMEOUT` 이 이 흐름에는 안 걸리고 `external_app` 판정이 전부다
-  (2026-09-30 확인 — `external_app.py:16`, `test.sh:6,315`. 예전 문구 "마운트 경로" 는 틀렸다).
+  문맥 이탈·낡음 시 창 종료). **스캔은 백킹, 여는 경로는 마운트다**(2026-10-13 변경·우분투 확인 — 매트릭스 `H21`~`H23`, 원문 `테스트결과/10131848/`.
+  `to_view_path()` 가 백킹 경로를 `CAAFS_MOUNT_DIR` 아래로 바꿔 `xdg-open` 한다. `test.sh` 가 데몬 마운트 위치와
+  같은 값을 넘긴다. 그래서 열린 문서도 `deny`·`read_only`·저장 시 정책 보존(`E33`)을 탄다.
+  **`CAAFS_MOUNT_DIR` 이 없으면 예전처럼 백킹으로 열고** 시작할 때 `[경고]` 한 줄을 찍는다 —
+  데몬 없이 도는 `QA/autorun/` 용 폴백이다. 정책 백업·복구·스캔은 마운트에서 정책 xattr 이 숨겨지므로 백킹 그대로.
+  계획 `plans/PLAN_auto_run_마운트경로_2026-10-13.md`).
+  재스캔은 LibreOffice 잠금 파일(`.~lock.*`)을 건너뛴다 — `copy_hint` 가 잠금 파일에 문서 정책을 붙이면
+  잠금 파일이 `auto_run` 으로 따로 열릴 수 있어서다.
   판정·열기·닫기는 `_monitor_tick()` 한 주기 함수에 있다.
   **닫을 때는 파일명으로 창을 다시 찾는다**(`find_windows_for_file()`, 2026-08-25 변경) — 열 때
   잡아둔 창 ID 를 쓰면 LibreOffice 로고 창을 닫게 되어 `.docx`/`.pptx` 가 안 닫혔다. `wmctrl -ic`
@@ -620,8 +625,17 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
   들고 있어 사용자 문서까지 죽는다.
   **`.pptx`/`.docx` 는 `wmctrl` 이 아니라 UNO 로 저장 후 닫는다**(2026-08-25 확인 —
   `save_and_close_libreoffice_document()`. 수정된 문서를 `wmctrl` 로 닫으면 저장 대화상자에
-  막혀 안 닫히므로, `store()` 로 "수정됨" 상태를 없앤 뒤 `doc.close()` 한다. 실패하면 위
-  `wmctrl` 경로로 폴백하므로 UNO 가 없어도 동작은 한다). 붙으려면 LibreOffice 가
+  막혀 안 닫히므로, 저장으로 "수정됨" 상태를 없앤 뒤 `doc.close()` 한다. 실패하면 위
+  `wmctrl` 경로로 폴백하므로 UNO 가 없어도 동작은 한다).
+  **저장은 `doc.store()` 가 아니라 `storeToURL` 로 백킹에 직접 한다**(2026-10-13 변경·우분투 확인 — `H22`.
+  `store_document_to_backing()`. 마운트로 연 문서를 `store()` 하면 마운트에 써서, 이탈 순간 데몬이
+  쓰기를 막는 경우(파일·폴더의 `deny`/`read_only` mismatch, 감지기 정지) 저장 대화상자에 걸린다.
+  필터는 `doc.getArgs()` 의 열 때 필터를 그대로 쓰고 없으면 pptx/docx 기본값. 의도된 우회 —
+  이탈 후 닫히기 전 문맥 밖 수정도 같이 저장된다). 닫은 뒤 백킹에 남은 `.~lock.<파일>#` 를 지운다
+  (`remove_stale_lock_file()` — 폴더 `deny` 상속 중이면 LO 의 잠금 파일 삭제가 데몬에 막혀 남는다).
+  **UNO 저장·닫기는 별도 스레드로 최대 15초**만 기다린다(`_save_and_close_with_timeout()`, `H23`) —
+  모달 대화상자에 막혀도 감시 루프가 멈추지 않게. 파이썬은 스레드를 못 죽이므로 막힌 작업자가 살아 있는
+  동안은 UNO 를 건너뛰고 `wmctrl` 로 넘긴다. 붙으려면 LibreOffice 가
   `--accept=socket,host=127.0.0.1,port=2002;urp;` 로 떠 있어야 해서 `main()` 이 시작할 때
   `start_uno_listener()` 로 선점해 두고(`--headless` 는 쓰면 안 된다 — 그 인스턴스에 붙은
   문서는 창이 안 뜬다), 닫기 직전 `ensure_uno_listener()` 가 포트에 붙어 보고 죽었으면
@@ -631,7 +645,8 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
   ~~`read_only` 가 같이 걸린 파일은 `store()` 를 데몬이 막아 대화상자가 다시 뜬다.~~
   (2026-09-30 — 백킹 경로로 열므로 데몬이 `store()` 를 볼 수 없어 성립하지 않을 가능성이 높다.
   우분투에서 `read_only`+`auto_close` `.docx` 를 수정 후 이탈시켜 확인할 것)
-  UNO 호출에는 타임아웃이 없다.
+  (2026-10-13 — 자동 닫기 저장이 `storeToURL` 로 백킹에 쓰므로 데몬에 안 막힌다. 확인은 `QA/수동_체크리스트.md` §7-5)
+  ~~UNO 호출에는 타임아웃이 없다.~~ (2026-10-13 — 저장·닫기 호출은 15초 제한, 위 `H23`)
   **재스캔은 점(`.`)으로 시작하는 디렉터리를 통째로 건너뛴다**(`refresh_registry()`의
   `dirs[:] = [d for d in dirs if not d.startswith('.')]`). 숨김 폴더 안의 파일에 `auto_run`을
   걸면 조용히 무시된다 — QA 픽스처를 `.qa_*` 같은 이름으로 만들면 결함으로 오인하게 된다

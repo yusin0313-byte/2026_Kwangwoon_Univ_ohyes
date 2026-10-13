@@ -313,7 +313,7 @@ run_all() {
     terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' CAAFS_POLICY_BACKING_ROOT='$DATA_DIR' python3 src/backend/api_server.py" &
     sleep 1
 
-    terminal_cmd "external-app" "cd '$ROOT_DIR' && CAAFS_DATA_ROOT='$DATA_DIR' CAAFS_CONTEXT_API='http://127.0.0.1:$API_PORT/api/context' python3 src/external_app.py" &
+    terminal_cmd "external-app" "cd '$ROOT_DIR' && CAAFS_DATA_ROOT='$DATA_DIR' CAAFS_MOUNT_DIR='$MOUNT_DIR' CAAFS_CONTEXT_API='http://127.0.0.1:$API_PORT/api/context' python3 src/external_app.py" &
     sleep 1
 
     if [ -f src/frontend/package.json ]; then

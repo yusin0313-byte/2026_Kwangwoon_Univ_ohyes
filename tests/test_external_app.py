@@ -3,7 +3,7 @@
 # QA-WHAT:  auto_run 등록·문맥 매칭·auto_close 판단 (함수 단위)
 # QA-NEEDS: python3 만
 # QA-RUN:   make test-python
-# QA-COVERS: H1 H2 H3 H4 H19
+# QA-COVERS: H1 H2 H3 H4 H19 H21 H22 H23
 import importlib.util
 import builtins
 import os
@@ -551,6 +551,167 @@ class AutoCloseWindowTests(unittest.TestCase):
 
         launcher.terminate.assert_called_once()
         launcher.kill.assert_called_once()
+
+
+class MountPathOpenTests(unittest.TestCase):
+    """auto_run 을 마운트 경로로 열기 (N2) — 열기·저장·타임아웃·잠금 파일."""
+
+    BACKING = "/mnt/caafs_backing"
+    VIEW = "/mnt/caafs_view"
+
+    def _paths(self, view_root=VIEW):
+        return mock.patch.multiple(external_app, MOUNT_POINT=self.BACKING, VIEW_ROOT=view_root)
+
+    # --- 경로 변환 -------------------------------------------------------
+    def test_to_view_path_maps_backing_to_mount(self):
+        with self._paths():
+            self.assertEqual(f"{self.VIEW}/sub/a.pptx",
+                             external_app.to_view_path(f"{self.BACKING}/sub/a.pptx"))
+            self.assertEqual(self.VIEW, external_app.to_view_path(self.BACKING))  # 폴더 auto_run
+
+    def test_to_view_path_without_mount_keeps_backing(self):
+        # CAAFS_MOUNT_DIR 이 없으면(QA/autorun) 예전처럼 백킹으로 연다
+        with self._paths(view_root=None):
+            self.assertEqual(f"{self.BACKING}/a.pptx",
+                             external_app.to_view_path(f"{self.BACKING}/a.pptx"))
+
+    def test_to_view_path_outside_root_is_unchanged(self):
+        # 접두어만 같은 이웃 경로(/mnt/caafs_backing2)를 루트 안으로 오인하면 안 된다
+        with self._paths():
+            self.assertEqual("/etc/passwd", external_app.to_view_path("/etc/passwd"))
+            self.assertEqual(f"{self.BACKING}2/a", external_app.to_view_path(f"{self.BACKING}2/a"))
+
+    def test_open_session_uses_mount_path(self):
+        with self._paths(), \
+                mock.patch.object(external_app.subprocess, "Popen") as popen:
+            session = external_app.open_auto_run_session(f"{self.BACKING}/a.pptx")
+
+        popen.assert_called_once_with(["xdg-open", f"{self.VIEW}/a.pptx"])
+        self.assertEqual(f"{self.BACKING}/a.pptx", session["file_path"])  # 레지스트리 키는 백킹 그대로
+
+    # --- 재스캔이 잠금 파일을 건너뛰는가 ---------------------------------
+    def test_refresh_skips_libreoffice_lock_file(self):
+        # copy_hint 가 잠금 파일에 auto_run 정책을 붙여도 따로 열리면 안 된다
+        policies = {}
+        with tempfile.TemporaryDirectory() as backing:
+            doc = os.path.join(backing, "a.pptx")
+            lock = os.path.join(backing, ".~lock.a.pptx#")
+            Path(doc).touch()
+            Path(lock).touch()
+            policies[doc] = b"r1|X|X|wifi|bt|auto_run"
+            policies[lock] = b"r1|X|X|wifi|bt|auto_run"
+
+            registry = external_app.ContextRegistry(backing)
+            with mock.patch.object(external_app.os, "getxattr",
+                                   side_effect=_fake_getxattr(policies), create=True):
+                registry.refresh_registry()
+
+        self.assertEqual([f"{doc}#r1"], list(registry.registry))
+
+    # --- storeToURL ------------------------------------------------------
+    @staticmethod
+    def _fake_uno():
+        fake = mock.MagicMock()
+        fake.createUnoStruct.side_effect = lambda _name: mock.Mock(spec=["Name", "Value"])
+        fake.systemPathToFileUrl.side_effect = lambda path: "file://" + path
+        fake.fileUrlToSystemPath.side_effect = lambda url: url[len("file://"):]
+        return fake
+
+    @staticmethod
+    def _props(call):
+        return {prop.Name: prop.Value for prop in call.args[1]}
+
+    def test_store_uses_original_filter_and_backing_url(self):
+        doc = mock.Mock()
+        doc.getArgs.return_value = (mock.Mock(Name="FilterName", Value="원래필터"),)
+
+        external_app.store_document_to_backing(self._fake_uno(), doc, f"{self.BACKING}/a.pptx")
+
+        call = doc.storeToURL.call_args
+        self.assertEqual(f"file://{self.BACKING}/a.pptx", call.args[0])
+        self.assertEqual({"Overwrite": True, "FilterName": "원래필터"}, self._props(call))
+        doc.setModified.assert_called_once_with(False)   # 안 지우면 close 때 대화상자
+        doc.store.assert_not_called()
+
+    def test_store_falls_back_to_extension_filter(self):
+        doc = mock.Mock()
+        doc.getArgs.return_value = ()                     # 열 때 필터를 모름
+
+        external_app.store_document_to_backing(self._fake_uno(), doc, f"{self.BACKING}/b.docx")
+
+        self.assertEqual("MS Word 2007 XML", self._props(doc.storeToURL.call_args)["FilterName"])
+
+    def test_save_and_close_writes_backing_and_restores_policy(self):
+        # 문서는 마운트 경로로 열려 있고, 저장·정책 복구·잠금 정리는 백킹 경로로 한다
+        fake_uno = self._fake_uno()
+        doc = mock.MagicMock()
+        doc.getURL.return_value = f"file://{self.VIEW}/a.pptx"
+        doc.isModified.return_value = True
+        doc.getArgs.return_value = ()
+        enumeration = mock.Mock()
+        enumeration.hasMoreElements.side_effect = [True, False]
+        enumeration.nextElement.return_value = doc
+        desktop = (fake_uno.getComponentContext.return_value.ServiceManager
+                   .createInstanceWithContext.return_value.resolve.return_value
+                   .ServiceManager.createInstanceWithContext.return_value)
+        desktop.getComponents.return_value.createEnumeration.return_value = enumeration
+        backing_file = f"{self.BACKING}/a.pptx"
+
+        with self._paths(), \
+                mock.patch.dict("sys.modules", {"uno": fake_uno}), \
+                mock.patch.object(external_app, "ensure_uno_listener"), \
+                mock.patch.object(external_app.os, "getxattr", return_value=b"policy", create=True), \
+                mock.patch.object(external_app.os.path, "realpath", side_effect=lambda p: p), \
+                mock.patch.object(external_app, "restore_policy_xattr") as restore, \
+                mock.patch.object(external_app, "remove_stale_lock_file") as remove_lock:
+            ok = external_app.save_and_close_libreoffice_document(backing_file)
+
+        self.assertTrue(ok)
+        self.assertEqual(f"file://{backing_file}", doc.storeToURL.call_args.args[0])
+        doc.store.assert_not_called()                     # 마운트에 쓰면 이탈 후 데몬에 막힌다
+        restore.assert_called_once_with(backing_file, b"policy")
+        doc.close.assert_called_once_with(True)
+        remove_lock.assert_called_once_with(backing_file)
+
+    # --- UNO 타임아웃 ----------------------------------------------------
+    def test_uno_timeout_does_not_block_and_skips_while_stuck(self):
+        release = external_app.threading.Event()
+        calls = []
+
+        def stuck(path):
+            calls.append(path)
+            release.wait(5)                               # 대화상자에 막힌 UNO 흉내
+            return True
+
+        try:
+            with mock.patch.object(external_app, "UNO_CLOSE_TIMEOUT_SEC", 0.05), \
+                    mock.patch.object(external_app, "save_and_close_libreoffice_document",
+                                      side_effect=stuck):
+                self.assertFalse(external_app._save_and_close_with_timeout("/a.pptx"))
+                # 막힌 작업자가 살아 있는 동안은 UNO 를 다시 부르지 않는다
+                self.assertFalse(external_app._save_and_close_with_timeout("/b.pptx"))
+                self.assertEqual(["/a.pptx"], calls)
+
+                release.set()
+                external_app._stuck_uno_worker.join(1)
+                # 풀리면 다시 UNO 를 쓴다
+                self.assertTrue(external_app._save_and_close_with_timeout("/c.pptx"))
+                self.assertEqual(["/a.pptx", "/c.pptx"], calls)
+        finally:
+            release.set()
+            external_app._stuck_uno_worker = None
+
+    # --- 잠금 파일 정리 --------------------------------------------------
+    def test_remove_stale_lock_file(self):
+        with tempfile.TemporaryDirectory() as backing:
+            doc = os.path.join(backing, "a.pptx")
+            lock = os.path.join(backing, ".~lock.a.pptx#")
+            Path(lock).touch()
+
+            external_app.remove_stale_lock_file(doc)
+            self.assertFalse(os.path.exists(lock))
+
+            external_app.remove_stale_lock_file(doc)       # 없으면 조용히 넘어간다
 
 
 def _policy(**conditions):
