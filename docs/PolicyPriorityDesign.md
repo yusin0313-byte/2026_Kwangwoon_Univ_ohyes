@@ -14,7 +14,7 @@
   형식으로 저장됩니다 (필드 수 4/6/7/8/9/10/11 가변 + `mode:` 접미어, 하위호환).
   (2026-09-13 확인 — `weekdays`와 `mode:`가 들어와 있습니다. **이 문서의 상속·우선순위
   규칙은 영향을 받지 않습니다** — 아래 "범위" 참조. 필드 표의 정본은 `CLAUDE.md`입니다.)
-- 지금 `evaluate_policy()` ([fuse_passthrough.c:421](src/fuse_passthrough.c:421))는
+- 지금 `evaluate_policy()` ([fuse_passthrough.c:421](../src/fuse_passthrough.c:421))는
   **대상 경로 자기 자신의 xattr만** 봅니다. 조상 폴더로 올라가지 않고, 여러 줄이 동시에
   매치되면 **파일에 적힌 순서상 첫 매치**를 그대로 리턴합니다.
 - 웹 UI에서 이제 폴더에도 정책을 걸 수 있게 됐지만, FUSE가 폴더 xattr을 전혀 안 보기
@@ -338,7 +338,7 @@ D의 show는 여전히 유효하지만 그 앞(C)에서 막혀서 **도달할 �
 
 ## 웹 UI 미리보기와의 관계
 
-`api_server.py`의 `annotate_priority_preview`([api_server.py](src/backend/api_server.py))가
+`api_server.py`의 `annotate_priority_preview`([api_server.py](../src/backend/api_server.py))가
 이미 **같은 노드 안에서 show>deny>read_only 우선순위 판정**을 구현해서 정책 설정기 화면에
 "지금 상태" 배지로 보여주고 있습니다 (hide는 위 표와 동일하게 deny와 동급으로 처리,
 `auto_run`은 그 경쟁에 안 낌 — FUSE 쪽에서 `auto_run`을 이 문서처럼 접근 판정에

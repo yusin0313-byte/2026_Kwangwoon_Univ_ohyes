@@ -99,7 +99,7 @@ bash CHECK.sh          # 데모 직전 환경 점검 (읽기 전용)
   API 서버가 `user.*` xattr 을 쓰지 못한다.
 - `context_aggregator` 가 공유 메모리를 먼저 만들어야 나머지가 붙을 수 있다 —
   실행 순서가 중요하다(`test.sh` 가 지켜 준다).
-- `Run_All.sh` / `Detector_test.sh` 는 **현재 시연 경로가 아니다**. 개발 중 모듈 확인용이며
+- `QA/tools/legacy/Run_All.sh` / `QA/tools/legacy/Detector_test.sh` 는 **현재 시연 경로가 아니다**. 개발 중 모듈 확인용이며
   인터페이스명이 하드코딩돼 있고 기본 NIC 를 내린다.
 
 ---
@@ -221,8 +221,7 @@ make qa-autorun  # auto_run/auto_close 15조건 (X11 필요)
 
 | 문서 | 내용 |
 |---|---|
-| `CLAUDE.md` | 아키텍처·IPC·빌드의 상세 설명 (가장 두꺼움) |
-| `PolicyPriorityDesign.md` | 정책 우선순위·상속 설계 근거 |
+| `docs/PolicyPriorityDesign.md` | 정책 우선순위·상속 설계 근거 |
 | `Doc/claude/인터페이스_명세서.md` | 컴포넌트 간 인터페이스 |
 | `QA/테스트_매트릭스.md` | 모듈·기능 123개 항목 전수 검증 현황 |
 

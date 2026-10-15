@@ -87,7 +87,7 @@ fi
 if qa_should_run 6; then
 qa_case "6. 도달 가능성 — 중간 폴더가 숨으면 전체 경로를 알아도 못 연다"
 
-    # PolicyPriorityDesign.md "도달 가능성 주의사항" 을 고정한다.
+    # docs/PolicyPriorityDesign.md "도달 가능성 주의사항" 을 고정한다.
     #   outer(deny+hide) ⊃ hidden_child(정책 없음 → 숨음) ⊃ deep.txt(show)
     qa_mkfile "outer/hidden_child/deep.txt" "data"
     qa_set_policy "outer/hidden_child/deep.txt" "r_d|X|X|show"

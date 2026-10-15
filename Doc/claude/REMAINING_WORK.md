@@ -47,7 +47,7 @@ A(시나리오)·B(실환경 미검증)·D-1~D-4는 **변동 없이 그대로 �
 > 따라서 "테스트 20개 통과"는 `docs/FUSE_CHECKLIST_COMPLETION.md`의 주장이며, 이 문서에서 검증한
 > 사실이 아니다.
 >
-> 관련 문서: `PolicyPriorityDesign.md`(설계), `docs/FUSE_CHECKLIST_COMPLETION.md`(체크리스트),
+> 관련 문서: `docs/PolicyPriorityDesign.md`(설계), `docs/FUSE_CHECKLIST_COMPLETION.md`(체크리스트),
 > `docs/FUSE_POLICY_WEB_UI_CODE_REVIEW.md`(코드 리뷰)
 
 ---
@@ -434,7 +434,7 @@ CLAUDE.md의 나머지(테스트 섹션, 정책 포맷 9/10필드, FUSE 평가 �
 
 ## F. 참고 — 이미 구현이 끝난 것 (재확인 불필요)
 
-`PolicyPriorityDesign.md`가 "이렇게 구현하라"고 설계한 내용은 **전부 실제 코드에 반영돼 있다.**
+`docs/PolicyPriorityDesign.md`가 "이렇게 구현하라"고 설계한 내용은 **전부 실제 코드에 반영돼 있다.**
 아래는 코드에서 직접 확인한 것이므로, 남은 작업 목록에서 제외해도 된다.
 
 | 설계 항목 | 구현 위치 |

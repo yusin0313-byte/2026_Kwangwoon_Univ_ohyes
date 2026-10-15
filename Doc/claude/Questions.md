@@ -256,7 +256,7 @@ rm -rf caafs_samples/
 
 > 작성: 2026-08-11 / 브랜치 `test/expand-test-coverage`
 > 근거: `src/external_app.py`, `src/fuse_passthrough.c`, `src/policy_eval.c`,
-> `src/backend/api_server.py`, `PolicyPriorityDesign.md`, `Doc/claude/*` 정적 분석
+> `src/backend/api_server.py`, `docs/PolicyPriorityDesign.md`, `Doc/claude/*` 정적 분석
 > **실행 검증은 하지 않았다.** "미검증"이라고 적은 항목은 Ubuntu 리허설에서 확인해야 한다.
 
 ## 한눈에 보기
@@ -397,7 +397,7 @@ if not window_closed:
 위험도가 노드 간에는 쓰이지 않으므로, **위험도 1짜리 `auto_run`이 위험도 3짜리 부모 `deny`를
 이긴다.** `FUSE_정책_로직_검증.md` **F-5**, `액션_설계_검토.md` 2.2에 상세히 있다.
 
-`PolicyPriorityDesign.md` 규칙 4가 "auto_run을 걸어놓고 조상 deny에 막히는 자기모순을 피한다"며
+`docs/PolicyPriorityDesign.md` 규칙 4가 "auto_run을 걸어놓고 조상 deny에 막히는 자기모순을 피한다"며
 **의도한 동작으로 명시**했으므로 버그는 아니다. 다만 `auto_run`이라는 이름만으로는
 차단 해제 효과를 예상할 수 없어, **정책 편집 권한이 있으면 누구나 한 줄로 상위 차단을 우회**할 수 있다.
 
@@ -429,7 +429,7 @@ bool hide_from_listing = (status == POLICY_HIDE || status == POLICY_DENY_HIDE)
 - 폴더 B 자체를 숨기고 싶으면 → **B의 부모**에 hide를 건다
 
 부수 효과: 중간에 정책 없는 폴더가 끼면 그 폴더가 조상의 hide를 물려받아 사라지고,
-그 밑의 `show`는 **도달 불가능**해진다 — 목록에서만이 아니라 **전체 경로를 직접 열어도 막힌다**(2026-08-26 확인. 숨은 폴더의 `getattr` 이 `-ENOENT`). 자세한 것은 `PolicyPriorityDesign.md` "도달 가능성 주의사항".
+그 밑의 `show`는 **도달 불가능**해진다 — 목록에서만이 아니라 **전체 경로를 직접 열어도 막힌다**(2026-08-26 확인. 숨은 폴더의 `getattr` 이 `-ENOENT`). 자세한 것은 `docs/PolicyPriorityDesign.md` "도달 가능성 주의사항".
 
 ### 함정 4 — `auto_run`은 상속되지 않는다 (FUSE와 external_app의 모델이 다르다)
 
@@ -462,7 +462,7 @@ bool hide_from_listing = (status == POLICY_HIDE || status == POLICY_DENY_HIDE)
 
 | 문서 | 담당 | 신뢰도 |
 |---|---|---|
-| `PolicyPriorityDesign.md` | 상속·우선순위 규칙 1~5, 폴더 hide, auto_run 2단 구조, 엣지 케이스 | ⭐ **가장 정확.** 코드가 이대로 구현돼 있음 (`REMAINING_WORK.md` F절에서 확인) |
+| `docs/PolicyPriorityDesign.md` | 상속·우선순위 규칙 1~5, 폴더 hide, auto_run 2단 구조, 엣지 케이스 | ⭐ **가장 정확.** 코드가 이대로 구현돼 있음 (`REMAINING_WORK.md` F절에서 확인) |
 | `CLAUDE.md` "정책 포맷" 절 | 9/10필드, 조건 필드 의미, 하위호환, 파서 3곳 위치 | ⭐ 최신 |
 | `Doc/claude/인터페이스_명세서.md` 5절 | 포맷 명세 | ✅ 2026-08-09 갱신 완료 |
 | `Doc/claude/액션_설계_검토.md` | 액션 4종 + 옵션 2종의 충분성·중복·누락, 확장 아이디어 | ✅ |

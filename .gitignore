@@ -54,3 +54,7 @@ QA/.wifi_survey/
 /테스트결과/
 /트러블슈팅/
 /mem/
+/.vscode/
+
+# 로컬 전용 — Claude Code 작업 지침 (2026-10-15)
+/CLAUDE.md

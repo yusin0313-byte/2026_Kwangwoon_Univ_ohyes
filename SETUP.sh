@@ -62,7 +62,9 @@ echo "== 6/7 프론트엔드 =="
 echo "== 7/7 Nautilus 확장 =="
 EXT_DIR="$HOME/.local/share/nautilus-python/extensions"
 mkdir -p "$EXT_DIR"
-SRC_REFRESH="$(find "$ROOT" -name caafs_refresh.py -print -quit)"
+# 경로를 고정한다 — find 로 찾으면 Claude/ 백업 사본 같은 엉뚱한 사본을 집을 수 있다
+SRC_REFRESH="$ROOT/src/caafs_refresh.py"
+[[ -f "$SRC_REFRESH" ]] || SRC_REFRESH=""
 if [[ -n "$SRC_REFRESH" ]]; then
   cp "$SRC_REFRESH" "$EXT_DIR/"
   echo "배치 완료: $EXT_DIR/caafs_refresh.py"

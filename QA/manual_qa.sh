@@ -953,9 +953,9 @@ note "감지기까지 띄워야 한다" \
      "지금 webui 모드는 감지기를 안 띄운다. 둘 중 하나를 고른다:" \
      "" \
      "  ./test.sh stop && ./test.sh run     감지기 포함 전체 기동" \
-     "  bash Detector_test.sh               데모용 (동글 핫스팟 + 유선 차단)" \
+     "  bash QA/tools/legacy/Detector_test.sh               데모용 (동글 핫스팟 + 유선 차단)" \
      "" \
-     "Detector_test.sh 는 WiFi SSID·비밀번호를 직접 물어보고," \
+     "QA/tools/legacy/Detector_test.sh 는 WiFi SSID·비밀번호를 직접 물어보고," \
      "동글 인터페이스명이 스크립트에 하드코딩돼 있다. 환경이 다르면" \
      "DONGLE 값을 먼저 고쳐야 한다. 끝낼 때는 Ctrl+C — 그래야 유선이 복구된다." \
      "" \

@@ -1,4 +1,7 @@
 #!/bin/bash
+# 레거시 — 현재 시연 경로가 아니다(시연은 ./test.sh run). QA/tools/legacy/ 로 옮겨졌으므로
+# 아래 상대경로(./detector, cd src 등)가 맞도록 저장소 루트로 이동한 뒤 실행한다.
+cd "$(dirname "$0")/../../.." || exit 1
 # 사전 조건: /etc/fuse.conf 에 "user_allow_other" 줄이 있어야 함
 # 없으면: sudo nano /etc/fuse.conf → "user_allow_other" 추가 후 저장
 # 사전 설치: sudo apt install wmctrl   (창 배치용)

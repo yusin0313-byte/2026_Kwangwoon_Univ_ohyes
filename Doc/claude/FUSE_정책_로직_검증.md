@@ -13,7 +13,7 @@
 # 결론
 
 **정책 우선순위의 뼈대는 올바르게 설계·구현되어 있다.** 같은 노드 안에서는 위험도 순위로,
-노드 간에는 가까운 노드 우선으로 고르는 2단 구조가 `PolicyPriorityDesign.md`의 설계대로
+노드 간에는 가까운 노드 우선으로 고르는 2단 구조가 `docs/PolicyPriorityDesign.md`의 설계대로
 동작한다. 폴더 정책 상속과 폴더 자신의 `hide` 예외 처리도 의도대로 들어가 있다.
 
 **처음 12건을 찾았고 이후 F-13~F-17 이 붙었다. 2026-09-23 현재 17건 중 9건이 해결됐고,
@@ -61,7 +61,7 @@ fail-close 로 뒤집혔다 — xattr 을 못 읽으면 `POLICY_DENY` 다. **파
 |---|---|---|---|
 | F-1 | ✅ | ~~`setxattr`/`removexattr`에 정책 검사 없음~~ → **해결됨.** 정책 xattr 은 이름만 보고 `-EACCES`, 그 외 이름은 `check_modification_policy` 를 탄다. **2026-08-26 e2e `07` 케이스 6 이 `★ FIXED` 로 확인해 `qa_known_fail` 래퍼를 벗겼다 — 되돌아가면 바로 FAIL 로 잡힌다** | `fuse_passthrough.c:1549`, `:1637` |
 | F-2 | ✅ | ~~정책 xattr이 4095바이트를 넘으면 전부 무시~~ → **2026-08-25 확인, 해결됨.** 크기 조회 후 `malloc`, 읽기 실패는 `POLICY_DENY`(fail-close). 길이 상한이 없어졌다 | `fuse_passthrough.c:484-520` |
-| F-3 | ✅ | ~~동순위(`deny` vs `deny+hide`) 충돌이 작성 순서로 결정됨~~ → **2026-08-25 확인, 해결됨.** `DENY_HIDE`·`HIDE` 4 / `DENY` 3 으로 분리. **`PolicyPriorityDesign.md` 규칙 3(동급)과는 어긋나므로 설계 문서 쪽을 구현에 맞췄다** | `fuse_passthrough.c:444-467` |
+| F-3 | ✅ | ~~동순위(`deny` vs `deny+hide`) 충돌이 작성 순서로 결정됨~~ → **2026-08-25 확인, 해결됨.** `DENY_HIDE`·`HIDE` 4 / `DENY` 3 으로 분리. **`docs/PolicyPriorityDesign.md` 규칙 3(동급)과는 어긋나므로 설계 문서 쪽을 구현에 맞췄다** | `fuse_passthrough.c:444-467` |
 | F-4 | 🔒 | legacy `hide`가 `read_only`를 이겨 "숨김 + 쓰기 가능"이 됨 (2026-09-23 🔒 — 백킹에 손 `setfattr` 해야만 생긴다. 감시는 매트릭스 `D8`) | `policy_eval.c:247`, `fuse_passthrough.c:352` |
 | F-5 | 🟠 | 자식의 `auto_run` 한 줄이 부모의 `deny` 상속을 끊음 | `fuse_passthrough.c:508` |
 | F-6 | ✅ | ~~`read`에 정책 검사 없음~~ → **2026-08-14 수정됨.** ~~회귀 감시는 아직 없음~~ (2026-09-17 확인 — `test_fuse_integration.c` 어서션이 돌아 매트릭스 `E13` ✅) | `fuse_passthrough.c` `caf_read` |
@@ -183,7 +183,7 @@ if (result < 0) {
 
 > **2026-08-25 소스 확인 — 해결돼 있다.** `policy_severity()`(`:444`) 가
 > `SHOW` 5 / `DENY_HIDE`·`HIDE` 4 / `DENY` 3 / `READ_ONLY` 2 / `AUTO_RUN` 1 로 나눠
-> `deny+hide` 가 `deny` 를 항상 이긴다. **`PolicyPriorityDesign.md` 규칙 3 은 둘을 동급으로 적고
+> `deny+hide` 가 `deny` 를 항상 이긴다. **`docs/PolicyPriorityDesign.md` 규칙 3 은 둘을 동급으로 적고
 > 있었으므로 설계 문서를 구현에 맞춰 고쳤다**(2026-08-25). `api_server.py` 의 미리보기는 아직
 > hide 를 구분하지 않는다 — 아래 F-13 참조.
 >
@@ -311,7 +311,7 @@ if (status != POLICY_ALLOW) {
 `보고서.pdf`를 열면 `resolve_policy`가 자기 자신에서 `AUTO_RUN`을 만나 멈추고, 부모의 `deny`는
 **평가되지 않는다.** 파일이 열린다.
 
-**성격**: `PolicyPriorityDesign.md` 규칙 4가 "auto_run으로 자동실행을 지시해놓고 조상 deny에
+**성격**: `docs/PolicyPriorityDesign.md` 규칙 4가 "auto_run으로 자동실행을 지시해놓고 조상 deny에
 막히는 자기모순을 피한다"며 **의도한 동작**으로 명시한 부분이다. 버그가 아니라 설계 판단이다.
 
 **다만 위험을 명확히 인지할 필요가 있다**: 위험도 1짜리 정책 한 줄이 위험도 3짜리 부모 정책을
@@ -557,7 +557,7 @@ fail-close 방향이라 위험하진 않지만 문서화되어 있지 않다. �
 한 파일에 `deny` 와 `deny+hide` 가 동시에 걸려 둘 다 매치되면,
 **데몬은 항상 `deny+hide` 로 판정하지만 미리보기는 목록 순서에 따라 `deny` 를 "지금 이기는 줄"로
 표시할 수 있다.** 차단 여부는 같으니 접근 제어가 뚫리지는 않고, **화면 설명만 틀린다.**
-`auto_run` 이 0 인 것은 의도된 모델이다(`PolicyPriorityDesign.md` "웹 UI 미리보기와의 관계").
+`auto_run` 이 0 인 것은 의도된 모델이다(`docs/PolicyPriorityDesign.md` "웹 UI 미리보기와의 관계").
 
 고치려면 `_policy_severity()` 가 `policy.get("option")` 을 보고 `deny+hide` 를 4 로 올리면 된다.
 
