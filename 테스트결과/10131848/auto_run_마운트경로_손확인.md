@@ -124,3 +124,31 @@ user.cafs.policy="t2_pptx_mv6i31q3123|X|X|X|X|/usr/bin/gnome-calculator|X|X|auto
 
 - `.docx` 를 **직접 Ctrl+S** 했을 때의 `[POLICY_KEEP]`(E33)은 이번에 안 봤다 — `.pptx`(t1)만 확인
 - UNO 타임아웃(15초)은 실제로 걸린 적이 없다 — 단위 테스트로만 확인
+
+## 추가 — `read_only` 문서를 "사본 열기" 후 같은 이름으로 덮어쓰기 (19:20~19:24)
+
+LibreOffice "사본 열기" → 수정 → 다른 이름으로 저장(기본 형식이라 `t3.odt`) → `mv t3.odt t3.docx`.
+
+| 시점 | 계산기 | `mv` 결과 | 정책 |
+|---|---|---|---|
+| 19:20:09 | 꺼짐 (`read_only` 미적용) | 성공 — 수정본이 원본 자리를 대체 | 두 줄 유지(`rename_keep_policy()` 가 옮김 — 의도된 부수 효과) |
+| 19:23:58 | 켜짐 (`read_only` 적용) | `Permission denied` | 유지, inode `1619229` 그대로 |
+
+```
+[19:21:06] ohyes@ohyes-virtual-machine:~$ stat -c %i /tmp/fuse_root/t3.docx; getfattr -n user.cafs.policy /tmp/fuse_root/t3.docx
+1619229
+getfattr: Removing leading '/' from absolute path names
+# file: tmp/fuse_root/t3.docx
+user.cafs.policy="t3_docx_mv981|X|X|X|X|/usr/bin/gnome-calculator|X|X|auto_run|false|mode:match\012t3_docx_mv98133|X|X|X|X|/usr/bin/gnome-calculator|X|X|read_only|mode:match"
+
+[19:23:41] ohyes@ohyes-virtual-machine:~/2026_Kwangwoon_Univ_ohyes$ mv /tmp/fuse_mount/t3.odt /tmp/fuse_mount/t3.docx
+mv: cannot move '/tmp/fuse_mount/t3.odt' to '/tmp/fuse_mount/t3.docx': Permission denied
+[19:23:58] ohyes@ohyes-virtual-machine:~/2026_Kwangwoon_Univ_ohyes$ grep -E "BLOCK.*t3.docx" fuse_log.txt | tail -5
+[2026-10-13 19:23:16] pid = 37714 [BLOCK] Write open attempt to read-only file path=/t3.docx
+[2026-10-13 19:23:16] pid = 37714 [BLOCK] Write open attempt to read-only file path=/t3.docx
+[2026-10-13 19:23:19] pid = 37714 [BLOCK] Write open attempt to read-only file path=/t3.docx
+[2026-10-13 19:23:20] pid = 37714 [BLOCK] Write open attempt to read-only file path=/t3.docx
+[2026-10-13 19:23:58] pid = 37714 [BLOCK] op=rename_to path=/t3.docx status=3 action=READ_ONLY_MODE
+```
+
+→ `read_only` 가 적용 중이면 같은 이름 덮어쓰기(`rename_to`)가 막힌다. 조건 밖에서는 덮어쓸 수 있고(설계대로), 그때도 정책은 새 파일로 옮겨진다.

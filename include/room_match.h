@@ -8,7 +8,7 @@
  *     room:<이름>~<범위>~<BSSID12자리>=<dBm>;<BSSID>=<dBm>;...
  *     예) room:연구실~보통~88366c45d3d8=-17;5886941590a8=-50
  *
- *   거리 = 지문과 지금 스캔의 AP 별 세기 차이 평균(절댓값, 30 에서 자름, 없는 쪽은 -95)
+ *   거리 = 지문과 지금 스캔의 AP 별 세기 차이 평균(절댓값, 30 에서 자름, 없는 쪽은 -90)
  *   판정 = 거리 ≤ T_in 안 / ≥ T_out 밖 / 사이는 직전 상태 유지
  *
  * 상태(직전 안/밖)와 최근 스캔 이력은 데몬(fuse_passthrough.c)이 들고 있다.
@@ -23,7 +23,8 @@
 #define ROOM_MAX_APS          16       /* 지문 AP 수 상한 = 공유 메모리 WiFi 칸 수 */
 #define ROOM_HISTORY          3        /* 중앙값을 낼 최근 스캔 수 */
 
-#define ROOM_MISSING_DBM      (-95)    /* 한쪽에서 안 잡힌 AP 의 세기로 칠 값 */
+#define ROOM_MISSING_DBM      (-90)    /* 한쪽에서 안 잡힌 AP 의 세기로 칠 값.
+                                          감지기 하한(-80) 근처 AP 가 스캔마다 들락거려 -95 면 거리가 크게 튄다(2026-10-14 집 측정) */
 #define ROOM_DIFF_CAP         30.0     /* AP 하나의 차이 상한 — 한 AP 가 거리를 독차지하지 않게 */
 #define ROOM_NEW_AP_DBM       (-75)    /* 지문에 없어도 이보다 세게 보이면 거리에 넣는다 */
 #define ROOM_FLOOR_DBM        (-80)    /* 이보다 약한 AP 는 쓰지 않는다(WIFI_SIGNAL_FLOOR 와 같음) */

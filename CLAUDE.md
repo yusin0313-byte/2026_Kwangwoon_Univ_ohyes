@@ -573,11 +573,14 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
   판정 세 곳 `network_matches()`·`_network_condition_matches()`·`_matches_network_condition()` 이 같은 규칙.
   매트릭스 `D19`). 접두어 없는 값은 값 전체가 한 종류라 문맥에 없으면 불일치다
 - **`network` 의 `room:` 토큰(방 조건)** — `room:<이름>~<범위>~<BSSID12자리>=<dBm>;…` 처럼 **지문을 정책 안에** 담는다
-  (2026-10-01 판정 코어 구현·우분투 확인. 같은 날 등록 API·`auto_run` 도 구현·우분투 확인(`make test` 파이썬 151 통과, e2e `02` PASS 16) — 웹 UI 는 정책 폼의 방 조건(`RoomSelector`, `src/frontend/src/roomCondition.js`)이다 — 같은 날 `npm test`·빌드·e2e `10_room` 통과, **실제 방에서 안·밖이 갈리는지는 미확인**(`QA/수동_체크리스트.md` §5-3). API: `POST /api/room-capture`(이름·범위 → 최근 스캔으로 지문을 만들어 **서버 메모리에만** 두고 `ref`), `GET /api/room-capture/<ref>`(pending 이면 다시 시도), `GET /api/rooms?path=`(이름 목록). 정책 저장 때 `room:이름@ref`·`room:이름` 을 서버가 지문으로 바꿔 넣고, 모든 응답에서는 `room:이름` 으로 줄인다(지문은 브라우저로 안 나간다). `room:` 정책은 미리보기 불가. 파이썬 판정은 `src/room_match.py` 하나를 api_server·external_app 이 같이 쓴다(C 와 같은 규칙·같은 테스트 표).
+  (2026-10-01 판정 코어 구현·우분투 확인. 같은 날 등록 API·`auto_run` 도 구현·우분투 확인(`make test` 파이썬 151 통과, e2e `02` PASS 16) — 웹 UI 는 정책 폼의 방 조건(`RoomSelector`, `src/frontend/src/roomCondition.js`)이다 — 같은 날 `npm test`·빌드·e2e `10_room` 통과, **실제 방에서 안·밖이 갈리는지는 미확인**(`QA/수동_체크리스트.md` §5-3). API: `POST /api/room-capture`(이름·범위 → 최근 스캔으로 지문을 만들어 **서버 메모리에만** 두고 `ref`), `GET /api/room-capture/<ref>`(pending 이면 다시 시도. 응답 `eta_sec` 는 남은 초 추정이고 웹 UI 가 "약 N초 남음" 으로 1초마다 줄여 보여 준다 — 2026-10-14 추가, 우분투 미확인. `make test-python`·`npm run build` 로 확인), `GET /api/rooms?path=`(이름 목록). 정책 저장 때 `room:이름@ref`·`room:이름` 을 서버가 지문으로 바꿔 넣고, 모든 응답에서는 `room:이름` 으로 줄인다(지문은 브라우저로 안 나간다). `room:` 정책은 미리보기 불가. 파이썬 판정은 `src/room_match.py` 하나를 api_server·external_app 이 같이 쓴다(C 와 같은 규칙·같은 테스트 표).
   계획 `plans/PLAN_wifi_방등록_2026-09-30.md` 묶음 3, 매트릭스 `D20`). 계산은 `src/room_match.c`(순수 함수:
   거리·중앙값·3상태), 상태(최근 3회 스캔·지문별 직전 안/밖)는 데몬 `daemon_room_judge()` 가 들고
   `policy_set_room_judge()` 로 `policy_eval.c` 에 등록한다(등록이 없으면 상태 없이 "거리 ≤ T_in"). 범위 좁게 8/12·보통 10/14·넓게 12/16,
-  신선도는 `wifi_updated_at`(90초). **`src/room_match.c` 가 생겨 `make clean && make` 가 필요하다**
+  신선도는 `wifi_updated_at`(90초). **`src/room_match.c` 가 생겨 `make clean && make` 가 필요하다**.
+  스캔에서 안 보인 AP 는 `ROOM_MISSING_DBM` **-90** 으로 친다(2026-10-14 변경, 우분투 미확인 — -95 면 하한 -80 근처 AP 가 들락거릴 때
+  제자리에서도 거리가 16~24 로 튀었다. `include/room_match.h`·`src/room_match.py`·`QA/tools/wifi_survey.sh` 가 같은 값.
+  헤더라 **`make clean && make`** 후 `make test`, 계획 `plans/PLAN_방판정_없는AP_-90_2026-10-14.md`)
 - 시간 범위는 넘어갈 수 있다: `start > end`이면 `분 >= start || 분 <= end`로 매칭한다(밤을 넘기는
   범위). **밤을 넘긴 구간에 요일 조건이 걸리면 시작한 날의 요일로 판정한다**
   (`policy_eval.c:200` — 금요일 23시 시작 구간은 토요일 새벽까지 "금요일"이다).
@@ -670,7 +673,20 @@ rule_id|start|end|wifi|bt|process|network|device|action[|option][|weekdays]|mode
 `fuse_log.txt`에 시스템 콜 단위의 구조화된 로그를 남긴다. 위치는 `CAAFS_LOG_FILE` 환경변수로
 정하고, 없으면 **데몬을 띄운 디렉터리**를 쓴다(`init_log_path()`가 `fuse_main` 진입 전에 절대
 경로로 굳힌다 — libfuse가 `chdir("/")`를 하므로 상대 경로를 쓰면 `/`로 새 나간다).
-`test.sh`/`Run_All.sh`/`qa_lib.sh`는 전부 `CAAFS_LOG_FILE`을 명시한다. 로그는 **실행할 때마다
+`test.sh`/`Run_All.sh`/`qa_lib.sh`는 전부 `CAAFS_LOG_FILE`을 명시한다.
+`external_app.py` 출력(`test.sh run` 의 "external-app" 창)은 줄마다 `[YYYY-MM-DD HH:MM:SS]` 가 붙는다
+(2026-10-14 추가, 우분투 미확인 — 모듈 안 `print()` 가 시각을 붙인다. `fuse_log.txt` 와 시각으로 맞춰 보면 된다).
+방 조건은 `[ROOM] 이름 IN/OUT distance=… raw=… aps=보임/전체 scan_age=…s (in<=… out>=…)` 를 **새 스캔으로 판정할 때마다**
+(10초 감시 × 15초 스캔이라 10·20초 간격) 찍고, 처음 판정·안/밖 전환 줄에는 `← 전환`, 직전 스캔과 내용이 똑같으면 `same_as_prev` 가 붙는다.
+`distance` 는 판정값(최근 3회 중앙값), `raw` 는 방금 스캔 하나의 값, `aps` 는 지문 AP 중 방금 스캔에 보인 수다
+(2026-10-14 추가, 우분투 미확인 — `RoomJudge(on_judge=…)` 가 `info` dict 를 넘긴다. 데몬 `fuse_log.txt` 의 `[ROOM]` 은 바뀔 때만이다.
+`raw` 가 튈 때 `aps` 가 줄면 AP 가 빠진 것, 그대로면 세기 변화다. `same_as_prev` 가 잦으면 갱신시각만 바뀐 중복 스캔을 의심한다.
+`auto_run` 이 안 열리면 여기서 `OUT` 과 거리를 보고, 거리가 `in<=` 보다 크면 그 자리에서 방을 다시 등록하거나 범위를 넓힌다).
+아직 안 열린 `auto_run` 은 **안 여는 이유가 바뀔 때마다** `[auto_run wait] <경로> — 불일치: time,network` /
+`— context stale (wifi)` / `— mode:mismatch — 조건이 전부 맞아 적용 안 함` 을 찍는다(2026-10-14 추가, 우분투 미확인 —
+`evaluate_policy()` 가 조건별 결과를 돌려준다. 이 줄이 아예 없으면 `external_app` 이 그 정책을 아직 못 읽은 것이다).
+`./test.sh run` 은 `api_server`·`external_app` 출력을 창과 함께 `.webui_test/logs/run_api.log`·`run_external_app.log` 에
+이어 쓴다(2026-10-14 추가, 우분투 미확인 — 실행마다 `===== 시각 test.sh run =====` 구분선. `python3 -u` + `tee -a`). 로그는 **실행할 때마다
 새로 시작**하고 직전 것은 `fuse_log.txt.1`로 남는다. 경위는
 `트러블슈팅/2026-08-18_fuse_log가_루트에_쌓인다.md`.
 

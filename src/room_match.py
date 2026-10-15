@@ -5,7 +5,7 @@ C 와 **함수 단위로 같은 규칙**이다. 한쪽을 바꾸면 다른 쪽�
 
   정책 network 칸의 토큰
     room:<이름>~<범위>~<BSSID12자리>=<dBm>;<BSSID>=<dBm>;...
-  거리 = 지문과 지금 스캔의 AP 별 세기 차이 평균(절댓값, 30 에서 자름, 없는 쪽은 -95)
+  거리 = 지문과 지금 스캔의 AP 별 세기 차이 평균(절댓값, 30 에서 자름, 없는 쪽은 -90)
   판정 = 거리 ≤ T_in 안 / ≥ T_out 밖 / 사이는 직전 상태 유지
 
 여기에는 C 에 없는 두 가지가 더 있다.
@@ -22,7 +22,7 @@ ROOM_NAME_MAX_BYTES = 31          # Context 칸과 맞춘 C 의 ROOM_NAME_MAX(32
 ROOM_MAX_APS = 16
 ROOM_HISTORY = 3
 
-ROOM_MISSING_DBM = -95
+ROOM_MISSING_DBM = -90             # include/room_match.h 와 같은 값 — 하한(-80) 근처 AP 가 빠질 때 덜 튀게(2026-10-14)
 ROOM_DIFF_CAP = 30.0
 ROOM_NEW_AP_DBM = -75
 ROOM_FLOOR_DBM = -80
@@ -197,13 +197,24 @@ class RoomJudge:
     """최근 3회 스캔과 지문별 직전 상태를 들고 3상태로 판정한다(fuse_passthrough.c 의 daemon_room_judge 와 같다).
 
     처음 보는 지문은 "밖" 에서 시작한다(fail-close).
+    on_judge(fingerprint, inside, info) 를 주면 지문마다 **새 스캔으로 판정할 때 한 번씩** 부른다(로그용).
+    info 는 dict 다(BSSID 는 넣지 않는다):
+      dist          = 판정에 쓰는 거리(최근 3회 중앙값)
+      raw           = 방금 들어온 스캔 하나만의 거리 — 흔들림을 보려고 같이 넘긴다
+      changed       = 처음 판정이거나 안/밖이 바뀌었으면 True
+      seen / total  = 지문 AP 중 방금 스캔에 보인 수 / 지문 AP 수 — 튀는 게 AP 가 빠져서인지 가른다
+      same_as_prev  = 방금 스캔이 직전 스캔과 내용이 완전히 같은가 — 갱신시각만 바뀐 중복 스캔인지 가른다
+      stamp         = 방금 스캔의 wifi_updated_at(epoch 초)
+    데몬은 바뀔 때만 남기지만, 여기서는 거리가 어떻게 흔들리는지 보려고 스캔마다 남긴다.
     """
 
-    def __init__(self):
+    def __init__(self, on_judge=None):
         self._lock = threading.Lock()
         self._history = []          # 최근 것부터
         self._stamp = None
         self._states = {}           # 토큰 → 직전 안/밖
+        self._judged_stamp = {}     # 토큰 → 마지막으로 on_judge 를 부른 스캔(같은 스캔으로 두 번 안 부른다)
+        self._on_judge = on_judge
 
     def observe(self, context):
         """새 스캔이면 이력에 넣는다. wifi_updated_at 이 같으면 같은 스캔으로 본다."""
@@ -222,9 +233,28 @@ class RoomJudge:
         self.observe(context)
         with self._lock:
             now = scan_median(self._history)
-            state = next_inside(self._states.get(token, False), distance(fingerprint, now), fingerprint)
+            first = token not in self._states
+            prev = self._states.get(token, False)
+            dist = distance(fingerprint, now)
+            state = next_inside(prev, dist, fingerprint)
             self._states[token] = state
-            return state
+            # 이 지문을 이 스캔으로 처음 판정하는 것인가 — 감시 주기(10초)가 스캔(15초)보다 짧아 같은 스캔이 반복된다
+            new_scan = self._judged_stamp.get(token) != self._stamp
+            self._judged_stamp[token] = self._stamp
+            latest = self._history[0] if self._history else {}
+            info = {
+                "dist": dist,
+                "raw": distance(fingerprint, latest),
+                "changed": first or state != prev,
+                "seen": sum(1 for bssid in fingerprint["aps"] if bssid in latest),
+                "total": len(fingerprint["aps"]),
+                "same_as_prev": len(self._history) >= 2 and self._history[0] == self._history[1],
+                "stamp": self._stamp,
+            }
+        # 콜백은 잠금 밖에서 부른다(출력이 느려도 다른 판정을 붙잡지 않게)
+        if self._on_judge is not None and (new_scan or info["changed"]):
+            self._on_judge(fingerprint, state, info)
+        return state
 
 
 def build_fingerprint_token(name, rng, scans):
@@ -232,7 +262,7 @@ def build_fingerprint_token(name, rng, scans):
 
     막 들어와 누르면 버퍼에 복도 스캔이 섞여 있으므로, **가장 최근 스캔과 비슷한(거리 ≤ T_in) 것만**
     거슬러 올라가며 모은다. 3회가 안 되면 (None, 모은 수) — 호출자가 "등록 중" 으로 두고 다시 시도한다.
-    지문 = 모은 스캔의 절반 이상에서 보인 AP 의 평균 세기(안 보인 회차는 -95), 센 순으로 최대 16개.
+    지문 = 모은 스캔의 절반 이상에서 보인 AP 의 평균 세기(안 보인 회차는 ROOM_MISSING_DBM), 센 순으로 최대 16개.
     """
     rng = range_name(rng)
     if rng is None or not room_name_is_valid(name):

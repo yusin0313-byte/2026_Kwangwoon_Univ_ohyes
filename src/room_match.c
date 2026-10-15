@@ -199,7 +199,7 @@ double room_distance(const RoomFingerprint *fp, const RoomScan *now)
     double total = 0.0;
     int keys = 0;
 
-    /* 지문의 AP — 지금 안 보이면 -95 로 친다 */
+    /* 지문의 AP — 지금 안 보이면 ROOM_MISSING_DBM(-90) 으로 친다 */
     for (int i = 0; i < fp->ap_count; i++) {
         int idx = (now != NULL) ? find_ap(now, fp->aps[i].bssid) : -1;
         double current = (idx >= 0) ? now->aps[idx].dbm : (double)ROOM_MISSING_DBM;

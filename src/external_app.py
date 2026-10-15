@@ -23,6 +23,24 @@ except ModuleNotFoundError:
         finish_policy_cache_update,
     )
 
+import builtins
+
+
+def print(*args, **kwargs):  # noqa: A001 — 이 모듈의 print 를 가린다
+    """모든 출력 앞에 [YYYY-MM-DD HH:MM:SS] 를 붙인다.
+
+    언제 열었는지·닫았는지·문맥이 낡았는지를 fuse_log.txt 와 시각으로 맞춰 보기 위해서다.
+    메시지가 줄바꿈으로 시작하면 빈 줄을 먼저 내보내고 시각은 그다음 줄에 붙인다.
+    builtins.print 를 호출 시점에 찾으므로 테스트의 mock.patch("builtins.print") 도 그대로 잡는다.
+    """
+    stamp = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
+    if args and isinstance(args[0], str) and args[0].startswith("\n"):
+        stripped = args[0].lstrip("\n")
+        builtins.print("\n" * (len(args[0]) - len(stripped)), end="")
+        args = (stripped,) + args[1:]
+    builtins.print(stamp, *args, **kwargs)
+
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # 방 조건(room:) 계산은 src/room_match.py 를 api_server 와 같이 쓴다
@@ -31,7 +49,23 @@ if BASE_DIR not in sys.path:
 import room_match  # noqa: E402
 
 # auto_run 의 방 판정 — 최근 3회 스캔·지문별 직전 안/밖을 감시 루프 동안 들고 있다(데몬과 같은 3상태)
-ROOM_JUDGE = room_match.RoomJudge()
+def _log_room_judge(fingerprint, inside, info):
+    """새 스캔으로 방을 판정할 때마다 한 줄 — 거리가 어떻게 흔들리는지 보는 용도.
+    distance = 판정에 쓰는 값(최근 3회 중앙값), raw = 방금 스캔 하나만의 값,
+    aps = 지문 AP 중 방금 스캔에 보인 수/전체, scan_age = 그 스캔이 들어온 뒤 지난 초.
+    직전 스캔과 내용이 똑같으면 "same_as_prev"(갱신시각만 바뀐 중복 의심),
+    처음 판정·안/밖 전환 줄 끝에는 "← 전환" 을 붙인다. 지문(BSSID·세기)은 위치 정보라 남기지 않는다."""
+    stamp = info.get("stamp")
+    age = f"{time.time() - stamp:.0f}s" if isinstance(stamp, (int, float)) and stamp > 0 else "-"
+    print(f"[ROOM] {fingerprint['name']} {'IN' if inside else 'OUT'} "
+          f"distance={info['dist']:.1f} raw={info['raw']:.1f} "
+          f"aps={info['seen']}/{info['total']} scan_age={age} "
+          f"(in<={fingerprint['t_in']:.0f} out>={fingerprint['t_out']:.0f})"
+          f"{' same_as_prev' if info['same_as_prev'] else ''}"
+          f"{' ← 전환' if info['changed'] else ''}")
+
+
+ROOM_JUDGE = room_match.RoomJudge(on_judge=_log_room_judge)
 HEADER_FILE_PATH = os.path.join(BASE_DIR, "..", "include", "caafs_socket.h")
 MOUNT_POINT = os.environ.get("CAAFS_DATA_ROOT", "/tmp/fuse_root")
 
@@ -122,6 +156,8 @@ def load_tkinter():
 # ====================================================================
 class ContextRegistry:
     def __init__(self, mount_point):
+        # 정책별로 마지막에 찍은 "안 여는 이유" — 바뀔 때만 다시 찍어 로그가 넘치지 않게 한다
+        self.wait_reasons = {}
         self.mount_point = mount_point
         self.registry = {}       # 정책 데이터 메모리 저장소
         self.triggered = set()   # 중복 실행 방지용
@@ -892,6 +928,15 @@ def _matches_wifi_condition(required, scanned_bssids):
 
 def policy_matches_context(policy, context, current_hour, current_minute=0, iso_weekday=None):
     """Evaluate the AND condition set, then apply the optional whole-policy mode."""
+    return evaluate_policy(policy, context, current_hour, current_minute, iso_weekday)[0]
+
+
+def evaluate_policy(policy, context, current_hour, current_minute=0, iso_weekday=None):
+    """(일치 여부, 불일치 이유) 를 돌려준다. 이유는 로그용이고 일치하면 None.
+
+    match 모드면 안 맞은 조건 이름들(예: "불일치: time,network"),
+    mismatch 모드면 조건이 전부 맞아서 적용이 안 된다는 뜻의 문구다.
+    """
     iso_weekday = datetime.now().isoweekday() if iso_weekday is None else iso_weekday
     weekdays = policy.get("weekdays", [])
     now = current_hour * 60 + current_minute
@@ -951,20 +996,31 @@ def policy_matches_context(policy, context, current_hour, current_minute=0, iso_
         for item in context.get("devices", [])
     ]
 
-    all_conditions_match = all((
-        time_matches,
-        _matches_wifi_condition(policy["wifi"], wifi_values),
-        _matches_context_condition(policy["bt"], bt_values),
-        _matches_context_condition(policy["process"], process_values),
-        _matches_network_condition(policy["network"], network_values),
-        _matches_context_condition(policy["device"], device_values),
-    ))
+    # 조건별 결과 — 로그에 어느 조건이 안 맞았는지 남기려고 이름과 같이 둔다
+    results = (
+        ("time", time_matches),
+        ("wifi", _matches_wifi_condition(policy["wifi"], wifi_values)),
+        ("bt", _matches_context_condition(policy["bt"], bt_values)),
+        ("process", _matches_context_condition(policy["process"], process_values)),
+        ("network", _matches_network_condition(policy["network"], network_values)),
+        ("device", _matches_context_condition(policy["device"], device_values)),
+    )
+    failed = [name for name, ok in results if not ok]
+    all_conditions_match = not failed
     mode = policy.get("mode", "match")
     if mode == "mismatch":
         has_condition = has_schedule_constraint or any(policy.get(field, []) for field in
                                                         ("wifi", "bt", "process", "network", "device"))
-        return has_condition and not all_conditions_match
-    return mode == "match" and all_conditions_match
+        if not has_condition:
+            return False, "mode:mismatch 인데 조건이 없다"
+        if all_conditions_match:
+            return False, "mode:mismatch — 조건이 전부 맞아 적용 안 함"
+        return True, None
+    if mode != "match":
+        return False, f"알 수 없는 mode: {mode}"
+    if failed:
+        return False, f"불일치: {','.join(failed)}"
+    return True, None
 
 
 def referenced_context_axes(policy):
@@ -1045,15 +1101,24 @@ def _monitor_tick(registry_obj, context, fail_count, now=None, now_epoch=None):
                 state, reason = None, "context unavailable"
             else:
                 # 시간 조건만 쓰는 정책은 문맥 없이도 판정할 수 있다(데몬과 같다).
-                state = policy_matches_context(
+                state, reason = evaluate_policy(
                     policy, {}, now.hour, now.minute, now.isoweekday())
         else:
             stale = policy_stale_axes(policy, context.get("updated_at"), now_epoch)
             if stale:
                 state, reason = None, f"context stale ({','.join(stale)})"
             else:
-                state = policy_matches_context(
+                state, reason = evaluate_policy(
                     policy, context, now.hour, now.minute, now.isoweekday())
+
+        # 아직 안 열린 정책이 왜 대기 중인지 — 이유가 바뀔 때만 한 줄 찍는다.
+        # 열리면(또는 이유가 사라지면) 기록을 지워, 다시 대기로 돌아갔을 때 또 찍히게 한다.
+        if state is not True and registry_key not in registry_obj.triggered:
+            if registry_obj.wait_reasons.get(registry_key) != reason:
+                print(f"[auto_run wait] {file_path} — {reason}")
+                registry_obj.wait_reasons[registry_key] = reason
+        else:
+            registry_obj.wait_reasons.pop(registry_key, None)
 
         if state is True and registry_key not in registry_obj.triggered:
             print(f"[auto_run] context matched, opening: {file_path}")

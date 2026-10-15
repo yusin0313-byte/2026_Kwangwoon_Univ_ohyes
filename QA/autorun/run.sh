@@ -1205,11 +1205,14 @@ run_round() {
 
     # --- 판정 3: 부수 피해 -------------------------------------------------
     # 기준선에 있던 창 중 사라진 것. 단, 미리 연 창은 닫히는 게 정상이므로 뺀다.
+    # 재사용된 창도 뺀다 — 웜 LO 가 빈 `Untitled 1` 창에 문서를 열면 기준선의
+    # 그 창 ID 가 곧 우리 문서 창이 되므로, 닫혀도 사용자 창이 죽은 것이 아니다.
     local n_coll=0 n_lo_noise=0 wid btitle
     while read -r wid; do
         [ -z "$wid" ] && continue
         grep -q "^$wid " "$f_close" && continue
         [ -n "$preopened" ] && grep -qx -- "$wid" <<< "$preopened" && continue
+        [ -n "$reused_ids" ] && grep -qx -- "$wid" <<< "$reused_ids" && continue
 
         # LibreOffice 시작 센터·복구 대화상자·팁 창은 우리가 만든 잡음이지
         # 사용자의 창이 아니다. 이것들이 죽은 걸 "부수 피해"로 세면 실제

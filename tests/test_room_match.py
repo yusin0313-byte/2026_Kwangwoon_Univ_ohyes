@@ -100,10 +100,11 @@ class DistanceTests(unittest.TestCase):
         fp = room_match.parse_token(FP_TOKEN)
         d = room_match.distance
         self.assertAlmostEqual(0.0, d(fp, {AP1: -50, AP2: -60, AP3: -70}))
-        self.assertAlmostEqual(29 / 3, d(fp, {AP1: -54, AP2: -60}))
-        self.assertAlmostEqual(14.75, d(fp, {AP1: -54, AP2: -60, APX: -60}))
-        self.assertAlmostEqual(29 / 3, d(fp, {AP1: -54, AP2: -60, APX: -78}))
-        self.assertAlmostEqual(85 / 3, d(fp, {}))
+        # 안 보인 AP 는 -90 (tests/c/test_room_match.c 와 같은 표)
+        self.assertAlmostEqual(8.0, d(fp, {AP1: -54, AP2: -60}))                # (4+0+20)/3
+        self.assertAlmostEqual(13.5, d(fp, {AP1: -54, AP2: -60, APX: -60}))     # (4+0+20+30)/4
+        self.assertAlmostEqual(8.0, d(fp, {AP1: -54, AP2: -60, APX: -78}))      # 약한 새 AP 는 안 셈
+        self.assertAlmostEqual(80 / 3, d(fp, {}))                               # 30+30+20
 
         nxt = room_match.next_inside
         self.assertTrue(nxt(False, 29 / 3, fp))
@@ -135,6 +136,33 @@ class RoomJudgeTests(unittest.TestCase):
         judge.inside(token, ctx(1010, self.IN))
         self.assertTrue(judge.inside(token, ctx(1011, self.IN)))
         self.assertFalse(judge.inside("room:통합~크게~001122334401=-50", ctx(1011, self.IN)))
+
+    def test_on_judge_called_once_per_new_scan(self):
+        # 새 스캔마다 한 번. 같은 스캔(같은 stamp)으로 다시 판정하면 안 부른다.
+        # changed 는 처음 판정과 안→밖 전환에서만 True. raw 는 최신 스캔 하나의 거리라 중앙값보다 먼저 OUT 쪽으로 간다
+        calls = []
+        judge = room_match.RoomJudge(on_judge=lambda fp, inside, info: calls.append((inside, info)))
+        token = f"room:통합~보통~{AP1}=-50;{AP2}=-60;{AP3}=-70"
+        judge.inside(token, ctx(1001, self.IN))
+        judge.inside(token, ctx(1001, self.IN))     # 같은 스캔 — 안 부른다
+        judge.inside(token, ctx(1002, self.IN))
+        judge.inside(token, ctx(1003, self.OUT))
+        judge.inside(token, ctx(1004, self.OUT))
+        self.assertEqual([(True, True), (True, False), (True, False), (False, True)],
+                         [(inside, info["changed"]) for inside, info in calls])
+        info = calls[2][1]                           # 1003: 중앙값은 아직 IN, raw 는 OUT 스캔 하나
+        self.assertLess(info["dist"], info["raw"])
+        self.assertEqual((3, 3, 1003), (info["seen"], info["total"], info["stamp"]))
+        # 1002 는 1001 과 내용이 같다(갱신시각만 다름) → same_as_prev. 1003 은 내용이 바뀌었다
+        self.assertEqual([False, True, False, True], [i["same_as_prev"] for _s, i in calls])
+
+    def test_on_judge_counts_missing_fingerprint_aps(self):
+        # 지문 AP 3대 중 1대만 방금 스캔에 보이면 seen=1
+        calls = []
+        judge = room_match.RoomJudge(on_judge=lambda fp, inside, info: calls.append(info))
+        token = f"room:통합~보통~{AP1}=-50;{AP2}=-60;{AP3}=-70"
+        judge.inside(token, ctx(1001, [("00:11:22:33:44:01", -50)]))
+        self.assertEqual((1, 3), (calls[0]["seen"], calls[0]["total"]))
 
 
 class BuildFingerprintTests(unittest.TestCase):

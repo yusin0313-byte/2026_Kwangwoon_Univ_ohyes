@@ -2095,7 +2095,8 @@ function RoomSelector({ rooms, onChange, roomRoot, requestJson }) {
       for (const item of pending) {
         try {
           const data = await requestJson(`/room-capture/${encodeURIComponent(item.ref)}`);
-          setCaptures((prev) => ({ ...prev, [item.ref]: { ...data, polls: (prev[item.ref]?.polls || 0) + 1 } }));
+          // receivedAt = eta_sec 를 받은 시각. 남은 초는 여기서부터 줄여 계산한다
+          setCaptures((prev) => ({ ...prev, [item.ref]: { ...data, polls: (prev[item.ref]?.polls || 0) + 1, receivedAt: Date.now() } }));
         } catch {
           // 404 = 만료(30분)·서버 재시작. 더 묻지 않는다
           setCaptures((prev) => ({ ...prev, [item.ref]: { ...prev[item.ref], status: "expired" } }));
@@ -2104,6 +2105,17 @@ function RoomSelector({ rooms, onChange, roomRoot, requestJson }) {
     }, ROOM_POLL_MS);
     return () => window.clearTimeout(timerId);
   }, [captures, requestJson]);
+
+  // 남은 초 표시용 시계 — 모으는 중인 등록이 있을 때만 1초마다 다시 그린다
+  const [now, setNow] = useState(() => Date.now());
+  const hasPending = Object.values(captures).some(
+    (item) => item.status === "pending" && (item.polls || 0) < ROOM_POLL_LIMIT
+  );
+  useEffect(() => {
+    if (!hasPending) return undefined;
+    const intervalId = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(intervalId);
+  }, [hasPending]);
 
   const register = async () => {
     const trimmed = name.trim();
@@ -2118,7 +2130,7 @@ function RoomSelector({ rooms, onChange, roomRoot, requestJson }) {
         method: "POST",
         body: JSON.stringify({ name: trimmed, range })
       });
-      setCaptures((prev) => ({ ...prev, [data.ref]: { ...data, polls: 0 } }));
+      setCaptures((prev) => ({ ...prev, [data.ref]: { ...data, polls: 0, receivedAt: Date.now() } }));
       // 같은 이름이 이미 골라져 있으면 새 등록으로 바꾼다
       onChange(replaceRoomToken(rooms, `room:${data.name}@${data.ref}`));
       setName("");
@@ -2150,7 +2162,14 @@ function RoomSelector({ rooms, onChange, roomRoot, requestJson }) {
     if (capture.status === "ready") return `새로 등록 · AP ${capture.ap_count}대 · ${capture.range}`;
     if (capture.status === "expired") return "등록이 만료됐습니다 — 다시 등록하세요";
     if ((capture.polls || 0) >= ROOM_POLL_LIMIT) return "2분 안에 지문을 못 모았습니다 — 다시 등록하세요";
-    return `지문 모으는 중 (비슷한 스캔 ${capture.scans_used || 0}/3회) — 그대로 두면 끝납니다`;
+    const progress = `비슷한 스캔 ${capture.scans_used || 0}/3회`;
+    // eta_sec 는 서버 추정치(스캔 15초 주기 기준). 없으면(스캔 없음) 횟수만 보여 준다
+    if (typeof capture.eta_sec !== "number") {
+      return `지문 모으는 중 (${progress}) — 자리에서 움직이지 마세요`;
+    }
+    const left = Math.max(capture.eta_sec - Math.floor((now - (capture.receivedAt || now)) / 1000), 0);
+    if (left === 0) return `지문 모으는 중 · 곧 끝납니다 (${progress}) — 자리에서 움직이지 마세요`;
+    return `지문 모으는 중 · 약 ${left}초 남음 (${progress}) — 자리에서 움직이지 마세요`;
   };
 
   return (

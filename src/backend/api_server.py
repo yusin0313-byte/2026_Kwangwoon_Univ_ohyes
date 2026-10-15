@@ -371,6 +371,8 @@ def get_current_context():
 ROOM_SCAN_BUFFER_SIZE = 10          # 15초 주기 × 10 ≈ 2.5분
 ROOM_SCAN_POLL_SEC = 5              # 공유 메모리를 보는 간격 — 새 스캔(wifi_updated_at 변화)만 쌓는다
 ROOM_CAPTURE_TTL_SEC = 30 * 60      # 등록하고 저장하지 않은 지문은 30분 뒤 버린다
+ROOM_SCAN_INTERVAL_SEC = 15         # wifi_detector.c WIFI_SCAN_INTERVAL_SEC 의 사본 — 남은 시간 추정용
+ROOM_CAPTURE_SCANS_NEEDED = 3       # room_match.build_fingerprint_token() 이 모으는 비슷한 스캔 수
 
 _room_scan_lock = threading.Lock()
 _room_scans = []                    # 최근 것부터 {bssid12: dBm}
@@ -403,7 +405,7 @@ def _room_scan_loop():
         try:
             room_scan_observe(get_current_context())
         except Exception as e:      # 스캔 보관이 죽어도 API 는 계속 돈다
-            print(f"[room scan] {e}")
+            print(f"{time.strftime('[%Y-%m-%d %H:%M:%S]')} [room scan] {e}")
         time.sleep(ROOM_SCAN_POLL_SEC)
 
 
@@ -425,16 +427,37 @@ def _room_capture_try_build(entry):
         entry["token"] = token
 
 
+def _room_capture_eta(used, now=None):
+    """pending 등록이 끝나기까지 남은 초(추정). 스캔이 하나도 없으면 None.
+
+    남은 스캔 수 × 15초에서 마지막 스캔 뒤 지난 시간을 뺀다. 그사이 자리를 옮기면
+    비슷한 스캔이 처음부터 다시 쌓이고, 스캔이 실패하면 15초씩 밀리므로 추정치다.
+    """
+    with _room_scan_lock:
+        stamp = _room_scan_stamp
+    if not stamp or used <= 0:
+        return None
+    now = time.time() if now is None else now
+    # 마지막 스캔 나이를 0~주기로 자른다(시계 어긋남·스캔 실패로 범위를 벗어날 수 있다)
+    age = min(max(now - stamp, 0), ROOM_SCAN_INTERVAL_SEC)
+    remaining_scans = max(ROOM_CAPTURE_SCANS_NEEDED - used, 1)
+    eta = (remaining_scans - 1) * ROOM_SCAN_INTERVAL_SEC + (ROOM_SCAN_INTERVAL_SEC - age)
+    return max(int(round(eta)), 0)
+
+
 def _room_capture_public(ref, entry):
     """브라우저로 보내는 등록 상태 — 지문(BSSID·세기)은 넣지 않는다."""
     fingerprint = room_match.parse_token(entry["token"]) if entry.get("token") else None
+    used = entry.get("used", 0)
     return {
         "ref": ref,
         "name": entry["name"],
         "range": entry["range"],
         "status": "ready" if fingerprint else "pending",
-        "scans_used": entry.get("used", 0),
+        "scans_used": used,
         "ap_count": len(fingerprint["aps"]) if fingerprint else 0,
+        # pending 일 때만 남은 초(추정). 프론트가 받은 시각부터 1초마다 줄여 보여 준다
+        "eta_sec": None if fingerprint else _room_capture_eta(used),
     }
 
 

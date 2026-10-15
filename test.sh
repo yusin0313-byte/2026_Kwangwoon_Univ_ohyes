@@ -310,10 +310,17 @@ run_all() {
     terminal_cmd "fuse" "cd '$ROOT_DIR' && CAAFS_LOG_FILE='${ROOT_DIR}/fuse_log.txt' ./caafs_daemon '$MOUNT_DIR' -f -s -d -o allow_other" &
     sleep 1
 
-    terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' CAAFS_POLICY_BACKING_ROOT='$DATA_DIR' python3 src/backend/api_server.py" &
+    # 파이썬 두 컴포넌트는 창에 보이면서 파일에도 쌓는다(창을 닫아도 디버깅 기록이 남게).
+    # -u 가 없으면 파이프로 보낼 때 출력이 버퍼에 묶여 늦게 써진다. 실행마다 구분선을 넣고 이어 쓴다.
+    mkdir -p "$WEBUI_LOG_DIR"
+    for run_log in run_api.log run_external_app.log; do
+        printf '\n===== %s test.sh run =====\n' "$(date '+%F %T')" >>"${WEBUI_LOG_DIR}/${run_log}"
+    done
+
+    terminal_cmd "api" "cd '$ROOT_DIR' && PORT='$API_PORT' CAAFS_FILE_ROOT='$MOUNT_DIR' CAAFS_POLICY_BACKING_ROOT='$DATA_DIR' python3 -u src/backend/api_server.py 2>&1 | tee -a '${WEBUI_LOG_DIR}/run_api.log'" &
     sleep 1
 
-    terminal_cmd "external-app" "cd '$ROOT_DIR' && CAAFS_DATA_ROOT='$DATA_DIR' CAAFS_MOUNT_DIR='$MOUNT_DIR' CAAFS_CONTEXT_API='http://127.0.0.1:$API_PORT/api/context' python3 src/external_app.py" &
+    terminal_cmd "external-app" "cd '$ROOT_DIR' && CAAFS_DATA_ROOT='$DATA_DIR' CAAFS_MOUNT_DIR='$MOUNT_DIR' CAAFS_CONTEXT_API='http://127.0.0.1:$API_PORT/api/context' python3 -u src/external_app.py 2>&1 | tee -a '${WEBUI_LOG_DIR}/run_external_app.log'" &
     sleep 1
 
     if [ -f src/frontend/package.json ]; then

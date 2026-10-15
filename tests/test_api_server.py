@@ -661,6 +661,15 @@ class RoomApiTests(unittest.TestCase):
             api_server.room_scan_observe(self._context(2))
             self.assertEqual("ready", self.client.get(f"/api/room-capture/{ref}").get_json()["status"])
 
+    def test_capture_eta_counts_remaining_scans(self):
+        # 비슷한 스캔 1회, 마지막 스캔 5초 전 → 남은 2회 = 15초 + (15 − 5)초
+        api_server.room_scan_observe(self._context(1000))
+        self.assertEqual(25, api_server._room_capture_eta(1, now=1005))
+        # 2회 모았고 다음 스캔이 늦어지면(주기 초과) 0 에서 멈춘다
+        self.assertEqual(0, api_server._room_capture_eta(2, now=1100))
+        # 모은 스캔이 없으면 추정하지 않는다
+        self.assertIsNone(api_server._room_capture_eta(0, now=1005))
+
     def test_capture_rejects_bad_name_and_range(self):
         self.assertEqual(400, self.client.post("/api/room-capture", json={"name": "a:b"}).status_code)
         self.assertEqual(400, self.client.post("/api/room-capture", json={"name": "a", "range": "크게"}).status_code)

@@ -278,7 +278,7 @@ PY
 #   inside 회차들의 AP별 평균 세기 = 지문
 #   회차마다 지문과의 거리 = 공통 AP 들의 세기 차이 평균 (dB)
 #
-#       지문     9a:a8 -50   9e:4a -48   55:d3 -56   2c:f2 (없음=-95)
+#       지문     9a:a8 -50   9e:4a -48   55:d3 -56   2c:f2 (없음=-90)
 #       문 앞    9a:a8 -62   9e:4a -62   55:d3 -58   2c:f2 -54
 #       차이          12          14           2          30(상한)  → 평균 14.5
 #
@@ -303,7 +303,7 @@ import csv, glob, os, sys
 from collections import defaultdict
 
 survey_dir, refs = sys.argv[1], sys.argv[2:]
-FLOOR = -95          # 안 잡힌 AP 의 세기로 칠 값
+FLOOR = -90          # 안 잡힌 AP 의 세기로 칠 값 — 판정(include/room_match.h ROOM_MISSING_DBM)과 맞춤
 CAP = 30             # AP 하나의 차이 상한 — 한 AP 가 거리를 독차지하지 않게
 STRONG = -75         # 지문에 없어도 이보다 세게 잡히면 "낯선 AP" 로 거리에 넣는다
 SATURATED = -25      # 기준 장소 평균이 이보다 세면 포화 의심

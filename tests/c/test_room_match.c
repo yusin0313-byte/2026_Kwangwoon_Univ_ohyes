@@ -169,25 +169,25 @@ static void test_distance_and_state(void)
     RoomScan same = scan_of(3, same_b, same_d);
     assert(near(room_distance(&fp, &same), 0));
 
-    /* AP1 -54(차이 4), AP2 -60(0), AP3 안 보임(|-95-(-70)|=25) → 29/3 */
+    /* AP1 -54(차이 4), AP2 -60(0), AP3 안 보임(|-90-(-70)|=20) → 24/3 = 8 */
     const char *v2_b[] = { AP1, AP2 }; const double v2_d[] = { -54, -60 };
     RoomScan v2 = scan_of(2, v2_b, v2_d);
-    assert(near(room_distance(&fp, &v2), 29.0 / 3.0));
+    assert(near(room_distance(&fp, &v2), 8.0));
 
-    /* + 지문에 없는 AP 가 -60 으로 셈(|-60-(-95)|=35 → 30) → (4+0+25+30)/4 = 14.75 */
+    /* + 지문에 없는 AP 가 -60 으로 셈(|-60-(-90)|=30) → (4+0+20+30)/4 = 13.5 */
     const char *v3_b[] = { AP1, AP2, APX }; const double v3_d[] = { -54, -60, -60 };
     RoomScan v3 = scan_of(3, v3_b, v3_d);
-    assert(near(room_distance(&fp, &v3), 14.75));
+    assert(near(room_distance(&fp, &v3), 13.5));
 
-    /* 지문에 없는 AP 가 약하면(-78 < -75) 안 센다 → 29/3 */
+    /* 지문에 없는 AP 가 약하면(-78 < -75) 안 센다 → 8 */
     const char *v4_b[] = { AP1, AP2, APX }; const double v4_d[] = { -54, -60, -78 };
     RoomScan v4 = scan_of(3, v4_b, v4_d);
-    assert(near(room_distance(&fp, &v4), 29.0 / 3.0));
+    assert(near(room_distance(&fp, &v4), 8.0));
 
-    /* 아무것도 안 보이면 지문 AP 셋 다 차이: 30(cap)·30(cap)·25 → 85/3 */
+    /* 아무것도 안 보이면 지문 AP 셋 다 차이: 30(cap)·30·20 → 80/3 */
     RoomScan empty;
     memset(&empty, 0, sizeof(empty));
-    assert(near(room_distance(&fp, &empty), 85.0 / 3.0));
+    assert(near(room_distance(&fp, &empty), 80.0 / 3.0));
 
     /* 3상태 — 보통(10/14) */
     assert(room_next_inside(0, 29.0 / 3.0, &fp) == 1);   /* ≤10 → 안 */

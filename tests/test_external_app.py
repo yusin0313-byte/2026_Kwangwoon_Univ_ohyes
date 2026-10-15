@@ -842,6 +842,20 @@ class MonitorTickTests(unittest.TestCase):
         _count, _close, open_session = self._tick(registry, None, fail_count=1)
         open_session.assert_called_once()
 
+    def test_wait_reason_printed_once_per_change(self):
+        # 안 맞은 조건 이름을 찍고, 같은 이유가 이어지면 다시 찍지 않는다. 이유가 바뀌면(낡음) 또 찍는다
+        registry = self._registry(_policy(process=["/usr/bin/vim"]), triggered=False)
+        lines = []
+        for age in (1, 1, 10):
+            with mock.patch.object(external_app, "open_auto_run_session"), \
+                    mock.patch("builtins.print", side_effect=lambda *a, **k: lines.append(" ".join(map(str, a)))):
+                external_app._monitor_tick(registry, self._context(process_age=age), 0,
+                                           now=external_app.datetime(2026, 9, 30, 12, 0), now_epoch=self.NOW)
+        waits = [line for line in lines if "[auto_run wait]" in line]
+        self.assertEqual(2, len(waits))
+        self.assertIn("불일치: process", waits[0])
+        self.assertIn("context stale (process)", waits[1])
+
 
 class FetchContextTests(unittest.TestCase):
     @staticmethod
