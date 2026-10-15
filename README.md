@@ -164,10 +164,7 @@ r3|X|X|X|X|X|X|device:usb:0781:5591:4C530001120708117362:SanDisk Cruzer_Blade|re
 ├── detector/                  감지기 5종 (wifi·bt·gateway·dev·process)
 ├── include/                   C↔Python 공유 계약 (Context 구조체·소켓 경로)
 ├── tests/                     자동 테스트 (마운트·하드웨어 불필요)
-├── QA/                        e2e·수동 QA·문맥 주입기 (마운트·GUI·하드웨어 필요)
-├── mem/                       메모리 사용량 측정
-├── scenarios/                 시연 시나리오 픽스처
-└── 트러블슈팅/                결함별 원인·근거·수정 기록
+└── QA/                        e2e·수동 QA·문맥 주입기 (마운트·GUI·하드웨어 필요)
 ```
 
 ---
@@ -187,8 +184,7 @@ make qa-autorun  # auto_run/auto_close 15조건 (X11 필요)
 **`QA/tools/fake_context.py`** 가 공유 메모리에 가짜 문맥을 주입하므로, **WiFi 동글이나 USB
 없이도 문맥 조건을 검증할 수 있다.** 소비자가 공유 메모리만 읽는 구조라서 가능하다.
 
-전수 목록은 `QA/테스트_매트릭스.md`(123개 항목), 검증되지 않는 부분은 `QA/사각지대.md`,
-고칠 것의 우선순위는 `기타/미해결_현황_2026-09-30.md` 에 있다.
+전수 목록은 `QA/테스트_매트릭스.md`(123개 항목), 검증되지 않는 부분은 `QA/사각지대.md` 에 있다.
 
 ---
 
@@ -229,8 +225,6 @@ make qa-autorun  # auto_run/auto_close 15조건 (X11 필요)
 | `PolicyPriorityDesign.md` | 정책 우선순위·상속 설계 근거 |
 | `Doc/claude/인터페이스_명세서.md` | 컴포넌트 간 인터페이스 |
 | `QA/테스트_매트릭스.md` | 모듈·기능 123개 항목 전수 검증 현황 |
-| `mem/최종_메모리사용량.md` | 메모리 사용량 측정 결과 |
-| `트러블슈팅/` | 결함별 원인 분석과 수정 기록 |
 
 ---
 
