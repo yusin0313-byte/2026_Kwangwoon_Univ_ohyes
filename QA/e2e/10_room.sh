@@ -20,10 +20,6 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../tools/qa_lib.sh"
 
 qa_init "10_room" "방 조건 room: 판정" "$@"
 
-# 데몬은 시작할 때 한 번만 공유 메모리에 붙는다 — 객체가 없으면 끝까지 문맥 없음(N27).
-# 단독 실행에서도 붙도록 데몬보다 먼저 만들어 둔다. aggregator 가 떠 있으면 qa_setup 이 막는다
-python3 "$QA_LIB_DIR/fake_context.py" --clear >/dev/null 2>&1 || true
-
 qa_setup
 
 AP1="00:11:22:33:44:01"

@@ -475,6 +475,7 @@ class AutoCloseWindowTests(unittest.TestCase):
         found = [{"window_id": "0x77", "title": "report.pdf"}]
         with mock.patch.object(external_app, "find_windows_for_file",
                                side_effect=[found, []]), \
+                mock.patch.object(external_app, "close_gedit_tab", return_value=False), \
                 mock.patch.object(external_app.subprocess, "run") as run:
             external_app.close_auto_run_process(registry, registry_key)
 
@@ -551,6 +552,162 @@ class AutoCloseWindowTests(unittest.TestCase):
 
         launcher.terminate.assert_called_once()
         launcher.kill.assert_called_once()
+
+
+class GeditTabCloseTests(unittest.TestCase):
+    """gedit 탭 하나만 저장 후 닫기 (#5·H13) — D-Bus 호출 순서와 폴백."""
+
+    MODIFIED = {"window_id": "0x1", "window_class": "gedit.Gedit",
+                "title": "*a.txt (/tmp/fuse_mount) - gedit"}
+    SAVED = {"window_id": "0x1", "window_class": "gedit.Gedit",
+             "title": "a.txt (/tmp/fuse_mount) - gedit"}
+    OBJECT_PATH = "/org/gnome/gedit/window/1"
+
+    def _run(self, window, saved_windows=None, object_path=OBJECT_PATH,
+             opens_with_gedit=True, after_close=None, previous_active=None):
+        """close_gedit_tab 을 외부 명령 없이 돌리고 (결과, D-Bus 호출 목록) 을 돌려준다.
+
+        after_close — close 를 보낸 뒤의 창 목록. 기본은 {} (창째 사라짐).
+        wmctrl 호출(빈 창 닫기·포커스 복귀)은 self.wm_calls 에 남는다.
+        """
+        state = {"first": True, "closed": False}
+        after_save = saved_windows or {"0x1": self.SAVED}
+        after_close = {} if after_close is None else after_close
+
+        def listing():
+            # 첫 호출은 "gedit 가 떠 있나", 그다음은 저장 확인, close 뒤에는 after_close
+            if state["first"]:
+                state["first"] = False
+                return {"0x1": window}
+            return after_close if state["closed"] else after_save
+
+        def find(_path):
+            if not state["closed"]:
+                return [window]
+            return [w for w in after_close.values() if "a.txt" in w["title"]]
+
+        def gedit_call(*args):
+            if "close" in args:
+                state["closed"] = True
+            return True
+
+        # 대기 루프가 실제로 2초를 기다리지 않게 시계를 0.5초씩 흘린다
+        clock = iter(i * 0.5 for i in range(1000))
+        with mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/x"), \
+                mock.patch.object(external_app, "list_open_windows", side_effect=listing), \
+                mock.patch.object(external_app.time, "monotonic",
+                                  side_effect=lambda: next(clock)), \
+                mock.patch.object(external_app, "_opens_with_gedit",
+                                  return_value=opens_with_gedit), \
+                mock.patch.object(external_app, "_active_window_id",
+                                  return_value=previous_active), \
+                mock.patch.object(external_app, "to_view_path",
+                                  return_value="/tmp/fuse_mount/a.txt"), \
+                mock.patch.object(external_app, "find_windows_for_file", side_effect=find), \
+                mock.patch.object(external_app, "_gedit_object_path",
+                                  return_value=object_path), \
+                mock.patch.object(external_app, "_gedit_call",
+                                  side_effect=gedit_call) as call, \
+                mock.patch.object(external_app.subprocess, "run") as run, \
+                mock.patch.object(external_app.time, "sleep"), \
+                mock.patch("builtins.print"):
+            result = external_app.close_gedit_tab("/tmp/fuse_root/a.txt")
+        self.wm_calls = [c.args[0] for c in run.call_args_list]
+        return result, [c.args for c in call.call_args_list]
+
+    def test_empty_window_left_by_last_tab_is_closed(self):
+        # 마지막 탭을 닫으면 gedit 는 제목 "gedit" 인 빈 창을 남긴다 (2026-10-18 우분투 실측)
+        result, _ = self._run(self.MODIFIED,
+                              after_close={"0x1": {"window_id": "0x1", "title": "gedit"}})
+
+        self.assertTrue(result)
+        self.assertIn(["wmctrl", "-ic", "0x1"], self.wm_calls)
+
+    def test_window_with_other_tab_is_kept_and_focus_returns(self):
+        # 같은 창에 b.txt 가 남으면 창을 닫지 않고, 쓰던 창(터미널 등)으로 포커스를 돌려준다
+        result, _ = self._run(
+            self.MODIFIED,
+            after_close={"0x1": {"window_id": "0x1", "title": "b.txt (/tmp) - gedit"}},
+            previous_active="0x2c0000a",
+        )
+
+        self.assertTrue(result)
+        self.assertEqual([["wmctrl", "-ia", "0x2c0000a"]], self.wm_calls)
+
+    def test_focus_is_not_moved_when_gedit_was_already_active(self):
+        # xprop 은 0x1, wmctrl 은 0x01 처럼 자릿수가 달라도 같은 창이다
+        result, _ = self._run(self.MODIFIED, previous_active="0x01")
+
+        self.assertTrue(result)
+        self.assertEqual([], self.wm_calls)
+
+    def test_tab_left_by_save_dialog_is_not_touched(self):
+        # 저장이 막혀 대화상자가 뜨면 탭이 남는다 — 창을 닫지도, 포커스를 옮기지도 않는다
+        result, _ = self._run(self.MODIFIED,
+                              saved_windows={"0x1": self.MODIFIED},
+                              after_close={"0x1": self.MODIFIED},
+                              previous_active="0x2c0000a")
+
+        self.assertTrue(result)
+        self.assertEqual([], self.wm_calls)
+
+    def test_modified_tab_is_opened_saved_then_closed(self):
+        result, calls = self._run(self.MODIFIED)
+
+        self.assertTrue(result)
+        # 열 때와 같은 마운트 경로로 탭을 앞으로 → 저장 → 그 탭만 닫기
+        self.assertEqual(
+            [
+                ("/org/gnome/gedit", "org.gtk.Application.Open",
+                 "['file:///tmp/fuse_mount/a.txt']", "", "{}"),
+                (self.OBJECT_PATH, "org.gtk.Actions.Activate", "save", "[]", "{}"),
+                (self.OBJECT_PATH, "org.gtk.Actions.Activate", "close", "[]", "{}"),
+            ],
+            calls,
+        )
+
+    def test_unmodified_tab_skips_save(self):
+        result, calls = self._run(self.SAVED)
+
+        self.assertTrue(result)
+        self.assertEqual(["org.gtk.Application.Open", "close"],
+                         [c[1] if c[1] != "org.gtk.Actions.Activate" else c[2]
+                          for c in calls])
+
+    def test_close_is_still_sent_when_save_is_not_confirmed(self):
+        # 데몬이 쓰기를 막아 "*" 가 안 사라져도 닫기는 보낸다(대화상자 = 예전과 같음)
+        result, calls = self._run(self.MODIFIED, saved_windows={"0x1": self.MODIFIED})
+
+        self.assertTrue(result)
+        self.assertEqual("close", calls[-1][2])
+
+    def test_missing_object_path_falls_back(self):
+        result, calls = self._run(self.MODIFIED, object_path=None)
+
+        self.assertFalse(result)
+        self.assertNotIn("close", [c[2] for c in calls if len(c) > 2])
+
+    def test_file_not_opened_by_gedit_is_left_alone(self):
+        # 기본 앱이 gedit 가 아니면 Open 을 부르지 않는다 — 부르면 gedit 가 새로 연다
+        result, calls = self._run(self.MODIFIED, opens_with_gedit=False)
+
+        self.assertFalse(result)
+        self.assertEqual([], calls)
+
+    def test_close_process_skips_wmctrl_when_gedit_handled_it(self):
+        registry_key = "/tmp/fuse_root/a.txt#rule"
+        registry = mock.Mock()
+        registry.registry = {registry_key: {"file_path": "/tmp/fuse_root/a.txt"}}
+        registry.processes = {registry_key: {"launcher_process": None}}
+
+        with mock.patch.object(external_app, "close_gedit_tab", return_value=True), \
+                mock.patch.object(external_app, "find_windows_for_file", return_value=[]), \
+                mock.patch.object(external_app.subprocess, "run") as run, \
+                mock.patch("builtins.print"):
+            external_app.close_auto_run_process(registry, registry_key)
+
+        run.assert_not_called()                  # 창을 통째로 닫는 wmctrl 을 안 쓴다
+        self.assertNotIn(registry_key, registry.processes)
 
 
 class MountPathOpenTests(unittest.TestCase):

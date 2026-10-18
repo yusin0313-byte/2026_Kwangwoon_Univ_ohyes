@@ -133,6 +133,16 @@ qa_setup() {
         exit 3
     fi
 
+    # 데몬은 시작할 때(caf_init) 한 번만 공유 메모리에 붙는다 — 그때 객체가 없으면
+    # 끝까지 문맥 없음이라 문맥 조건 줄이 전부 CONTEXT_TIMEOUT 으로 막힌다(N27).
+    # 단독 실행에서도 붙도록 데몬보다 먼저 빈 문맥을 만들어 둔다.
+    # 실패를 넘기면 위 증상이 원인 모르게 재현되므로 여기서 중단한다.
+    if ! python3 "$QA_LIB_DIR/fake_context.py" --clear >/dev/null 2>&1; then
+        printf '[중단] 공유 메모리를 만들 수 없습니다 (fake_context.py --clear 실패).\n' >&2
+        printf '       확인: python3 %s/fake_context.py --clear\n' "$QA_LIB_DIR" >&2
+        exit 3
+    fi
+
     # 백업 디렉터리는 소스에 고정돼 있으므로 그 하위에만 우리 폴더를 만든다.
     if ! mkdir -p "$QA_BACKING" 2>/dev/null; then
         printf '[중단] %s 를 만들 수 없습니다.\n' "$QA_BACKING" >&2

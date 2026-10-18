@@ -1235,6 +1235,19 @@ else
         "내가 연 창은 살아 있고, auto_run 이 연 창은 닫힌다" \
         "둘 다 남으면 실패 — auto_close 가 자기 창도 못 닫은 것이다. 위 [auto_close] 줄을 적어라" || true
 
+    # 고친 gedit 문서 — D-Bus 로 저장한 뒤 그 탭만 닫는다 (매트릭스 H13, close_gedit_tab()).
+    # 대상이 .txt 라 기본 앱이 gedit 다. 다른 파일(b)을 먼저 열어 두면 대상이 같은 창의
+    # 탭으로 열리므로, "그 탭만 닫고 b 는 남기는지" 까지 한 번에 본다.
+    say ""
+    say "  다음 항목용 — 다른 텍스트 파일 하나를 gedit 로 먼저 열어 둔다 (정책 없는 파일):"
+    say "      printf 'bbb\\n' > /tmp/caafs_qa_b.txt && gedit /tmp/caafs_qa_b.txt &"
+    say ""
+
+    ask 7 "고친 gedit 문서는 저장된 뒤 그 탭만 닫힌다" \
+        "b 를 연 채 USB 를 꽂아 대상 파일이 같은 창의 탭으로 열리면 글자를 넣는다(저장 안 함) → 터미널을 클릭해 두고 USB 를 뽑는다" \
+        "대상 탭만 저장·닫히고 b 는 남는다. 포커스가 터미널로 돌아온다. external_app 에 'gedit 저장됨' / 'gedit 탭 닫음'" \
+        "대화상자 + 'gedit 저장 확인 안 됨' 이면 이탈 순간 쓰기 차단(알려진 한계). 그 줄도 없으면 xprop·gdbus·xdg-mime 설치와 .txt 기본 앱이 gedit 인지 확인 (H13)" || true
+
     ask 7 "뺐다 다시 꽂으면 또 열린다" \
         "USB 를 뽑았다가 다시 꽂는다" \
         "다시 열린다" \
