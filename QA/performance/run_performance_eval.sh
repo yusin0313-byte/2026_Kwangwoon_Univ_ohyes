@@ -610,6 +610,9 @@ def context_args(wifi):
         connected_wifi="", bt="", bt_rssi=fc.DEFAULT_BT_RSSI,
         connected_bt="", gw_mac="", subnet="", vpn="off",
         device="", process="",
+        # fake_context.build_context() 가 2026-09-20 부터 읽는 신선도 인자.
+        # None 이면 모든 축의 갱신시각을 지금으로 찍는다(낡은 축 없음).
+        stale=None,
     )
 
 def write_context(wifi, iteration):
