@@ -279,11 +279,12 @@ write_report() {
         r11="$(verdict_of 11 auto_close)"
         if [ "$r11" = "FAIL" ]; then
             n_concl=$((n_concl+1))
-            echo "- 11번 실패 = **저장 안 한 변경이 있으면 창이 안 닫힌다**(gedit). UNO 가 없는"
-            echo "  프로그램의 PASS 는 \"문서를 안 건드렸을 때\" 라는 조건이 붙은 PASS 다."
+            echo "- 11번 실패 = **저장 안 한 변경이 있으면 창이 안 닫힌다**(gedit). D-Bus 저장"
+            echo "  (\`close_gedit_tab()\`)이 실패했다 — external-app 로그의 \`[auto_close] gedit\` 줄과"
+            echo "  \`xprop\`·\`gdbus\`·\`xdg-mime\` 설치 여부, 기본 앱이 gedit 인지 확인."
         elif [ "$r11" = "PASS" ]; then
             n_concl=$((n_concl+1))
-            echo "- 11번 통과 = 저장 안 한 변경이 있어도 닫힌다."
+            echo "- 11번 통과 = 저장 안 한 변경이 있어도 gedit 가 D-Bus 로 저장한 뒤 닫힌다."
         fi
 
         # 14·15 는 UNO 의 저장 후 닫기 — 이 기능을 넣은 이유 자체다.
@@ -1142,7 +1143,10 @@ run_round() {
         local wid
         while read -r wid; do
             [ -z "$wid" ] && continue
-            if grep -q "^$wid " "$f_close"; then
+            # 창이 남아 있어도 제목에서 대상 파일이 빠졌으면 "닫힘"이다 — gedit 는
+            # 그 파일 탭만 닫으므로 다른 탭(사용자 문서)이 있으면 창 ID 가 그대로 남는다.
+            if grep -q "^$wid " "$f_close" && \
+               is_target_window "$(grep -m1 "^$wid " "$f_close" | cut -d' ' -f6-)" "$file"; then
                 n_left=$((n_left + 1))
             else
                 n_closed=$((n_closed + 1))
@@ -1287,6 +1291,13 @@ run_round() {
     while read -r wid; do
         [ -z "$wid" ] && continue
         grep -q "^$wid " "$f_close" || continue
+        # 재사용된 창(사용자가 미리 열어 둔 gedit 창 등)은 대상 파일이 이미 빠졌으면
+        # 건드리지 않는다 — 창을 닫으면 사용자의 다른 탭까지 닫힌다.
+        # 아직 대상 파일이 보이면 예전처럼 정리한다.
+        if printf '%s' "$reused_ids" | grep -qx "$wid" && \
+           ! is_target_window "$(grep -m1 "^$wid " "$f_close" | cut -d' ' -f6-)" "$file"; then
+            continue
+        fi
         if [ "$variant" = "edit" ] && [ "$HAS_XDOTOOL" -eq 1 ]; then
             wmctrl -ia "$wid" 2>/dev/null
             sleep 1

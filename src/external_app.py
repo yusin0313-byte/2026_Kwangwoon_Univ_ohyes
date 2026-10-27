@@ -9,6 +9,7 @@ import json
 import shutil
 from urllib import request as urllib_request
 from urllib.error import URLError
+from urllib.parse import quote as url_quote
 from datetime import datetime
 import sys
 
@@ -436,6 +437,171 @@ def find_windows_for_file(file_path):
     return matches
 
 
+# ---------------------------------------------------------------------------
+# gedit 탭 저장 후 닫기 (#5·H13)
+#
+# gedit 는 수정된 채 창을 닫으면 저장 대화상자에 막히고, 창을 통째로 닫으면
+# 같은 창의 다른 탭까지 닫힌다. UNO 같은 원격 API 는 없지만 GtkApplication 이라
+# D-Bus(org.gtk.Actions)로 메뉴 동작을 부를 수 있다. 순서:
+#   Open(같은 경로) → 그 탭이 앞으로 → xprop 으로 창의 D-Bus 경로
+#   → save → 제목의 "*" 가 사라질 때까지 대기 → close(그 탭만)
+#   → 마지막 탭이었으면 남는 빈 창(제목 "gedit") 닫기 → 원래 활성 창으로 포커스 복귀
+# save 는 저장을 시작만 하고 응답하며, 저장 중인 탭의 close 는 무시된다
+# (2026-10-18 우분투 gedit 41 실측). 그래서 저장 완료를 확인한 뒤 close 한다.
+# ---------------------------------------------------------------------------
+
+GEDIT_BUS_NAME = "org.gnome.gedit"
+GEDIT_APP_PATH = "/org/gnome/gedit"
+GEDIT_WAIT_SEC = 2.0          # 탭 전환·저장 완료를 기다리는 최대 시간
+GEDIT_POLL_SEC = 0.2
+
+
+def _is_gedit_window(window):
+    return "gedit" in (window.get("window_class") or "").casefold()
+
+
+def _run_quiet(args, timeout=3):
+    """명령을 돌려 표준 출력을 돌려준다. 실패(없음·시간 초과·0 아닌 종료)면 None."""
+    try:
+        result = subprocess.run(args, capture_output=True, text=True,
+                                timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def _opens_with_gedit(file_path):
+    """이 파일의 기본 앱이 gedit 인가 — auto_run 의 xdg-open 이 gedit 로 열었는지.
+
+    gedit 로 연 파일이 아닌데 D-Bus Open 을 부르면 gedit 가 그 파일을 새로 연다.
+    파일 형식은 백킹 경로로 묻는다(마운트는 이탈 순간 읽기가 막힐 수 있다).
+    """
+    mime = _run_quiet(["xdg-mime", "query", "filetype", file_path])
+    if not mime or not mime.strip():
+        return False
+    default_app = _run_quiet(["xdg-mime", "query", "default", mime.strip()])
+    return bool(default_app) and "gedit" in default_app.casefold()
+
+
+def _gedit_call(object_path, method, *args):
+    """gdbus 로 gedit 에 메서드 하나를 보낸다."""
+    return _run_quiet(["gdbus", "call", "--session", "--dest", GEDIT_BUS_NAME,
+                       "--object-path", object_path, "--method", method,
+                       *args]) is not None
+
+
+def _gedit_object_path(window_id):
+    """X 창 → gedit D-Bus 경로. GTK 가 붙이는 _GTK_WINDOW_OBJECT_PATH 를 읽는다."""
+    out = _run_quiet(["xprop", "-id", window_id, "_GTK_WINDOW_OBJECT_PATH"], timeout=2)
+    # 출력 예: _GTK_WINDOW_OBJECT_PATH(UTF8_STRING) = "/org/gnome/gedit/window/1"
+    match = re.search(r'"(/org/gnome/gedit/window/\d+)"', out or "")
+    return match.group(1) if match else None
+
+
+def _active_window_id():
+    """지금 활성 창 ID. 출력 예: _NET_ACTIVE_WINDOW(WINDOW): window id # 0x2c0000a"""
+    out = _run_quiet(["xprop", "-root", "_NET_ACTIVE_WINDOW"], timeout=2)
+    match = re.search(r"#\s*(0x[0-9a-fA-F]+)", out or "")
+    if not match or int(match.group(1), 16) == 0:          # 0x0 = 활성 창 없음
+        return None
+    return match.group(1)
+
+
+def _same_window(a, b):
+    """창 ID 비교. xprop 은 0x2c0000a, wmctrl 은 0x02c0000a 처럼 자릿수가 달라 숫자로 비교한다."""
+    try:
+        return int(a, 16) == int(b, 16)
+    except (TypeError, ValueError):
+        return False
+
+
+def _wait_until(check, timeout=GEDIT_WAIT_SEC):
+    """check() 가 참 값을 돌려줄 때까지 기다린다. 시간이 지나면 마지막 값."""
+    deadline = time.monotonic() + timeout
+    value = check()
+    while not value and time.monotonic() < deadline:
+        time.sleep(GEDIT_POLL_SEC)
+        value = check()
+    return value
+
+
+def close_gedit_tab(file_path):
+    """gedit 로 열린 이 파일의 탭 하나만 저장하고 닫는다.
+
+    True  — gedit 경로로 처리했다(닫기 요청까지 보냄). 호출자는 wmctrl 을 쓰지 않는다.
+    False — gedit 가 아니거나 도중에 실패. 호출자는 예전 wmctrl 경로로 간다.
+    """
+    if not all(shutil.which(cmd) for cmd in ("wmctrl", "xprop", "gdbus", "xdg-mime")):
+        return False
+    if not any(_is_gedit_window(w) for w in list_open_windows().values()):
+        return False
+    if not _opens_with_gedit(file_path):
+        return False
+
+    # Open 이 gedit 창을 앞으로 끌어오므로, 지금 쓰던 창을 기억해 뒀다가 ⑥ 에서 돌려준다
+    previous_active = _active_window_id()
+
+    # ① 그 파일 탭을 앞으로. 열 때(xdg-open)와 같은 경로를 줘야 gedit 가
+    #    새 탭을 만들지 않고 이미 열린 탭으로 전환한다.
+    uri = "file://" + url_quote(os.path.abspath(to_view_path(file_path)))
+    if not _gedit_call(GEDIT_APP_PATH, "org.gtk.Application.Open",
+                       f"['{uri}']", "", "{}"):
+        return False
+
+    # ② 창 찾기 — 제목은 앞에 있는 탭 이름만 보여 주므로 ① 뒤에야 찾힌다.
+    targets = _wait_until(lambda: [w for w in find_windows_for_file(file_path)
+                                   if _is_gedit_window(w)])
+    if not targets:
+        return False
+    window = targets[0]
+    window_id = window["window_id"]
+    object_path = _gedit_object_path(window_id)
+    if not object_path:
+        return False
+
+    # ③ 저장 — 제목 앞의 "*" 는 "저장 안 한 변경 있음" 표시다.
+    if window["title"].startswith("*"):
+        _gedit_call(object_path, "org.gtk.Actions.Activate", "save", "[]", "{}")
+
+        def saved():
+            current = list_open_windows().get(window_id)
+            return current is None or not current["title"].startswith("*")
+
+        if _wait_until(saved):
+            print(f"[auto_close] gedit 저장됨: {file_path}")
+        else:
+            # 이탈 순간 데몬이 마운트 쓰기를 막으면 여기로 온다.
+            # 그래도 닫기는 보낸다 — gedit 가 저장 대화상자를 띄우는 것은 예전과 같다.
+            print(f"[auto_close] gedit 저장 확인 안 됨 (쓰기 차단 가능): {file_path}")
+
+    # ④ 그 탭만 닫기
+    if not _gedit_call(object_path, "org.gtk.Actions.Activate", "close", "[]", "{}"):
+        return False
+
+    # ⑤ 탭이 사라졌는지 본다. 저장 대화상자에 막혔으면 탭이 남아 None 이 된다.
+    def after_close():
+        if any(w["window_id"] == window_id for w in find_windows_for_file(file_path)):
+            return None                                    # 아직 그 파일 탭이 앞에 있다
+        return list_open_windows().get(window_id, {"title": ""})   # 창째 사라졌으면 빈 제목
+
+    remaining = _wait_until(after_close)
+    if remaining:
+        # 마지막 탭이었으면 gedit 는 탭 없는 빈 창(제목 "gedit")을 남긴다 → 그 창만 닫는다.
+        # 다른 탭이 남은 창은 제목이 그 탭 이름이라 여기 걸리지 않는다.
+        if remaining["title"].strip() == "gedit":
+            subprocess.run(["wmctrl", "-ic", window_id],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+        # ⑥ ① 의 Open 이 gedit 창을 앞으로 끌어왔으니, 사용자가 쓰던 창으로 포커스를 돌려준다.
+        #    탭이 남았으면(대화상자) 돌려주지 않는다 — 대화상자가 뒤로 숨는다.
+        if previous_active and not _same_window(previous_active, window_id):
+            subprocess.run(["wmctrl", "-ia", previous_active],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    return True
+
+
 def find_opened_window(previous_windows, file_path, launcher_pid, timeout=4):
     """Find the new X11 window most likely created for file_path.
 
@@ -776,6 +942,17 @@ def close_auto_run_process(registry_obj, registry_key):
         print(
             f"[auto_close] UNO failed, using fallback: {file_path}"
         )
+
+    # gedit 는 그 파일 탭만 저장 후 닫는다 — 창을 통째로 닫으면 다른 탭까지 닫힌다
+    if close_gedit_tab(file_path):
+        registry_obj.processes.pop(registry_key, None)
+        # 닫혔는지는 제목으로 본다. 저장 대화상자에 막히면 탭이 남는다.
+        if _wait_until(lambda: not find_windows_for_file(file_path), timeout=1.0):
+            print(f"[auto_close] gedit 탭 닫음: {file_path}")
+        else:
+            print(f"[auto_close] 닫히지 않았다 — gedit 탭이 남음 "
+                  f"(저장 대화상자로 막혔을 수 있다): {file_path}")
+        return
 
     # PDF / TXT 또는 UNO 실패 시 기존 방식
     session = registry_obj.processes.pop(registry_key, None)
