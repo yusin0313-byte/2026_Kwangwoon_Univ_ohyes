@@ -2397,6 +2397,15 @@ static int caf_opendir(const char *path,
         return -ENOENT;
     }
 
+    /* deny(숨김 아님) 폴더는 열 수 없다 — 열리면 안의 파일명·개수가 드러난다.
+       자기 정책·상속 모두 해당. 팝업은 보내지 않는다: Nautilus 가 목록 보기에서
+       하위 폴더 항목 수를 세려고 opendir 를 불러 팝업이 쏟아지기 때문이다. */
+    if (status == POLICY_DENY) {
+        write_log("[BLOCK] op=opendir path=%s status=%d action=%s",
+                  path, status, action);
+        return -EACCES;
+    }
+
     char fullpath[PATH_MAX];
     int path_result = make_fullpath(fullpath, path);
     if (path_result < 0) {

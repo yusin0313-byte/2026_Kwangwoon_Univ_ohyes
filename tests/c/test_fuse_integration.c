@@ -936,6 +936,26 @@ static void test_hide_blocks_getattr_and_opendir(void)
 }
 
 /*
+ * #11 — deny(숨김 아님) 폴더는 opendir 가 -EACCES 다.
+ * 자기 정책·상속 둘 다. read_only 폴더는 열린다.
+ */
+static void test_deny_blocks_opendir(void)
+{
+    struct fuse_file_info fi = {0};
+
+    make_directory("/deny_dir");
+    set_policy("/deny_dir", "denydir|X|X|deny");
+    assert(caf_opendir("/deny_dir", &fi) == -EACCES);          /* 자기 정책 */
+
+    make_directory("/deny_dir/sub");
+    assert(caf_opendir("/deny_dir/sub", &fi) == -EACCES);      /* 상속 */
+
+    make_directory("/ro_dir");
+    set_policy("/ro_dir", "rodir|X|X|read_only");
+    assert(caf_opendir("/ro_dir", &fi) == 0);                  /* read_only 는 열린다 */
+}
+
+/*
  * E21 — 같은 노드에 `deny` 와 `deny+hide` 가 같이 있으면
  * **적힌 순서와 무관하게** `deny+hide` 가 이긴다(DENY_HIDE 4 > DENY 3).
  */
@@ -1194,6 +1214,7 @@ int main(void)
     test_read_is_blocked_when_context_changes();
     test_read_cache_expires_without_generation_change();
     test_hide_blocks_getattr_and_opendir();
+    test_deny_blocks_opendir();
     test_deny_hide_wins_regardless_of_order();
     test_context_snapshot_is_atomic();
     test_context_snapshot_is_taken_once_per_node();
