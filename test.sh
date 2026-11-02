@@ -30,11 +30,14 @@ run_step() {
     "$@"
 }
 
+# 프로그램이 끝나도 오류를 볼 수 있게 창을 셸로 남긴다. 남는 셸의 이름을
+# caafs-term-<창이름> 으로 붙여 두어 `./test.sh stop` 이 그 이름으로 창을 닫는다
+# (그냥 `exec bash` 면 명령줄이 "bash" 뿐이라 이 프로젝트 창인지 구분할 수 없다).
 terminal_cmd() {
     if command -v gnome-terminal >/dev/null 2>&1; then
-        gnome-terminal --window --title="$1" -- bash -lc "$2; exec bash"
+        gnome-terminal --window --title="$1" -- bash -lc "$2; exec -a 'caafs-term-$1' bash"
     elif command -v x-terminal-emulator >/dev/null 2>&1; then
-        x-terminal-emulator -T "$1" -e bash -lc "$2; exec bash"
+        x-terminal-emulator -T "$1" -e bash -lc "$2; exec -a 'caafs-term-$1' bash"
     else
         printf 'No supported terminal emulator found. Install gnome-terminal or run each command manually.\n' >&2
         printf '[%s] %s\n' "$1" "$2" >&2
@@ -290,6 +293,14 @@ stop_webui() {
     # root 로 띄웠던 옛 흔적은 일반 사용자가 못 지우므로 경고만 한다.
     rm -f /dev/shm/caafs_context /dev/shm/sem.caafs_sema 2>/dev/null \
         || log "Could not remove /dev/shm/caafs_context or sem.caafs_sema -- remove manually (sudo)."
+
+    # run 모드 창 중 프로그램이 이미 끝나 셸만 남은 것(fuse 는 언마운트로 먼저 끝나고,
+    # frontend 는 위 패턴이 바깥 셸을 못 잡는다)을 닫는다. 대화형 bash 는 TERM 을
+    # 무시하므로 HUP 을 보낸다. terminal_cmd 가 붙인 이름만 잡는다.
+    if pgrep -f '^caafs-term-' >/dev/null 2>&1; then
+        log "Closing leftover terminal windows ($(pgrep -f '^caafs-term-' | tr '\n' ' '))"
+        pkill -HUP -f '^caafs-term-' 2>/dev/null || true
+    fi
 
     log "Cleaned up."
 }
