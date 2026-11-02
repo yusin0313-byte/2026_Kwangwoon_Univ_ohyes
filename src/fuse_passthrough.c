@@ -2040,6 +2040,22 @@ static pid_t copy_hint_caller_pid(void)
 
     return ctx ? ctx->pid : 0;                     /* 0 이면 이어붙일 근거가 없다는 뜻 */
 }
+
+/* 누가 열었는지 external_app 에 알린다 — deny 시 그 앱 창을 닫는 데 쓴다
+   (plans/PLAN_deny닫기_pid추적_2026-11-01.md). 기존 팝업 소켓·구조체를 그대로 쓴다.
+   pid 는 스레드 id 일 수 있다(2026-11-02 우분투 확인 — eog·evince 는 작업 스레드로 연다).
+   프로세스 id 변환·중복 정리는 받는 쪽이 한다 — /proc 을 읽는 일을 open 마다 하지 않으려고. */
+static void open_notify(const char *path)
+{
+    pid_t pid = copy_hint_caller_pid();            /* FUSE 요청 밖(단위 테스트)이면 0 */
+    char opcode[20];                               /* DGRAM_External.ops 크기 */
+
+    if (pid <= 0) {
+        return;
+    }
+    snprintf(opcode, sizeof(opcode), "OPENED:%d", (int)pid);
+    notify_external(opcode, path);                 /* 소켓이 O_NONBLOCK — open 을 막지 않는다 */
+}
 static pthread_mutex_t copy_hints_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* 정책이 걸린 파일을 열었을 때 그 정책을 pid 와 함께 적어 둔다.
@@ -3049,6 +3065,8 @@ static int caf_open(const char *path,
     if ((fi->flags & O_ACCMODE) == O_RDONLY) {
         copy_hint_remember(fullpath);          /* 읽기로 연 것만 복사 원본이 될 수 있다 */
     }
+
+    open_notify(path);                         /* 누가 열었는지 external_app 에 알린다(deny 시 창 닫기용) */
 
     write_log("op=open path=%s flags=%d result=0",
               path,

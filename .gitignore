@@ -60,4 +60,4 @@ QA/.wifi_survey/
 /CLAUDE.md
 
 # 로컬 전용 — 우분투 일괄 확인 스크립트 (2026-11-02)
-/temp_check.sh
+/temp_check*.sh

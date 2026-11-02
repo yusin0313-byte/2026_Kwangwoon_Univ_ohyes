@@ -3,9 +3,10 @@
 # QA-WHAT:  auto_run 등록·문맥 매칭·auto_close 판단 (함수 단위)
 # QA-NEEDS: python3 만
 # QA-RUN:   make test-python
-# QA-COVERS: H1 H2 H3 H4 H19 H21 H22 H23 H24 H25
+# QA-COVERS: H1 H2 H3 H4 H19 H21 H22 H23 H24 H25 H26
 import importlib.util
 import builtins
+import io
 import os
 from pathlib import Path
 import tempfile
@@ -1380,6 +1381,251 @@ class DenyCloseOnceTests(unittest.TestCase):
         self._tick(state)
         self._tick(state, verdict="allow")
         self.assertFalse(external_app._popup_suppressed("/a.docx"))
+
+
+class PidDenyCloseTests(unittest.TestCase):
+    """deny 닫기 — 아무 앱이나(H26). 데몬의 OPENED 알림으로 연 프로세스를 적어 두고 그 창을 닫는다."""
+
+    VIEW = "/tmp/fuse_mount"
+
+    def setUp(self):
+        external_app._opened.clear()                      # 표는 모듈 전역이라 테스트마다 비운다
+        self.addCleanup(external_app._opened.clear)
+
+    # --- 스레드 id → 프로세스 id ---------------------------------------------
+    def test_process_of_maps_thread_to_process_name(self):
+        # eog 는 작업 스레드(EogJobScheduler)로 연다 — 창은 프로세스(Tgid)에 붙는다
+        files = {"/proc/1234/status": "Name:\tEogJobScheduler\nTgid:\t1200\nPid:\t1234\n",
+                 "/proc/1200/comm": "eog\n"}
+
+        def fake_open(path, *args, **kwargs):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return io.StringIO(files[path])
+
+        with mock.patch("builtins.open", side_effect=fake_open):
+            self.assertEqual((1200, "eog"), external_app._process_of(1234))
+
+    def test_process_of_returns_none_when_thread_is_gone(self):
+        with mock.patch("builtins.open", side_effect=FileNotFoundError("/proc/1234/status")):
+            self.assertEqual((None, None), external_app._process_of(1234))
+
+    # --- 표에 적기 -------------------------------------------------------------
+    def _record(self, pid_text, fuse_path, process):
+        with mock.patch.object(external_app, "VIEW_ROOT", self.VIEW), \
+                mock.patch.object(external_app, "_process_of", return_value=process):
+            external_app.record_open(pid_text, fuse_path)
+
+    def test_record_open_stores_process_id_under_mount_path(self):
+        self._record("1234", "/a/b.png", (1200, "eog"))
+        self.assertEqual({"/tmp/fuse_mount/a/b.png": {1200: "eog"}}, dict(external_app._opened))
+
+    def test_record_open_ignores_self_skipped_apps_and_bad_pid(self):
+        self._record("1234", "/a.png", (os.getpid(), "python3"))   # 우리 탐침이 연 것
+        self._record("1234", "/b.png", (1300, "nautilus"))         # 파일 관리자 썸네일
+        self._record("1234", "/c.docx", (1400, "soffice.bin"))     # LO 경로가 따로 닫는다
+        self._record("1234", "/d.txt", (1500, "gedit"))            # gedit 경로가 따로 닫는다
+        self._record("12x4", "/e.png", (1600, "eog"))              # pid 형식 오류
+        self._record("1234", "/f.png", (None, None))               # 이미 끝난 스레드
+        self.assertEqual({}, dict(external_app._opened))
+
+    def test_record_open_drops_oldest_path_over_limit(self):
+        with mock.patch.object(external_app, "OPENED_TABLE_MAX", 2):
+            self._record("1", "/a.png", (1, "eog"))
+            self._record("2", "/b.png", (2, "eog"))
+            self._record("1", "/a.png", (1, "eog"))       # 다시 열면 최근으로 올라간다
+            self._record("3", "/c.png", (3, "eog"))       # 넘쳐서 가장 오래된 b 가 밀려난다
+        self.assertEqual(["/tmp/fuse_mount/a.png", "/tmp/fuse_mount/c.png"],
+                         list(external_app._opened))
+
+    # --- 후보 문서 -------------------------------------------------------------
+    def test_list_pid_documents_forgets_dead_processes(self):
+        external_app._opened["/tmp/fuse_mount/a.png"] = {1: "eog", 2: "eog"}
+        external_app._opened["/tmp/fuse_mount/b.pdf"] = {3: "evince"}
+        with mock.patch.object(external_app, "_pid_alive_as",
+                               side_effect=lambda pid, comm: pid == 1), \
+                mock.patch.object(external_app, "to_backing_path",
+                                  side_effect=lambda p: p.replace("fuse_mount", "fuse_root")):
+            documents = external_app.list_pid_documents()
+
+        self.assertEqual([{"app": "pid", "view_path": "/tmp/fuse_mount/a.png",
+                           "backing_path": "/tmp/fuse_root/a.png", "pids": {1: "eog"}}], documents)
+        self.assertNotIn("/tmp/fuse_mount/b.pdf", external_app._opened)   # 다 죽은 경로는 잊는다
+
+    # --- 닫기 ------------------------------------------------------------------
+    DOC = {"app": "pid", "view_path": "/tmp/fuse_mount/a.png",
+           "backing_path": "/tmp/fuse_root/a.png", "pids": {1200: "eog"}}
+    WINDOWS = {"0x1": {"window_id": "0x1", "pid": 1200},
+               "0x2": {"window_id": "0x2", "pid": 1200},
+               "0x9": {"window_id": "0x9", "pid": 999}}   # 다른 프로세스 창 — 건드리면 안 된다
+
+    def _close(self, document, listings, alive=lambda pid, comm: True):
+        """listings: list_open_windows() 가 부를 때마다 돌려줄 값(마지막 값은 계속 반복)."""
+        calls = {"n": 0}
+
+        def listing():
+            value = listings[min(calls["n"], len(listings) - 1)]
+            calls["n"] += 1
+            return value
+
+        clock = iter(i * 0.5 for i in range(1000))
+        with mock.patch.object(external_app, "list_open_windows", side_effect=listing), \
+                mock.patch.object(external_app, "_pid_alive_as", side_effect=alive), \
+                mock.patch.object(external_app, "_terminate_pid", return_value=True) as terminate, \
+                mock.patch.object(external_app.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(external_app.time, "sleep"), \
+                mock.patch.object(external_app.subprocess, "run") as run, \
+                mock.patch("builtins.print"):
+            result = external_app.close_pid_windows(dict(document))
+        return result, run, terminate
+
+    def test_close_pid_windows_closes_every_window_of_that_process(self):
+        external_app._opened[self.DOC["view_path"]] = {1200: "eog"}
+        result, run, terminate = self._close(
+            self.DOC, [self.WINDOWS, {"0x9": self.WINDOWS["0x9"]}])
+
+        self.assertTrue(result)
+        self.assertEqual([["wmctrl", "-ic", "0x1"], ["wmctrl", "-ic", "0x2"]],
+                         [c.args[0] for c in run.call_args_list])
+        terminate.assert_not_called()
+        self.assertNotIn(self.DOC["view_path"], external_app._opened)   # 닫았으니 잊는다
+
+    def test_close_pid_windows_terminates_when_windows_stay(self):
+        # 저장 대화상자 등으로 2초 안에 안 닫히면 프로세스를 끈다
+        _result, _run, terminate = self._close(self.DOC, [self.WINDOWS])
+        terminate.assert_called_once_with(1200, "eog", "/tmp/fuse_mount/a.png")
+
+    def test_close_pid_windows_skips_windowless_and_reused_pids(self):
+        document = dict(self.DOC, pids={1200: "cat", 1300: "eog"})
+        # 1200 은 창이 없는 프로세스(cat), 1300 은 pid 가 재사용돼 이름이 달라졌다
+        _result, run, terminate = self._close(
+            document, [{"0x9": self.WINDOWS["0x9"]}], alive=lambda pid, comm: pid == 1200)
+        run.assert_not_called()
+        terminate.assert_not_called()
+
+    def test_terminate_pid_refuses_reused_pid(self):
+        with mock.patch.object(external_app, "_pid_alive_as", return_value=False), \
+                mock.patch.object(external_app.os, "kill") as kill:
+            self.assertFalse(external_app._terminate_pid(1200, "eog", "a.png"))
+        kill.assert_not_called()
+
+    def test_close_denied_document_routes_pid_documents(self):
+        with mock.patch.object(external_app, "close_pid_windows", return_value=True) as close:
+            self.assertTrue(external_app.close_denied_document(self.DOC))
+        close.assert_called_once_with(self.DOC)
+
+    # --- 한 주기에 합류 --------------------------------------------------------
+    def test_deny_close_once_adds_only_documents_unknown_to_lo_and_gedit(self):
+        lo_doc = {"app": "lo", "view_path": "/tmp/fuse_mount/a.docx",
+                  "backing_path": "/tmp/fuse_root/a.docx"}
+        same_as_lo = {"app": "pid", "view_path": "/tmp/fuse_mount/a.docx",
+                      "backing_path": "/tmp/fuse_root/a.docx", "pids": {1: "x"}}
+        image = {"app": "pid", "view_path": "/tmp/fuse_mount/b.png",
+                 "backing_path": "/tmp/fuse_root/b.png", "pids": {2: "eog"}}
+        registry = mock.Mock()
+        registry.registry, registry.processes = {}, {}
+        external_app._deny_close_paths.clear()
+        self.addCleanup(external_app._deny_close_paths.clear)
+
+        with mock.patch.multiple(external_app, VIEW_ROOT=self.VIEW, MOUNT_POINT="/tmp/fuse_root"), \
+                mock.patch.object(external_app, "keep_uno_listener_alive"), \
+                mock.patch.object(external_app, "list_libreoffice_mount_documents",
+                                  return_value=[lo_doc]), \
+                mock.patch.object(external_app, "list_gedit_mount_documents", return_value=[]), \
+                mock.patch.object(external_app, "list_pid_documents",
+                                  return_value=[same_as_lo, image]), \
+                mock.patch.object(external_app, "probe_mount_access", return_value="deny") as probe, \
+                mock.patch.object(external_app, "close_denied_document") as close, \
+                mock.patch("builtins.print"):
+            state = {}
+            external_app.deny_close_once(registry, state)     # 1회차 — 경고만
+            external_app.deny_close_once(registry, state)     # 2회차 — 닫기
+        while not external_app.msg_queue.empty():
+            external_app.msg_queue.get_nowait()
+
+        # 같은 경로는 LO 쪽 하나만 탐침한다(주기당 2개 × 2주기)
+        self.assertEqual(4, probe.call_count)
+        self.assertCountEqual([lo_doc, image], [c.args[0] for c in close.call_args_list])
+
+
+class LibreOfficeNoSaveCloseTests(unittest.TestCase):
+    """deny 닫기 — pptx·docx 밖의 LO 형식(xlsx·odt 등)은 저장 없이 닫는다(H24)."""
+
+    def test_listing_marks_unverified_formats_as_nosave(self):
+        paths = ["/tmp/fuse_mount/a.docx", "/tmp/fuse_mount/b.xlsx", "/tmp/fuse_mount/c.odt"]
+        with mock.patch.object(external_app, "VIEW_ROOT", "/tmp/fuse_mount"), \
+                mock.patch.object(external_app, "_uno_port_open", return_value=True), \
+                mock.patch.object(external_app, "_run_uno_job", return_value=(True, paths)), \
+                mock.patch.object(external_app, "to_backing_path",
+                                  side_effect=lambda p: p.replace("fuse_mount", "fuse_root")):
+            documents = external_app.list_libreoffice_mount_documents()
+
+        self.assertEqual([("lo", "/tmp/fuse_mount/a.docx"),
+                          ("lo_nosave", "/tmp/fuse_mount/b.xlsx"),
+                          ("lo_nosave", "/tmp/fuse_mount/c.odt")],
+                         [(d["app"], d["view_path"]) for d in documents])
+
+    def _fake_uno(self, docs):
+        """docs 를 차례로 내놓는 가짜 uno 모듈 — 연결 사슬은 MagicMock 이 알아서 만든다."""
+        fake = mock.MagicMock()
+        local_ctx = fake.getComponentContext.return_value
+        resolver = local_ctx.ServiceManager.createInstanceWithContext.return_value
+        desktop = resolver.resolve.return_value.ServiceManager.createInstanceWithContext.return_value
+        enum = desktop.getComponents.return_value.createEnumeration.return_value
+        enum.hasMoreElements.side_effect = [True] * len(docs) + [False]
+        enum.nextElement.side_effect = docs
+        fake.fileUrlToSystemPath.side_effect = lambda url: url[len("file://"):]
+        return fake
+
+    def _doc(self, path):
+        doc = mock.MagicMock()
+        doc.getURL.return_value = f"file://{path}"
+        return doc
+
+    def test_closes_only_that_document_without_saving(self):
+        start_center = mock.MagicMock()
+        start_center.getURL.side_effect = Exception("no URL")    # 시작 센터는 URL 이 없다
+        other = self._doc("/tmp/fuse_mount/x.xlsx")
+        target = self._doc("/tmp/fuse_mount/b.xlsx")
+        fake = self._fake_uno([start_center, other, target])
+
+        with mock.patch.dict("sys.modules", {"uno": fake}), \
+                mock.patch.object(external_app, "remove_stale_lock_file") as remove_lock:
+            result = external_app.close_libreoffice_without_save(
+                "/tmp/fuse_mount/b.xlsx", "/tmp/fuse_root/b.xlsx")
+
+        self.assertTrue(result)
+        target.setModified.assert_called_once_with(False)       # 저장 대화상자가 안 뜨게
+        target.close.assert_called_once_with(True)
+        target.store.assert_not_called()                         # 저장하지 않는다
+        other.close.assert_not_called()                          # 다른 문서는 그대로
+        remove_lock.assert_called_once_with("/tmp/fuse_root/b.xlsx")
+
+    def test_missing_document_returns_false(self):
+        fake = self._fake_uno([self._doc("/tmp/fuse_mount/x.xlsx")])
+        with mock.patch.dict("sys.modules", {"uno": fake}), \
+                mock.patch.object(external_app, "remove_stale_lock_file") as remove_lock:
+            self.assertFalse(external_app.close_libreoffice_without_save(
+                "/tmp/fuse_mount/b.xlsx", "/tmp/fuse_root/b.xlsx"))
+        remove_lock.assert_not_called()
+
+    DOC = {"app": "lo_nosave", "view_path": "/tmp/fuse_mount/b.xlsx",
+           "backing_path": "/tmp/fuse_root/b.xlsx"}
+
+    def test_close_denied_document_routes_nosave_through_uno_timeout(self):
+        with mock.patch.object(external_app, "_run_uno_job",
+                               side_effect=lambda job, *args: (True, job())) as run_job, \
+                mock.patch.object(external_app, "close_libreoffice_without_save",
+                                  return_value=True) as close, \
+                mock.patch("builtins.print"):
+            self.assertTrue(external_app.close_denied_document(dict(self.DOC)))
+        close.assert_called_once_with("/tmp/fuse_mount/b.xlsx", "/tmp/fuse_root/b.xlsx")
+        self.assertEqual(external_app.UNO_CLOSE_TIMEOUT_SEC, run_job.call_args.args[1])
+
+    def test_close_denied_document_reports_failure_when_uno_is_stuck(self):
+        with mock.patch.object(external_app, "_run_uno_job", return_value=(False, None)), \
+                mock.patch("builtins.print"):
+            self.assertFalse(external_app.close_denied_document(dict(self.DOC)))
 
 
 class UnoListenerKeepAliveTests(unittest.TestCase):

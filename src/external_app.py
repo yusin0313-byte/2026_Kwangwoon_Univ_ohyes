@@ -9,6 +9,7 @@ import subprocess
 import time
 import json
 import shutil
+import collections                 # OrderedDict — 연 파일 표를 오래된 순으로 밀어내려고
 from urllib import request as urllib_request
 from urllib.error import URLError
 from urllib.parse import quote as url_quote
@@ -1081,6 +1082,24 @@ _deny_close_paths_lock = threading.Lock()
 
 _listener_note = None              # 리스너 상태 로그를 바뀔 때만 찍으려고 들고 있다
 
+# --- 아무 앱이나 닫기 (plans/PLAN_deny닫기_pid추적_2026-11-01.md) -----------
+# 데몬이 open 성공마다 "OPENED:<pid>" + 경로를 보낸다 → 경로별로 연 프로세스를 적어 두고,
+# 그 경로가 deny 되면 그 프로세스의 창을 닫는다. LO·gedit 는 위 경로가 따로 닫는다.
+OPENED_PREFIX = "OPENED:"          # 데몬 open_notify() 의 opcode 머리 — 뒤는 요청자 pid(스레드 id 일 수 있다)
+OPENED_TABLE_MAX = 256             # 기억하는 경로 수 — 넘으면 오래된 것부터 버린다
+# 이름(comm)에 이 문자열이 들어간 프로세스는 표에 안 적는다
+#   nautilus = 썸네일·미리보기로 열어도 파일 관리자 창을 닫으면 안 된다
+#   soffice·gedit = 위 LO·gedit 경로가 따로 닫는다
+# 창 없는 프로세스(썸네일러·tracker·cat 등)는 적혀도 닫을 창이 없어 건너뛰므로 넣지 않는다
+OPENED_SKIP_COMMS = ("nautilus", "soffice", "gedit")
+PID_WINDOW_CLOSE_WAIT_SEC = 2.0    # wmctrl 로 닫은 창이 사라지길 기다리는 시간 — 넘으면 프로세스를 끈다
+
+# 경로 → {프로세스 id: 프로세스 이름}. 앱이 파일을 닫아도(release) 지우지 않는다 —
+# 대부분 앱은 읽자마자 fd 를 닫고 화면에는 계속 보여 준다. 지우는 때는 셋뿐:
+# 그 프로세스가 죽었을 때, deny 닫기로 닫은 뒤, 상한을 넘어 밀려날 때
+_opened = collections.OrderedDict()
+_opened_lock = threading.Lock()    # 수신 스레드가 쓰고 deny 닫기 스레드가 읽는다
+
 
 # --- ① 열린 문서 찾기: LibreOffice -----------------------------------------
 def _uno_port_open(port=UNO_PORT):
@@ -1155,8 +1174,9 @@ def _uno_list_document_paths():
 
 
 def list_libreoffice_mount_documents():
-    """LO 에 열린 문서 중 마운트 아래 .pptx/.docx 목록.
+    """LO 에 열린 문서 중 마운트 아래 문서 목록.
 
+    .pptx/.docx 는 "lo"(백킹에 저장 후 닫기), 그 밖의 형식(xlsx·odt 등)은 "lo_nosave"(저장 없이 닫기).
     리스너가 없으면 빈 목록 — 여기서 LO 를 띄우지 않는다(keep_uno_listener_alive 가 한다).
     """
     if not VIEW_ROOT or not _uno_port_open():
@@ -1169,13 +1189,44 @@ def list_libreoffice_mount_documents():
     for view_path in paths:
         # realpath 는 쓰지 않는다 — 마운트에 lstat 을 보내 hide 경로에서 판정이 섞인다
         view_path = os.path.abspath(view_path)
-        if not view_path.lower().endswith(DENY_CLOSE_LO_EXTS):
-            continue
+        if view_path.lower().endswith(DENY_CLOSE_LO_EXTS):    # pptx·docx 라면
+            app = "lo"                                        # 백킹에 저장 후 닫는다
+        else:                                                 # 저장 경로가 검증 안 된 형식이라면
+            app = "lo_nosave"                                 # 저장 없이 닫는다
         backing_path = to_backing_path(view_path)
-        if backing_path:
-            documents.append({"app": "lo", "view_path": view_path,
+        if backing_path:                                      # 마운트 밖 문서는 to_backing_path 가 None
+            documents.append({"app": app, "view_path": view_path,
                               "backing_path": backing_path})
     return documents
+
+
+def close_libreoffice_without_save(view_path, backing_path):
+    """LO 문서를 저장 없이 닫는다 — 백킹 저장이 검증 안 된 형식(xlsx·odt 등)용. UNO_LOCK 안에서만 부른다."""
+    import uno                                                # python3-uno 없는 PC 에서도 모듈이 안 죽게
+
+    local_ctx = uno.getComponentContext()
+    resolver = local_ctx.ServiceManager.createInstanceWithContext(
+        "com.sun.star.bridge.UnoUrlResolver", local_ctx)
+    ctx = resolver.resolve(
+        f"uno:socket,host=127.0.0.1,port={UNO_PORT};urp;StarOffice.ComponentContext")
+    desktop = ctx.ServiceManager.createInstanceWithContext("com.sun.star.frame.Desktop", ctx)
+
+    enum = desktop.getComponents().createEnumeration()
+    while enum.hasMoreElements():                             # 열린 LO 문서를 하나씩 보며
+        doc = enum.nextElement()
+        try:
+            url = doc.getURL()                                # 시작 센터 등은 URL 이 없다
+        except Exception:
+            continue
+        if not url or not url.startswith("file://"):
+            continue
+        if os.path.abspath(uno.fileUrlToSystemPath(url)) != view_path:   # 그 파일인 문서 찾기
+            continue
+        doc.setModified(False)                                # 안 지우면 "저장하시겠습니까?" 에 막힌다
+        doc.close(True)                                       # 저장 없이 닫기
+        remove_stale_lock_file(backing_path)                  # 데몬에 막혀 남은 .~lock 정리
+        return True
+    return False                                              # 그새 사용자가 닫았다면
 
 
 # --- ① 열린 문서 찾기: gedit -----------------------------------------------
@@ -1420,8 +1471,126 @@ def close_gedit_denied(document):
     return True
 
 
+# --- 아무 앱이나: 연 파일 표 ------------------------------------------------
+def _process_of(pid):
+    """스레드 id 일 수도 있는 pid → (프로세스 id, 프로세스 이름). 이미 끝났으면 (None, None).
+
+    파일을 연 스레드는 금방 끝나므로 받는 즉시 부른다(2026-11-02 우분투 확인 — eog·evince 는
+    작업 스레드로 연다). /proc/<tid>/status 는 /proc 목록에 안 보여도 읽힌다."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as f:                    # 스레드여도 열린다
+            tgid = next(int(line.split()[1]) for line in f if line.startswith("Tgid:"))  # 소속 프로세스 id 찾기
+        with open(f"/proc/{tgid}/comm", encoding="utf-8") as f:                     # 스레드 이름이 아닌 프로세스 이름
+            return tgid, f.read().strip()
+    except (OSError, StopIteration, ValueError, IndexError):                        # 이미 끝났거나 형식이 다르면
+        return None, None
+
+
+def record_open(pid_text, fuse_path):
+    """데몬의 OPENED 알림을 표에 적는다."""
+    if not VIEW_ROOT or not pid_text.isdigit():               # 마운트 모르거나 pid 가 숫자가 아니면 무시
+        return
+    tgid, comm = _process_of(int(pid_text))                   # 스레드 id → 창을 가진 프로세스 id
+    if tgid is None or tgid == os.getpid():                   # 이미 끝났거나, 우리 탐침이 연 것이면 무시
+        return
+    if any(skip in comm.casefold() for skip in OPENED_SKIP_COMMS):   # 파일 관리자·LO·gedit 라면 무시
+        return
+    view_path = os.path.join(os.path.abspath(VIEW_ROOT), fuse_path.lstrip("/"))  # "/a/b.png" → 마운트 경로
+    with _opened_lock:
+        entry = _opened.pop(view_path, {})                    # 있던 것을 빼서 다시 넣어 "최근" 으로 올린다
+        entry[tgid] = comm                                    # 같은 프로세스면 덮어쓴다(중복 정리)
+        _opened[view_path] = entry
+        while len(_opened) > OPENED_TABLE_MAX:                # 상한을 넘으면
+            _opened.popitem(last=False)                       # 가장 오래된 경로부터 버린다
+
+
+def _pid_alive_as(pid, comm):
+    """pid 가 아직 같은 프로그램인가 — pid 가 재사용됐으면 엉뚱한 프로세스를 끄게 된다."""
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8") as f:
+            return f.read().strip() == comm                   # 살아 있고 이름도 같으면 참
+    except OSError:                                           # 죽었으면
+        return False
+
+
+def list_pid_documents():
+    """표에 있는 경로들 — 그 경로를 연 프로세스가 아직 살아 있는 것만."""
+    documents = []
+    with _opened_lock:
+        for view_path in list(_opened):
+            alive = {pid: comm for pid, comm in _opened[view_path].items()
+                     if _pid_alive_as(pid, comm)}             # 살아 있는 프로세스만 남기기
+            if not alive:                                     # 연 프로세스가 다 끝났으면
+                del _opened[view_path]                        # 그 경로는 잊는다
+                continue
+            _opened[view_path] = alive
+            documents.append({"app": "pid", "view_path": view_path,
+                              "backing_path": to_backing_path(view_path),  # 탐침의 deny+hide 판정용
+                              "pids": dict(alive)})
+    return documents
+
+
+def _terminate_pid(pid, comm, label):
+    """프로세스를 끈다 — SIGTERM, 안 죽으면 SIGKILL. 끄기 직전 이름을 다시 확인한다."""
+    if not _pid_alive_as(pid, comm):                          # 이미 끝났거나 다른 프로그램이 됐으면 안 끈다
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)                          # 먼저 점잖게 끄기
+        deadline = time.monotonic() + GEDIT_KILL_WAIT_SEC
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            os.kill(pid, 0)                                   # 살아 있나 — 죽었으면 ProcessLookupError
+        os.kill(pid, signal.SIGKILL)                          # 1초 안에 안 죽으면 강제로
+    except ProcessLookupError:                                # 끝났다 — 정상
+        pass
+    except PermissionError as e:                              # 남의 계정 프로세스라면
+        print(f"[deny_close] {comm}(pid={pid}) 를 끄지 못했다: {label}: {e}")
+        return False
+    print(f"[deny_close] {comm}(pid={pid}) 종료 — 창이 안 닫혀서: {label}")
+    return True
+
+
+def close_pid_windows(document):
+    """그 파일을 연 프로세스의 창을 전부 닫는다(무관한 창도 같이 — 2026-11-01 결정).
+
+    창이 없는 프로세스(cat·cp·썸네일러 등)는 건드리지 않는다. 2초 안에 안 닫히면 프로세스를 끈다."""
+    label = document["view_path"]
+    for pid, comm in document["pids"].items():
+        if not _pid_alive_as(pid, comm):                      # 그새 끝났거나 pid 가 재사용됐으면 건너뛰기
+            continue
+        window_ids = [w["window_id"] for w in list_open_windows().values()
+                      if w.get("pid") == pid]                 # 이 프로세스가 가진 창 찾기
+        if not window_ids:                                    # 창 없는 프로세스라면 건드리지 않는다
+            continue
+        for window_id in window_ids:
+            subprocess.run(["wmctrl", "-ic", window_id],      # 창마다 닫기 요청(앱의 X 버튼과 같다)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        deadline = time.monotonic() + PID_WINDOW_CLOSE_WAIT_SEC
+        while time.monotonic() < deadline:                    # 창이 다 사라질 때까지 기다리기
+            if not any(w in list_open_windows() for w in window_ids):
+                print(f"[deny_close] {comm}(pid={pid}) 창 {len(window_ids)}개 닫음: {label}")
+                break
+            time.sleep(0.2)
+        else:                                                 # 2초 안에 안 닫혔다면(저장 대화상자 등)
+            _terminate_pid(pid, comm, label)                  # 프로세스를 끈다
+    with _opened_lock:
+        _opened.pop(label, None)                              # 닫았으니 잊는다 — 다시 열면 다시 적힌다
+    return True
+
+
 def close_denied_document(document):
     """앱에 맞는 방식으로 닫는다."""
+    if document["app"] == "pid":                              # 표로 찾은 일반 앱이라면
+        return close_pid_windows(document)
+    if document["app"] == "lo_nosave":                        # 저장 경로 미검증 LO 형식이라면
+        done, ok = _run_uno_job(
+            lambda: close_libreoffice_without_save(document["view_path"], document["backing_path"]),
+            UNO_CLOSE_TIMEOUT_SEC, "deny_close", document["view_path"])   # 대화상자에 막혀도 15초면 포기
+        if done and ok:
+            print(f"[deny_close] LibreOffice 저장 없이 닫음: {document['view_path']}")
+            return True
+        print(f"[deny_close] LibreOffice 닫지 못함 — 다음 주기에 다시: {document['view_path']}")
+        return False
     if document["app"] == "lo":
         # 백킹에 저장 후 닫기 — auto_close 와 같은 코드. 정책 복구·잠금 파일 정리도 한다
         if _save_and_close_with_timeout(document["backing_path"]):
@@ -1449,6 +1618,9 @@ def deny_close_once(registry_obj, state):
     """deny 닫기 한 주기. state 는 _deny_close_tick 의 연속 횟수 표."""
     keep_uno_listener_alive()
     documents = list_libreoffice_mount_documents() + list_gedit_mount_documents()
+    known = {doc["view_path"] for doc in documents}           # LO·gedit 경로가 이미 찾은 문서
+    documents += [doc for doc in list_pid_documents()
+                  if doc["view_path"] not in known]           # 그 밖의 앱이 연 문서 더하기
 
     # auto_run+auto_close 로 연 문서는 기존 경로(_monitor_tick)가 닫는다
     managed = {policy.get("file_path")
@@ -1884,6 +2056,9 @@ def udp_server_thread():
 
             if len(parts) >= 2:
                 opcode, target_path = parts[0].strip(), parts[1].strip()
+                if opcode.startswith(OPENED_PREFIX):          # 열기 알림이라면 표에만 적는다(로그·팝업 없음)
+                    record_open(opcode[len(OPENED_PREFIX):], target_path)
+                    continue
                 print(f"[수신 정상] OP: {opcode} | PATH: {target_path}")
                 msg_queue.put((opcode, target_path))
         except Exception:
@@ -1917,7 +2092,7 @@ def show_popup(opcode, target_path):
 
     tk = load_tkinter()
     popup = tk.Toplevel()
-    popup.title("CAAFS Security")
+    popup.title("CAFS")
     popup.geometry("450x150")
     popup.attributes('-topmost', True)
 
@@ -1946,14 +2121,13 @@ def show_close_warning(view_path):
     os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
     tk = load_tkinter()
     popup = tk.Toplevel()
-    popup.title("CAAFS Security")
+    popup.title("CAFS")
     popup.geometry("450x170")
     popup.attributes('-topmost', True)
     tk.Label(popup, text="CLOSING DOCUMENT", fg="red").pack(pady=10)
     tk.Label(popup,
              text=(f"문맥을 벗어나 이 문서가 막혔습니다 - 곧 닫습니다\n"
-                   f"[대상] {view_path}\n"
-                   f"(LibreOffice 는 저장 후, gedit 는 저장 없이 닫힙니다)")).pack(pady=5)
+                   f"[대상] {view_path}")).pack(pady=5)
     tk.Button(popup, text="확인 (닫기)", command=popup.destroy, width=15).pack(pady=10)
 
 # ====================================================================
