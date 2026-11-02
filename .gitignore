@@ -58,3 +58,6 @@ QA/.wifi_survey/
 
 # 로컬 전용 — Claude Code 작업 지침 (2026-10-15)
 /CLAUDE.md
+
+# 로컬 전용 — 우분투 일괄 확인 스크립트 (2026-11-02)
+/temp_check.sh

@@ -1,5 +1,7 @@
 import socket
 import os
+import errno
+import signal
 import threading
 import queue
 import re
@@ -106,6 +108,22 @@ def to_view_path(backing_path):
     if path != root and not path.startswith(root + os.sep):
         return backing_path                       # 루트 밖 — 바꿀 근거가 없다
     return os.path.normpath(os.path.join(VIEW_ROOT, os.path.relpath(path, root)))
+
+
+def to_backing_path(view_path):
+    """to_view_path() 의 반대 — 마운트 경로를 백킹 경로로 바꾼다.
+
+    마운트가 설정되지 않았거나 마운트 밖의 경로면 None. 열린 문서(마운트 경로)를
+    저장·정책 복구할 때(백킹) 쓴다.
+    """
+    if not VIEW_ROOT:
+        return None
+    root = os.path.abspath(VIEW_ROOT)
+    path = os.path.abspath(view_path)
+    if path != root and not path.startswith(root + os.sep):
+        return None
+    return os.path.normpath(os.path.join(os.path.abspath(MOUNT_POINT),
+                                         os.path.relpath(path, root)))
 
 
 def get_socket_path_from_header(header_path, define_macro):
@@ -655,6 +673,7 @@ def open_auto_run_session(file_path, track_window=False):
     }
 
 UNO_PORT = 2002
+_uno_listener_started_at = None    # start_uno_listener 를 마지막으로 부른 시각(monotonic)
 
 
 def start_uno_listener():
@@ -665,9 +684,13 @@ def start_uno_listener():
     `--headless` 를 쓰면 안 된다 — 그 인스턴스에 붙은 문서는 창이 안 뜬다.
     `--nodefault` 는 리스너만 열고 Start Center 를 띄우지 않는다.
     """
+    global _uno_listener_started_at
     if not shutil.which("soffice"):
         return
 
+    # 띄운 직후에는 soffice 는 있는데 포트가 아직 안 열렸다 — keep_uno_listener_alive 가
+    # 이 시각을 보고 "리스너 없이 떠 있다" 로 오판하지 않는다
+    _uno_listener_started_at = time.monotonic()
     subprocess.Popen(
         ["soffice",
          f"--accept=socket,host=127.0.0.1,port={UNO_PORT};urp;",
@@ -885,35 +908,58 @@ def save_and_close_libreoffice_document(file_path):
 UNO_CLOSE_TIMEOUT_SEC = 15
 _stuck_uno_worker = None      # 시간 안에 안 끝난 UNO 작업자 — 살아 있는 동안 UNO 를 다시 안 부른다
 
+# UNO 를 부르는 스레드가 둘이다(auto_run 감시·deny 닫기 감시). 같은 LO 에 동시에 붙거나
+# 같은 문서를 두 경로가 함께 닫지 않게, 그리고 _stuck_uno_worker 를 같이 고치지 않게 묶는다.
+UNO_LOCK = threading.Lock()
+
+
+def _run_uno_job(job, timeout, label, target=""):
+    """UNO 작업 하나를 시간 제한 작업자 스레드로 돌린다. (끝났는가, 결과) 를 돌려준다.
+
+    UNO 호출에는 타임아웃이 없어, LO 에 모달 대화상자가 떠 있으면 부른 스레드가 영영
+    멈춘다. 파이썬은 스레드를 강제로 못 죽이므로 막힌 작업자는 남는다 — 그동안은 새 UNO
+    호출을 하지 않는다(같은 곳에 또 걸려 스레드가 쌓인다).
+    작업 안에서 난 예외는 로그만 남기고 결과 None 으로 돌려준다.
+    """
+    global _stuck_uno_worker
+    if not UNO_LOCK.acquire(timeout=timeout):
+        print(f"[{label}] 다른 UNO 작업이 끝나지 않았다 — 이번에는 건너뛴다: {target}")
+        return False, None
+    try:
+        if _stuck_uno_worker is not None and _stuck_uno_worker.is_alive():
+            print(f"[{label}] 이전 UNO 작업이 아직 막혀 있다 — UNO 를 건너뛴다: {target}")
+            return False, None
+        _stuck_uno_worker = None                  # 끝났으면 다시 UNO 를 쓴다
+
+        result = {"value": None}
+
+        def work():
+            try:
+                result["value"] = job()
+            except Exception as e:                # import uno 실패·연결 실패 등
+                print(f"[{label}] UNO 작업 실패: {target}: {e}")
+
+        worker = threading.Thread(target=work, daemon=True)   # daemon — 프로그램 종료를 막지 않게
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            _stuck_uno_worker = worker
+            print(f"[{label}] UNO 응답 없음({timeout}초) — "
+                  f"대화상자에 막힌 것으로 본다: {target}")
+            return False, None
+        return True, result["value"]
+    finally:
+        UNO_LOCK.release()
+
 
 def _save_and_close_with_timeout(file_path):
     """UNO 저장·닫기를 별도 스레드로 돌리고 시간 안에 끝나지 않으면 포기한다.
 
-    UNO 호출에는 타임아웃이 없어, LO 에 모달 대화상자가 떠 있으면 감시 스레드 전체가
-    멈춰 다른 auto_run 까지 서 버린다. 파이썬은 스레드를 강제로 못 죽이므로 막힌 작업자는
-    남는다 — 그동안은 새 UNO 호출을 하지 않는다(같은 곳에 또 걸려 스레드가 쌓인다).
-    감시 스레드에서만 불리므로 전역 하나로 충분하다.
+    막히면 False — 호출자(auto_close)는 wmctrl 폴백으로 넘어간다.
     """
-    global _stuck_uno_worker
-    if _stuck_uno_worker is not None and _stuck_uno_worker.is_alive():
-        print(f"[auto_close] 이전 UNO 작업이 아직 막혀 있다 — UNO 를 건너뛴다: {file_path}")
-        return False                              # 호출자가 wmctrl 폴백으로 넘어간다
-    _stuck_uno_worker = None                      # 끝났으면 다시 UNO 를 쓴다
-
-    result = {"ok": False}
-
-    def work():
-        result["ok"] = save_and_close_libreoffice_document(file_path)
-
-    worker = threading.Thread(target=work, daemon=True)   # daemon — 프로그램 종료를 막지 않게
-    worker.start()
-    worker.join(UNO_CLOSE_TIMEOUT_SEC)
-    if worker.is_alive():
-        _stuck_uno_worker = worker
-        print(f"[auto_close] UNO 응답 없음({UNO_CLOSE_TIMEOUT_SEC}초) — "
-              f"대화상자에 막힌 것으로 본다: {file_path}")
-        return False
-    return result["ok"]
+    done, ok = _run_uno_job(lambda: save_and_close_libreoffice_document(file_path),
+                            UNO_CLOSE_TIMEOUT_SEC, "auto_close", file_path)
+    return bool(done and ok)
 
 
 def close_auto_run_process(registry_obj, registry_key):
@@ -1000,6 +1046,452 @@ def close_auto_run_process(registry_obj, registry_key):
               f"(저장 대화상자로 막혔을 수 있다): {file_path}")
     else:
         print(f"[auto_close] closed {len(targets)} window(s): {file_path}")
+
+
+# ===========================================================================
+# deny 시 사용자가 직접 연 창 닫기 (H24·H25)
+#
+# deny 는 열기·읽기를 막지만, LibreOffice·gedit 는 문서를 메모리에 올려 쓰므로 이미 열린
+# 창에는 내용이 남는다. 그래서 5초마다:
+#   ① 열린 문서 찾기   LO = UNO 문서 목록, gedit = 창 제목
+#   ② 판정            그 문서의 마운트 경로를 open() 해 보고 데몬의 대답을 그대로 쓴다
+#                     (정책 평가를 여기서 다시 만들지 않는다 — 판정 사본이 늘어난다)
+#   ③ 확인            2회 연속 deny 면 닫는다(1회차에 경고 팝업)
+#   ④ 닫기            LO = 백킹에 저장 후 닫기(auto_close 와 같은 코드)
+#                     gedit = 저장 없이 그 탭만 닫기, 수정된 탭이면 gedit 를 끈다
+#                     (deny 면 마운트 쓰기가 막혀 gedit 는 저장할 수 없다 — 2026-10-27 결정)
+# 계획: plans/PLAN_deny시_열린창_닫기_2026-10-18.md
+# ===========================================================================
+
+DENY_CLOSE_INTERVAL_SEC = 5        # 탐침 주기
+DENY_CLOSE_CONSECUTIVE = 2         # 이만큼 연속 deny 면 닫는다 → deny 후 5~10초
+PROBE_TIMEOUT_SEC = 2              # 탐침 open 을 기다리는 최대 시간(데몬이 -s 라 멈추면 영영 블록)
+UNO_LIST_TIMEOUT_SEC = 5           # UNO 문서 나열을 기다리는 최대 시간
+DENY_CLOSE_LO_EXTS = (".pptx", ".docx")   # 백킹 저장 경로가 검증된 형식만
+DENY_CLOSE_WARNING_OP = "DENY_CLOSE_WARNING"   # 경고 팝업을 tk 스레드로 넘길 때 쓰는 opcode
+GEDIT_KILL_WAIT_SEC = 1.0          # SIGTERM 뒤 SIGKILL 까지 기다리는 시간
+UNO_LISTENER_START_GRACE_SEC = 30  # 리스너를 띄운 뒤 포트가 열릴 때까지 봐주는 시간(콜드 기동이 20초 남짓)
+
+_stuck_probe_worker = None         # 시간 안에 안 끝난 탐침 — 살아 있는 동안 탐침을 건너뛴다
+
+# 닫는 중(연속 deny 1회 이상)인 문서의 FUSE 경로("/a/b.docx"). 탐침 open 이 거부되면
+# 데몬이 ACCESS DENIED 팝업을 보내는데, 그 경로면 버린다 — 경고 팝업이 따로 뜬다.
+_deny_close_paths = set()
+_deny_close_paths_lock = threading.Lock()
+
+_listener_note = None              # 리스너 상태 로그를 바뀔 때만 찍으려고 들고 있다
+
+
+# --- ① 열린 문서 찾기: LibreOffice -----------------------------------------
+def _uno_port_open(port=UNO_PORT):
+    """UNO 리스너 포트에 붙을 수 있나."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(0.3)
+    try:
+        probe.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def _soffice_running():
+    """soffice 프로세스가 떠 있나. pgrep 이 없으면 떠 있다고 본다(괜히 새로 띄우지 않게)."""
+    if not shutil.which("pgrep"):
+        return True
+    return _run_quiet(["pgrep", "-u", str(os.getuid()), "-x", "soffice.bin"]) is not None
+
+
+def keep_uno_listener_alive():
+    """리스너가 없고 soffice 도 없으면 리스너를 다시 띄운다.
+
+    마지막 문서를 닫으면 soffice 와 리스너가 같이 사라진다. 그 뒤 사용자가 문서를 열면
+    리스너 없는 soffice 가 떠서 UNO 로 못 닫는다 — 미리 띄워 둬야 그 인스턴스로 들어온다.
+    soffice 가 리스너 없이 떠 있으면(사용자가 LO 를 먼저 띄움) 손대지 않는다 — 기존 한계.
+    """
+    global _listener_note
+    if _uno_port_open():
+        _listener_note = None
+        return
+    if _soffice_running():
+        # 방금 우리가 띄운 soffice 가 아직 포트를 못 연 것 — 기다린다(시작 직후·재기동 직후)
+        started = _uno_listener_started_at
+        if started is not None and time.monotonic() - started < UNO_LISTENER_START_GRACE_SEC:
+            return
+        if _listener_note != "no_listener":
+            print("[deny_close] soffice 가 리스너 없이 떠 있다 — LibreOffice 문서는 닫지 못한다")
+            _listener_note = "no_listener"
+        return
+    if not shutil.which("soffice"):
+        return
+    print("[deny_close] UNO 리스너를 다시 띄운다")
+    _listener_note = "restarted"
+    start_uno_listener()
+
+
+def _uno_list_document_paths():
+    """UNO 로 LO 에 열린 문서의 파일 경로 목록을 받는다. UNO_LOCK 안에서만 부른다."""
+    import uno     # python3-uno 가 없는 PC 에서도 모듈 전체가 죽지 않게 함수 안에서
+
+    local_ctx = uno.getComponentContext()
+    resolver = local_ctx.ServiceManager.createInstanceWithContext(
+        "com.sun.star.bridge.UnoUrlResolver", local_ctx)
+    ctx = resolver.resolve(
+        f"uno:socket,host=127.0.0.1,port={UNO_PORT};urp;StarOffice.ComponentContext")
+    desktop = ctx.ServiceManager.createInstanceWithContext("com.sun.star.frame.Desktop", ctx)
+
+    paths = []
+    enum = desktop.getComponents().createEnumeration()
+    while enum.hasMoreElements():
+        doc = enum.nextElement()
+        try:
+            url = doc.getURL()                    # 문서가 아닌 컴포넌트(시작 센터 등)는 없거나 빈 값
+        except Exception:
+            continue
+        if url and url.startswith("file://"):
+            paths.append(uno.fileUrlToSystemPath(url))
+    return paths
+
+
+def list_libreoffice_mount_documents():
+    """LO 에 열린 문서 중 마운트 아래 .pptx/.docx 목록.
+
+    리스너가 없으면 빈 목록 — 여기서 LO 를 띄우지 않는다(keep_uno_listener_alive 가 한다).
+    """
+    if not VIEW_ROOT or not _uno_port_open():
+        return []
+    done, paths = _run_uno_job(_uno_list_document_paths, UNO_LIST_TIMEOUT_SEC, "deny_close")
+    if not done or not paths:
+        return []
+
+    documents = []
+    for view_path in paths:
+        # realpath 는 쓰지 않는다 — 마운트에 lstat 을 보내 hide 경로에서 판정이 섞인다
+        view_path = os.path.abspath(view_path)
+        if not view_path.lower().endswith(DENY_CLOSE_LO_EXTS):
+            continue
+        backing_path = to_backing_path(view_path)
+        if backing_path:
+            documents.append({"app": "lo", "view_path": view_path,
+                              "backing_path": backing_path})
+    return documents
+
+
+# --- ① 열린 문서 찾기: gedit -----------------------------------------------
+# gedit 41 set_title() 이 만드는 창 제목:
+#   [*]이름[ [읽기 전용]] (디렉터리) - gedit       디렉터리가 없으면 " (디렉터리)" 가 빠진다
+#   - "*" 는 저장 안 한 변경, "[...]" 는 읽기 전용 표시(번역된다)
+#   - 디렉터리는 길면 가운데가 "…" 로 잘리고(최소 20자), 홈은 "~" 로 줄인다
+#   - 이름이 100자를 넘으면 이름이 잘리고 디렉터리가 빠진다
+#   - 문서가 없는 빈 창은 제목이 "gedit" 뿐이다
+GEDIT_TITLE_RE = re.compile(
+    # 디렉터리에 괄호를 허용하지 않는다 — 허용하면 "a (1).txt (/tmp)" 의 이름이 "a" 로 잘린다
+    r"^(?P<modified>\*?)(?P<name>.+?)(?: \[[^\]]+\])?(?: \((?P<directory>[^()]+)\))? - gedit$")
+GEDIT_ELLIPSIS = "…"          # "…"
+
+
+def _parse_gedit_title(title):
+    """gedit 창 제목 → (이름, 디렉터리 또는 None, 수정됨). gedit 문서 창이 아니면 None."""
+    match = GEDIT_TITLE_RE.match(title or "")
+    if not match:
+        return None                               # 빈 창("gedit")·다른 형식
+    return match.group("name"), match.group("directory"), bool(match.group("modified"))
+
+
+def _display_directory(directory):
+    """gedit 가 제목에 쓰는 꼴로 디렉터리를 바꾼다(홈 → "~")."""
+    home = os.path.expanduser("~")
+    if directory == home or directory.startswith(home + os.sep):
+        return "~" + directory[len(home):]
+    return directory
+
+
+def _resolve_gedit_view_path(name, directory):
+    """제목의 이름·디렉터리로 마운트 경로를 하나로 정한다. 못 정하면 None.
+
+    디렉터리가 온전하면 그대로 붙인다. 잘렸거나 없으면 백킹에서 같은 이름을 찾고,
+    잘린 디렉터리의 앞·뒤 조각과 맞는 것만 남겨 **하나뿐일 때만** 쓴다 —
+    엉뚱한 파일로 판정하면 열린 창을 잘못 닫는다.
+    """
+    if not VIEW_ROOT or GEDIT_ELLIPSIS in name:
+        return None                               # 이름이 잘리면 찾을 근거가 없다
+    view_root = os.path.abspath(VIEW_ROOT)
+
+    if directory and GEDIT_ELLIPSIS not in directory:
+        path = os.path.abspath(os.path.join(os.path.expanduser(directory), name))
+        if path.startswith(view_root + os.sep):
+            return path
+        return None                               # 마운트 밖 파일 — 대상 아님
+
+    prefix = suffix = None
+    if directory:
+        prefix, suffix = directory.split(GEDIT_ELLIPSIS, 1)
+
+    candidates = []
+    backing_root = os.path.abspath(MOUNT_POINT)
+    for current, _dirs, files in os.walk(backing_root):
+        if name not in files:
+            continue
+        view_dir = os.path.normpath(os.path.join(view_root, os.path.relpath(current, backing_root)))
+        shown = _display_directory(view_dir)
+        if prefix is not None and not (shown.startswith(prefix) and shown.endswith(suffix)):
+            continue
+        candidates.append(os.path.join(view_dir, name))
+        if len(candidates) > 1:
+            return None                           # 둘 이상 — 어느 것인지 모른다
+    return candidates[0] if candidates else None
+
+
+def list_gedit_mount_documents():
+    """gedit 창마다 앞에 보이는 탭이 마운트 아래 파일이면 그 정보.
+
+    뒤 탭은 제목에 안 나와 못 찾는다 — 화면에도 안 보인다. 사용자가 그 탭으로 바꾸면
+    앞 탭이 되어 다음 주기에 찾힌다.
+    """
+    if not VIEW_ROOT or not shutil.which("wmctrl"):
+        return []
+    documents = []
+    for window in list_open_windows().values():
+        if not _is_gedit_window(window):
+            continue
+        parsed = _parse_gedit_title(window["title"])
+        if not parsed:
+            continue
+        name, directory, modified = parsed
+        view_path = _resolve_gedit_view_path(name, directory)
+        if not view_path:
+            continue
+        documents.append({"app": "gedit", "view_path": view_path,
+                          "backing_path": to_backing_path(view_path),
+                          "window_id": window["window_id"], "pid": window.get("pid"),
+                          "name": name, "modified": modified})
+    return documents
+
+
+# --- ② 판정: 데몬에게 묻는다 ----------------------------------------------
+def _open_errno(view_path):
+    """마운트 경로를 읽기로 열어 보고 바로 닫는다. 성공이면 0, 실패면 errno."""
+    try:
+        fd = os.open(view_path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        return e.errno
+    os.close(fd)
+    return 0
+
+
+def probe_mount_access(view_path, backing_path):
+    """데몬 판정을 그대로 받아 온다.
+
+    "allow"   열렸다 (read_only 포함 — 보는 것은 허용이다)
+    "deny"    EACCES = deny 또는 CONTEXT_TIMEOUT / ENOENT 인데 백킹엔 있음 = deny+hide
+    "gone"    ENOENT 이고 백킹에도 없음 = 실제로 지워지거나 옮겨짐
+    "unknown" 시간 초과·그 밖의 오류 — 판단하지 않는다
+    """
+    global _stuck_probe_worker
+    if _stuck_probe_worker is not None and _stuck_probe_worker.is_alive():
+        return "unknown"                          # 데몬이 아직 이전 탐침에 답하지 않았다
+    _stuck_probe_worker = None
+
+    result = {"errno": None}
+
+    def work():
+        result["errno"] = _open_errno(view_path)
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(PROBE_TIMEOUT_SEC)
+    if worker.is_alive():
+        _stuck_probe_worker = worker
+        print(f"[deny_close] 탐침 시간 초과({PROBE_TIMEOUT_SEC}초) — 데몬 응답 없음: {view_path}")
+        return "unknown"
+
+    code = result["errno"]
+    if code == 0:
+        return "allow"
+    if code in (errno.EACCES, errno.EPERM):
+        return "deny"
+    if code == errno.ENOENT:
+        return "deny" if backing_path and os.path.exists(backing_path) else "gone"
+    return "unknown"
+
+
+# --- ③ 확인: 2회 연속 ------------------------------------------------------
+def _deny_close_tick(state, verdicts):
+    """한 주기의 판정을 반영한다(순수 함수 — 테스트하려고 떼어 냈다).
+
+    state    {문서 키: 연속 deny 횟수}. 이 함수가 고친다.
+    verdicts {문서 키: probe_mount_access() 결과} — 지금 열려 있는 문서 전부
+    반환     (경고할 키, 닫을 키, 취소된 키)
+    """
+    warn, close, cancel = [], [], []
+    for key, verdict in verdicts.items():
+        count = state.get(key, 0)
+        if verdict == "deny":
+            count += 1
+            if count >= DENY_CLOSE_CONSECUTIVE:
+                close.append(key)
+                state.pop(key, None)              # 닫기에 실패하면 다음 주기에 처음부터 센다
+            else:
+                state[key] = count
+                if count == 1:
+                    warn.append(key)
+        elif verdict in ("allow", "gone"):
+            if count:
+                cancel.append(key)
+            state.pop(key, None)
+        # "unknown" — 횟수 그대로. 판단 못 한 주기로 닫지도 풀지도 않는다
+
+    for key in list(state):                       # 사용자가 그새 닫은 문서는 잊는다
+        if key not in verdicts:
+            state.pop(key)
+    return warn, close, cancel
+
+
+# --- ④ 닫기 ----------------------------------------------------------------
+def _pid_is_gedit(pid):
+    """pid 가 gedit 인가 — 창 pid 가 재사용됐으면 엉뚱한 프로세스를 죽이게 된다."""
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8") as f:
+            return "gedit" in f.read().strip().casefold()
+    except OSError:
+        return False
+
+
+def _terminate_gedit(pid, label):
+    """gedit 프로세스를 끈다 — SIGTERM, 안 죽으면 SIGKILL. 다른 탭·창도 같이 닫힌다."""
+    if not pid or not _pid_is_gedit(pid):
+        print(f"[deny_close] gedit pid 를 확인하지 못해 끄지 않았다: {label}")
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + GEDIT_KILL_WAIT_SEC
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            os.kill(pid, 0)                       # 살아 있나 — 죽었으면 ProcessLookupError
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass                                      # 이미 끝났다
+    except PermissionError as e:
+        print(f"[deny_close] gedit 를 끄지 못했다: {label}: {e}")
+        return False
+    print(f"[deny_close] gedit 종료(저장 안 함 — 같은 gedit 의 다른 탭도 닫힘): {label}")
+    return True
+
+
+def close_gedit_denied(document):
+    """deny 걸린 gedit 탭을 저장 없이 닫는다. 수정된 탭이면 gedit 를 끈다.
+
+    그 탭은 창의 앞 탭으로 찾았으므로 Open 으로 전환하지 않고 바로 close 한다
+    (deny 중에 Open 을 부르면 gedit 가 파일을 다시 읽으려다 오류 탭을 만들 수 있다).
+    """
+    window_id, name = document["window_id"], document["name"]
+
+    # 닫기 직전 제목을 다시 본다 — 그 사이 사용자가 탭을 바꿨으면 다른 탭을 닫게 된다
+    current = list_open_windows().get(window_id)
+    parsed = _parse_gedit_title(current["title"]) if current else None
+    if not parsed or parsed[0] != name:
+        print(f"[deny_close] gedit 앞 탭이 바뀌었다 — 이번에는 건너뛴다: {document['view_path']}")
+        return False
+    if parsed[2]:                                 # 수정됨 — deny 라 저장할 수 없다
+        return _terminate_gedit(document.get("pid"), document["view_path"])
+
+    object_path = _gedit_object_path(window_id)
+    if not object_path or not _gedit_call(object_path, "org.gtk.Actions.Activate",
+                                          "close", "[]", "{}"):
+        print(f"[deny_close] gedit 탭 닫기 요청 실패 — gedit 를 끈다: {document['view_path']}")
+        return _terminate_gedit(document.get("pid"), document["view_path"])
+
+    def after_close():
+        window = list_open_windows().get(window_id)
+        if window is None:
+            return {"title": ""}                  # 창째 사라졌다
+        now = _parse_gedit_title(window["title"])
+        return None if now and now[0] == name else window
+
+    remaining = _wait_until(after_close)
+    if not remaining:
+        print(f"[deny_close] gedit 탭이 안 닫혔다 — gedit 를 끈다: {document['view_path']}")
+        return _terminate_gedit(document.get("pid"), document["view_path"])
+    if remaining["title"].strip() == "gedit":     # 마지막 탭이었다 — 남은 빈 창을 닫는다
+        subprocess.run(["wmctrl", "-ic", window_id],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    print(f"[deny_close] gedit 탭 닫음(저장 안 함): {document['view_path']}")
+    return True
+
+
+def close_denied_document(document):
+    """앱에 맞는 방식으로 닫는다."""
+    if document["app"] == "lo":
+        # 백킹에 저장 후 닫기 — auto_close 와 같은 코드. 정책 복구·잠금 파일 정리도 한다
+        if _save_and_close_with_timeout(document["backing_path"]):
+            print(f"[deny_close] LibreOffice 저장 후 닫음: {document['view_path']}")
+            return True
+        print(f"[deny_close] LibreOffice 닫지 못함(UNO 실패) — 다음 주기에 다시: "
+              f"{document['view_path']}")
+        return False
+    return close_gedit_denied(document)
+
+
+# --- 한 주기 ---------------------------------------------------------------
+def _fuse_path(view_path):
+    """마운트 경로 → 데몬이 팝업에 싣는 경로("/a/b.docx")."""
+    return "/" + os.path.relpath(view_path, os.path.abspath(VIEW_ROOT))
+
+
+def _popup_suppressed(target_path):
+    """닫는 중인 문서에 대한 ACCESS DENIED 팝업인가 — 탐침이 만든 것이다."""
+    with _deny_close_paths_lock:
+        return target_path in _deny_close_paths
+
+
+def deny_close_once(registry_obj, state):
+    """deny 닫기 한 주기. state 는 _deny_close_tick 의 연속 횟수 표."""
+    keep_uno_listener_alive()
+    documents = list_libreoffice_mount_documents() + list_gedit_mount_documents()
+
+    # auto_run+auto_close 로 연 문서는 기존 경로(_monitor_tick)가 닫는다
+    managed = {policy.get("file_path")
+               for key, policy in list(registry_obj.registry.items())
+               if key in registry_obj.processes}
+    by_key = {(doc["app"], doc["view_path"]): doc
+              for doc in documents if doc["backing_path"] not in managed}
+
+    # 탐침 전에 먼저 거를 목록에 넣는다 — 첫 deny 탐침이 만든 팝업이 아래 갱신보다
+    # 먼저 check_queue 에 잡히면 경고 팝업과 ACCESS DENIED 가 같이 뜬다
+    with _deny_close_paths_lock:
+        _deny_close_paths.update(_fuse_path(key[1]) for key in by_key)
+
+    verdicts = {key: probe_mount_access(doc["view_path"], doc["backing_path"])
+                for key, doc in by_key.items()}
+    warn, close, cancel = _deny_close_tick(state, verdicts)
+
+    # 1회차 이상 deny 이거나 지금 닫는 문서만 남긴다 — 탐침이 만든 팝업을 버린다
+    with _deny_close_paths_lock:
+        _deny_close_paths.clear()
+        _deny_close_paths.update(_fuse_path(key[1]) for key in list(state) + close)
+
+    for key in warn:
+        print(f"[deny_close] deny 1/{DENY_CLOSE_CONSECUTIVE} — 곧 닫는다: {key[1]}")
+        msg_queue.put((DENY_CLOSE_WARNING_OP, key[1]))
+    for key in cancel:
+        print(f"[deny_close] 취소 — 다시 허용됨: {key[1]}")
+    for key in close:
+        try:
+            close_denied_document(by_key[key])
+        except Exception as e:                    # 한 문서 실패로 주기 전체가 죽지 않게
+            print(f"[deny_close] 닫기 실패: {key[1]}: {e}")
+
+
+def deny_close_thread(registry_obj):
+    """5초마다 deny_close_once. auto_run 감시와 따로 돈다 — 탐침·UNO 가 막혀도 서로 안 멈춘다."""
+    state = {}
+    while True:
+        try:
+            deny_close_once(registry_obj, state)
+        except Exception as e:
+            print(f"[deny_close] 주기 실패: {e}")
+        time.sleep(DENY_CLOSE_INTERVAL_SEC)
 
 
 def fetch_current_context():
@@ -1401,6 +1893,11 @@ def check_queue(root):
     try:
         while True:
             opcode, target_path = msg_queue.get_nowait()
+            if opcode == DENY_CLOSE_WARNING_OP:
+                show_close_warning(target_path)
+                continue
+            if _popup_suppressed(target_path):
+                continue                          # deny 닫기 탐침이 만든 팝업 — 경고가 따로 떴다
             show_popup(opcode, target_path)
     except queue.Empty:
         pass
@@ -1443,6 +1940,22 @@ def show_popup(opcode, target_path):
     btn_ok = tk.Button(popup, text="확인 (닫기)", command=popup.destroy, width=15)
     btn_ok.pack(pady=10)
 
+
+def show_close_warning(view_path):
+    """deny 가 걸려 열린 문서를 곧 닫는다는 팝업 (deny 닫기 1회차)."""
+    os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
+    tk = load_tkinter()
+    popup = tk.Toplevel()
+    popup.title("CAAFS Security")
+    popup.geometry("450x170")
+    popup.attributes('-topmost', True)
+    tk.Label(popup, text="CLOSING DOCUMENT", fg="red").pack(pady=10)
+    tk.Label(popup,
+             text=(f"문맥을 벗어나 이 문서가 막혔습니다 - 곧 닫습니다\n"
+                   f"[대상] {view_path}\n"
+                   f"(LibreOffice 는 저장 후, gedit 는 저장 없이 닫힙니다)")).pack(pady=5)
+    tk.Button(popup, text="확인 (닫기)", command=popup.destroy, width=15).pack(pady=10)
+
 # ====================================================================
 # 🚀 메인 런처
 # ====================================================================
@@ -1463,6 +1976,11 @@ def main():
 
     t_monitor = threading.Thread(target=context_monitor_thread, args=(registry,), daemon=True)
     t_monitor.start()
+
+    # deny 걸린 문서의 열린 창 닫기 — 데몬에게 물어봐야 하므로 마운트가 있을 때만
+    if VIEW_ROOT:
+        t_deny_close = threading.Thread(target=deny_close_thread, args=(registry,), daemon=True)
+        t_deny_close.start()
 
     t_udp = threading.Thread(target=udp_server_thread, daemon=True)
     t_udp.start()

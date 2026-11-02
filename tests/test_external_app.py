@@ -3,12 +3,13 @@
 # QA-WHAT:  auto_run 등록·문맥 매칭·auto_close 판단 (함수 단위)
 # QA-NEEDS: python3 만
 # QA-RUN:   make test-python
-# QA-COVERS: H1 H2 H3 H4 H19 H21 H22 H23
+# QA-COVERS: H1 H2 H3 H4 H19 H21 H22 H23 H24 H25
 import importlib.util
 import builtins
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -1080,6 +1081,364 @@ class PolicyGenerationTests(unittest.TestCase):
                 external_app.restore_policy_xattr("/tmp/report.pdf", b"policy")
 
         finish.assert_called_once_with("token", committed=False)
+
+
+class DenyCloseTickTests(unittest.TestCase):
+    """deny 닫기 — 2회 연속 확인 (H24·H25)."""
+
+    def test_first_deny_warns_second_closes(self):
+        state = {}
+        self.assertEqual((["a"], [], []), external_app._deny_close_tick(state, {"a": "deny"}))
+        self.assertEqual(([], ["a"], []), external_app._deny_close_tick(state, {"a": "deny"}))
+        self.assertEqual({}, state)                       # 닫으면 다시 0 부터
+
+    def test_allow_between_resets_and_cancels(self):
+        state = {}
+        external_app._deny_close_tick(state, {"a": "deny"})
+        self.assertEqual(([], [], ["a"]), external_app._deny_close_tick(state, {"a": "allow"}))
+        # 다시 deny 가 와도 1회차 — 바로 닫지 않는다
+        self.assertEqual((["a"], [], []), external_app._deny_close_tick(state, {"a": "deny"}))
+
+    def test_unknown_keeps_count(self):
+        # 판단 못 한 주기(탐침 시간 초과)는 닫지도 풀지도 않는다
+        state = {}
+        external_app._deny_close_tick(state, {"a": "deny"})
+        self.assertEqual(([], [], []), external_app._deny_close_tick(state, {"a": "unknown"}))
+        self.assertEqual(([], ["a"], []), external_app._deny_close_tick(state, {"a": "deny"}))
+
+    def test_gone_and_vanished_documents_are_forgotten(self):
+        state = {}
+        external_app._deny_close_tick(state, {"a": "deny", "b": "deny"})
+        external_app._deny_close_tick(state, {"a": "gone"})   # b 는 사용자가 그새 닫았다
+        self.assertEqual({}, state)
+
+
+class DenyCloseProbeTests(unittest.TestCase):
+    """deny 닫기 — 탐침 open 의 결과 분기."""
+
+    def setUp(self):
+        external_app._stuck_probe_worker = None
+
+    def _probe(self, code, backing_exists=True):
+        with mock.patch.object(external_app, "_open_errno", return_value=code), \
+                mock.patch.object(external_app.os.path, "exists", return_value=backing_exists):
+            return external_app.probe_mount_access("/view/a.txt", "/backing/a.txt")
+
+    def test_verdicts(self):
+        errno = external_app.errno
+        self.assertEqual("allow", self._probe(0))                      # read_only 포함
+        self.assertEqual("deny", self._probe(errno.EACCES))            # deny·CONTEXT_TIMEOUT
+        self.assertEqual("deny", self._probe(errno.ENOENT))            # deny+hide
+        self.assertEqual("gone", self._probe(errno.ENOENT, backing_exists=False))
+        self.assertEqual("unknown", self._probe(errno.EIO))
+
+    def test_real_open_on_plain_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "a.txt")
+            Path(path).write_text("x")
+            self.assertEqual("allow", external_app.probe_mount_access(path, path))
+            self.assertEqual("gone", external_app.probe_mount_access(
+                os.path.join(root, "없음.txt"), os.path.join(root, "없음.txt")))
+
+    def test_timeout_is_unknown_and_skips_while_stuck(self):
+        release = external_app.threading.Event()
+        calls = []
+
+        def stuck(path):
+            calls.append(path)
+            release.wait(5)                               # 데몬이 멈춘 흉내
+            return 0
+
+        try:
+            with mock.patch.object(external_app, "PROBE_TIMEOUT_SEC", 0.05), \
+                    mock.patch.object(external_app, "_open_errno", side_effect=stuck), \
+                    mock.patch("builtins.print"):
+                self.assertEqual("unknown", external_app.probe_mount_access("/v/a", "/b/a"))
+                # 막힌 탐침이 살아 있는 동안은 또 열지 않는다(스레드가 쌓인다)
+                self.assertEqual("unknown", external_app.probe_mount_access("/v/b", "/b/b"))
+                self.assertEqual(["/v/a"], calls)
+        finally:
+            release.set()
+            external_app._stuck_probe_worker.join(1)
+            external_app._stuck_probe_worker = None
+
+
+class GeditTitleTests(unittest.TestCase):
+    """deny 닫기 — gedit 41 set_title() 형식에서 경로 찾기."""
+
+    def test_parse_title_variants(self):
+        parse = external_app._parse_gedit_title
+        self.assertEqual(("a.txt", "/tmp/fuse_mount", False),
+                         parse("a.txt (/tmp/fuse_mount) - gedit"))
+        self.assertEqual(("a.txt", "/tmp/fuse_mount", True),
+                         parse("*a.txt (/tmp/fuse_mount) - gedit"))
+        # 읽기 전용 표시는 번역된다
+        self.assertEqual(("a.txt", "/tmp", False), parse("a.txt [읽기 전용] (/tmp) - gedit"))
+        self.assertEqual(("a.txt", None, False), parse("a.txt - gedit"))
+        # 이름의 괄호가 디렉터리로 오인되면 안 된다
+        self.assertEqual(("a (1).txt", "/tmp", False), parse("a (1).txt (/tmp) - gedit"))
+        self.assertIsNone(parse("gedit"))                 # 탭 없는 빈 창
+        self.assertIsNone(parse("문서.docx - LibreOffice Writer"))
+
+    def _with_tree(self, files):
+        """백킹 임시 디렉터리에 파일을 만들고 (백킹, 마운트) 경로를 돌려준다."""
+        backing = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, backing)
+        for relative in files:
+            path = Path(backing, relative)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        view = "/tmp/caafs_view_test"
+        patcher = mock.patch.multiple(external_app, MOUNT_POINT=backing, VIEW_ROOT=view)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return backing, view
+
+    def test_full_directory_is_used_as_is(self):
+        _backing, view = self._with_tree([])
+        resolve = external_app._resolve_gedit_view_path
+        self.assertEqual(f"{view}/sub/a.txt", resolve("a.txt", f"{view}/sub"))
+        self.assertIsNone(resolve("a.txt", "/home/user"))     # 마운트 밖 파일은 대상 아님
+
+    def test_missing_directory_needs_unique_name(self):
+        _backing, view = self._with_tree(["x/only.txt", "x/dup.txt", "y/dup.txt"])
+        resolve = external_app._resolve_gedit_view_path
+        self.assertEqual(f"{view}/x/only.txt", resolve("only.txt", None))
+        self.assertIsNone(resolve("dup.txt", None))           # 둘 — 어느 것인지 모른다
+        self.assertIsNone(resolve("none.txt", None))
+
+    def test_truncated_directory_narrows_candidates(self):
+        _backing, view = self._with_tree(["long_folder_a/dup.txt", "other/dup.txt"])
+        ell = external_app.GEDIT_ELLIPSIS
+        resolve = external_app._resolve_gedit_view_path
+        # 가운데가 잘린 디렉터리: 앞·뒤 조각이 맞는 것 하나만 남는다
+        self.assertEqual(f"{view}/long_folder_a/dup.txt",
+                         resolve("dup.txt", f"{view[:8]}{ell}folder_a"))
+
+    def test_truncated_name_is_skipped(self):
+        self._with_tree([])
+        self.assertIsNone(external_app._resolve_gedit_view_path(
+            "abc" + external_app.GEDIT_ELLIPSIS + "xyz.txt", None))
+
+
+class GeditDenyCloseTests(unittest.TestCase):
+    """deny 닫기 — gedit 는 저장 없이 탭만 닫고, 수정된 탭이면 gedit 를 끈다."""
+
+    DOC = {"app": "gedit", "view_path": "/tmp/fuse_mount/a.txt",
+           "backing_path": "/tmp/fuse_root/a.txt", "window_id": "0x1",
+           "pid": 4242, "name": "a.txt", "modified": False}
+    CLEAN = {"window_id": "0x1", "window_class": "gedit.Gedit",
+             "title": "a.txt (/tmp/fuse_mount) - gedit"}
+    DIRTY = {"window_id": "0x1", "window_class": "gedit.Gedit",
+             "title": "*a.txt (/tmp/fuse_mount) - gedit"}
+
+    def _run(self, before, after_close=None, gedit_call_ok=True):
+        state = {"closed": False}
+        after_close = {} if after_close is None else after_close
+
+        def listing():
+            return after_close if state["closed"] else {"0x1": before}
+
+        def gedit_call(*args):
+            state["closed"] = True
+            return gedit_call_ok
+
+        clock = iter(i * 0.5 for i in range(1000))
+        with mock.patch.object(external_app, "list_open_windows", side_effect=listing), \
+                mock.patch.object(external_app, "_gedit_object_path",
+                                  return_value="/org/gnome/gedit/window/1"), \
+                mock.patch.object(external_app, "_gedit_call",
+                                  side_effect=gedit_call) as call, \
+                mock.patch.object(external_app, "_terminate_gedit",
+                                  return_value=True) as terminate, \
+                mock.patch.object(external_app.time, "monotonic",
+                                  side_effect=lambda: next(clock)), \
+                mock.patch.object(external_app.time, "sleep"), \
+                mock.patch.object(external_app.subprocess, "run") as run, \
+                mock.patch("builtins.print"):
+            result = external_app.close_gedit_denied(dict(self.DOC))
+        return result, call, terminate, run
+
+    def test_clean_tab_is_closed_without_save(self):
+        result, call, terminate, _run = self._run(
+            self.CLEAN, after_close={"0x1": {"window_id": "0x1", "title": "b.txt (/tmp) - gedit"}})
+
+        self.assertTrue(result)
+        # Open(탭 전환)·save 없이 close 하나만 — 앞 탭으로 찾았으므로
+        self.assertEqual([("/org/gnome/gedit/window/1", "org.gtk.Actions.Activate",
+                           "close", "[]", "{}")], [c.args for c in call.call_args_list])
+        terminate.assert_not_called()
+
+    def test_empty_window_after_last_tab_is_closed(self):
+        result, _call, _terminate, run = self._run(
+            self.CLEAN, after_close={"0x1": {"window_id": "0x1", "title": "gedit"}})
+
+        self.assertTrue(result)
+        self.assertEqual(["wmctrl", "-ic", "0x1"], run.call_args.args[0])
+
+    def test_modified_tab_kills_gedit_without_dbus(self):
+        result, call, terminate, _run = self._run(self.DIRTY)
+
+        self.assertTrue(result)
+        call.assert_not_called()                          # 저장 시도 없음
+        terminate.assert_called_once_with(4242, "/tmp/fuse_mount/a.txt")
+
+    def test_tab_that_stays_kills_gedit(self):
+        result, _call, terminate, _run = self._run(self.CLEAN, after_close={"0x1": self.CLEAN})
+
+        self.assertTrue(result)
+        terminate.assert_called_once()
+
+    def test_switched_tab_is_skipped(self):
+        # 찾은 뒤 사용자가 다른 탭으로 바꿨다 — 엉뚱한 탭을 닫으면 안 된다
+        other = {"window_id": "0x1", "window_class": "gedit.Gedit",
+                 "title": "b.txt (/tmp/fuse_mount) - gedit"}
+        result, call, terminate, _run = self._run(other)
+
+        self.assertFalse(result)
+        call.assert_not_called()
+        terminate.assert_not_called()
+
+    def test_terminate_refuses_non_gedit_pid(self):
+        # 창 pid 가 재사용돼 gedit 가 아니면 죽이지 않는다
+        with mock.patch.object(external_app, "_pid_is_gedit", return_value=False), \
+                mock.patch.object(external_app.os, "kill") as kill, \
+                mock.patch("builtins.print"):
+            self.assertFalse(external_app._terminate_gedit(4242, "a.txt"))
+        kill.assert_not_called()
+
+
+class DenyCloseOnceTests(unittest.TestCase):
+    """deny 닫기 — 한 주기 (찾기 → 탐침 → 경고·닫기, auto_close 문서 제외, 팝업 거르기)."""
+
+    LO_DOC = {"app": "lo", "view_path": "/tmp/fuse_mount/a.docx",
+              "backing_path": "/tmp/fuse_root/a.docx"}
+    MANAGED = {"app": "lo", "view_path": "/tmp/fuse_mount/m.docx",
+               "backing_path": "/tmp/fuse_root/m.docx"}
+
+    def setUp(self):
+        external_app._deny_close_paths.clear()
+        self.addCleanup(external_app._deny_close_paths.clear)
+        while not external_app.msg_queue.empty():
+            external_app.msg_queue.get_nowait()
+
+    def _tick(self, state, verdict="deny"):
+        registry = mock.Mock()
+        registry.registry = {"k": {"file_path": "/tmp/fuse_root/m.docx"}}
+        registry.processes = {"k": {}}                    # m.docx 는 auto_close 가 맡는다
+        with mock.patch.multiple(external_app, VIEW_ROOT="/tmp/fuse_mount",
+                                 MOUNT_POINT="/tmp/fuse_root"), \
+                mock.patch.object(external_app, "keep_uno_listener_alive"), \
+                mock.patch.object(external_app, "list_libreoffice_mount_documents",
+                                  return_value=[self.LO_DOC, self.MANAGED]), \
+                mock.patch.object(external_app, "list_gedit_mount_documents", return_value=[]), \
+                mock.patch.object(external_app, "probe_mount_access",
+                                  return_value=verdict) as probe, \
+                mock.patch.object(external_app, "close_denied_document") as close, \
+                mock.patch("builtins.print"):
+            external_app.deny_close_once(registry, state)
+        return probe, close
+
+    def test_two_ticks_warn_then_close_and_skip_auto_close_document(self):
+        state = {}
+        probe, close = self._tick(state)
+
+        probe.assert_called_once_with("/tmp/fuse_mount/a.docx", "/tmp/fuse_root/a.docx")
+        close.assert_not_called()
+        self.assertEqual((external_app.DENY_CLOSE_WARNING_OP, "/tmp/fuse_mount/a.docx"),
+                         external_app.msg_queue.get_nowait())
+        # 탐침이 만든 ACCESS DENIED 팝업은 FUSE 경로로 걸러진다
+        self.assertTrue(external_app._popup_suppressed("/a.docx"))
+        self.assertFalse(external_app._popup_suppressed("/other.docx"))
+
+        _probe, close = self._tick(state)
+        close.assert_called_once_with(self.LO_DOC)
+
+    def test_popup_is_suppressed_before_first_probe(self):
+        # 첫 deny 탐침의 팝업이 목록 갱신보다 먼저 처리돼도 걸러져야 한다
+        seen = []
+        def probe(view_path, backing_path):
+            seen.append(external_app._popup_suppressed("/a.docx"))
+            return "deny"
+        state = {}
+        registry = mock.Mock()
+        registry.registry, registry.processes = {}, {}
+        with mock.patch.multiple(external_app, VIEW_ROOT="/tmp/fuse_mount",
+                                 MOUNT_POINT="/tmp/fuse_root"), \
+                mock.patch.object(external_app, "keep_uno_listener_alive"), \
+                mock.patch.object(external_app, "list_libreoffice_mount_documents",
+                                  return_value=[self.LO_DOC]), \
+                mock.patch.object(external_app, "list_gedit_mount_documents", return_value=[]), \
+                mock.patch.object(external_app, "probe_mount_access", side_effect=probe), \
+                mock.patch.object(external_app, "close_denied_document"), \
+                mock.patch("builtins.print"):
+            external_app.deny_close_once(registry, state)
+        self.assertEqual([True], seen)
+
+    def test_allow_clears_popup_suppression(self):
+        state = {}
+        self._tick(state)
+        self._tick(state, verdict="allow")
+        self.assertFalse(external_app._popup_suppressed("/a.docx"))
+
+
+class UnoListenerKeepAliveTests(unittest.TestCase):
+    """deny 닫기 — LO 리스너 유지. soffice 가 리스너 없이 떠 있으면 손대지 않는다."""
+
+    def _run(self, port_open, soffice_running, started_at=None):
+        # started_at: 우리가 리스너를 마지막으로 띄운 시각(monotonic). None 이면 띄운 적 없음
+        with mock.patch.object(external_app, "_uno_port_open", return_value=port_open), \
+                mock.patch.object(external_app, "_soffice_running", return_value=soffice_running), \
+                mock.patch.object(external_app.shutil, "which", return_value="/usr/bin/soffice"), \
+                mock.patch.object(external_app, "_uno_listener_started_at", started_at), \
+                mock.patch.object(external_app, "_listener_note", None), \
+                mock.patch.object(external_app, "start_uno_listener") as start, \
+                mock.patch("builtins.print") as printed:
+            external_app.keep_uno_listener_alive()
+        return start, printed
+
+    def test_listener_alive_does_nothing(self):
+        self._run(True, True)[0].assert_not_called()
+
+    def test_no_soffice_restarts_listener(self):
+        self._run(False, False)[0].assert_called_once()
+
+    def test_soffice_without_listener_is_left_alone(self):
+        start, printed = self._run(False, True)
+        start.assert_not_called()
+        printed.assert_called_once()                     # "리스너 없이 떠 있다" 경고
+
+    def test_listener_still_booting_is_not_reported(self):
+        # 방금 띄운 soffice 가 아직 포트를 못 열었다 — 경고도 재기동도 하지 않는다
+        start, printed = self._run(False, True, started_at=time.monotonic())
+        start.assert_not_called()
+        printed.assert_not_called()
+
+    def test_grace_expires(self):
+        # 유예가 지나도 포트가 안 열리면 그때는 경고한다
+        old = time.monotonic() - external_app.UNO_LISTENER_START_GRACE_SEC - 1
+        start, printed = self._run(False, True, started_at=old)
+        start.assert_not_called()
+        printed.assert_called_once()
+
+
+class UnoLockTests(unittest.TestCase):
+    def test_busy_lock_skips_instead_of_waiting_forever(self):
+        # 다른 스레드가 UNO 를 쓰는 중이면 시간 안에 못 얻고 건너뛴다
+        external_app.UNO_LOCK.acquire()
+        try:
+            with mock.patch("builtins.print"):
+                done, value = external_app._run_uno_job(lambda: 1, 0.05, "test")
+        finally:
+            external_app.UNO_LOCK.release()
+        self.assertEqual((False, None), (done, value))
+
+    def test_job_exception_returns_none(self):
+        def boom():
+            raise RuntimeError("uno 없음")
+
+        with mock.patch("builtins.print"):
+            self.assertEqual((True, None), external_app._run_uno_job(boom, 1, "test"))
 
 
 if __name__ == "__main__":
