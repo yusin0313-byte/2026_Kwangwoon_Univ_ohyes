@@ -1067,6 +1067,9 @@ static void cleanup(void)
         "/read_check",
         "/read_ttl",
         "/hidden_probe",
+        "/deny_dir/sub",   /* test_deny_blocks_opendir — 하위 폴더를 부모보다 먼저 지운다 */
+        "/deny_dir",
+        "/ro_dir",
     };
 
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
