@@ -27,10 +27,21 @@ static int connected_size = 0;
 static GDBusConnection *conn = NULL;
 static int tick = 0;
 
+/* N45 — 어댑터 상태를 매 주기 직접 확인하기 위한 전역 */
+static gchar *adapter_path = NULL;                 /* 어댑터 D-Bus 경로 (hci0 → hci1 바뀌면 다시 찾음) */
+static const char *adapter_status = "checking";    /* TUI 표시용 상태 (ncurses 와이드 미지원이라 영어) */
+static char adapter_addr[18] = "?";                /* 어댑터(동글) 자체 MAC — 어느 동글인지 구분 */
+static char adapter_modalias[64] = "";             /* USB 제조사·제품 번호 (usb:vXXXXpXXXX…) */
+static int tui_started = 0;                        /* initscr() 뒤면 1 — stderr 출력이 화면을 깨므로 안 찍음 */
+#define BT_DBUS_TIMEOUT_MS 2000                    /* 동기 호출 상한 2초 (기본 -1 은 25초라 타이머가 멈춤) */
+
 static int aggregator_sock_fd = -1;
 static struct sockaddr_un addr;
 
-static void scan_connected(void);
+static int scan_connected(void);                   /* 0 성공, -1 실패 */
+static gchar *find_adapter_path(GDBusConnection *connection);           /* 어댑터 경로 찾기 */
+static int query_adapter_state(gboolean *powered, gboolean *discovering); /* 0 성공, -1 실패 */
+static int start_discovery(void);                  /* 0 성공, -1 실패 */
 
 static int set_socket(void)
 {
@@ -124,6 +135,39 @@ static int send_connected(void)
     return 0;
 }
 
+/* 기기 이름(Alias)을 BlueZ 에 직접 묻는다.
+   이미 BlueZ 가 아는 기기(페어링한 폰 등)는 InterfacesAdded 가 안 오고 RSSI 변화만 와서
+   이름을 받을 기회가 없다 — 그래서 표에 이름이 비어 있으면 한 번 묻는다.
+   Alias 는 이름 없는 기기도 "AA-BB-…" 꼴로 늘 있다. 실패하면 빈칸 그대로 */
+static void fetch_device_alias(const gchar *mac, char *name, size_t name_size)
+{
+    gchar path[128];                                           /* 기기 객체 경로 */
+    snprintf(path, sizeof(path), "%s/dev_%s", adapter_path, mac);   /* …/hci0/dev_AA:BB:… */
+    for (gchar *p = strrchr(path, '/'); p && *p; p++) {        /* 마지막 조각만 */
+        if (*p == ':') *p = '_';                               /* AA:BB → AA_BB (BlueZ 경로 형식) */
+    }
+
+    GError *err = NULL;                                        /* 호출 오류 */
+    GVariant *reply = g_dbus_connection_call_sync(conn,
+        "org.bluez", path,                                     /* 대상: 그 기기 */
+        "org.freedesktop.DBus.Properties", "Get",              /* 속성 하나 조회 */
+        g_variant_new("(ss)", "org.bluez.Device1", "Alias"),   /* 기기 인터페이스의 Alias */
+        G_VARIANT_TYPE("(v)"),                                 /* 응답: variant 하나 */
+        G_DBUS_CALL_FLAGS_NONE, BT_DBUS_TIMEOUT_MS, NULL, &err);   /* 2초 상한 */
+    if (err) {                                                 /* 기기 객체 없음 등 */
+        g_error_free(err);                                     /* 오류 해제 */
+        return;                                                /* 빈칸 그대로 */
+    }
+
+    GVariant *value;                                           /* Alias 값 */
+    g_variant_get(reply, "(v)", &value);                       /* 튜플에서 꺼냄 */
+    if (g_variant_is_of_type(value, G_VARIANT_TYPE_STRING)) {  /* 문자열일 때만 */
+        snprintf(name, name_size, "%s", g_variant_get_string(value, NULL));   /* 복사 */
+    }
+    g_variant_unref(value);                                    /* 해제 */
+    g_variant_unref(reply);                                    /* 해제 */
+}
+
 static void update_device(const gchar *mac, gint16 rssi, const gchar *name)
 {
     if (rssi == 0 || rssi == 127 || rssi < RSSI_THRESHOLD) {
@@ -136,6 +180,8 @@ static void update_device(const gchar *mac, gint16 rssi, const gchar *name)
             table[i].last_seen = time(NULL);
             if (name && name[0] != '\0') {
                 snprintf(table[i].name, sizeof(table[i].name), "%s", name);
+            } else if (table[i].name[0] == '\0') {                 /* 아직 이름 없음 */
+                fetch_device_alias(mac, table[i].name, sizeof(table[i].name));   /* BlueZ 에 물어 채움 */
             }
             return;
         }
@@ -148,7 +194,9 @@ static void update_device(const gchar *mac, gint16 rssi, const gchar *name)
         if (name && name[0] != '\0') {
             snprintf(table[table_size].name, sizeof(table[table_size].name), "%s", name);
         } else {
-            table[table_size].name[0] = '\0';
+            table[table_size].name[0] = '\0';                      /* 일단 비우고 */
+            fetch_device_alias(mac, table[table_size].name,
+                sizeof(table[table_size].name));                   /* BlueZ 에 물어 채움 */
         }
         table_size++;
     }
@@ -176,6 +224,32 @@ static gboolean on_timer(gpointer user_data)
 {
     (void)user_data;
 
+    /* N45 — timestamp 는 "보낸 시각" 이라 BT 를 끈 채 빈 목록을 보내면
+       "주변에 아무도 없음" 으로 판정된다. 탐색 중일 때만 보내고, 아니면
+       안 보내 갱신 시각을 멈춘다 → 신선도 검사(30초)가 차단한다.
+       측정 못 한 동안의 목록은 버린다 — 다시 켰을 때 끄기 전 기기가 "있음" 으로 나가지 않게 */
+    gboolean powered = FALSE;                          /* 어댑터 전원 */
+    gboolean discovering = FALSE;                      /* 어댑터 탐색 중 여부 */
+    int send_bt = 0;                                   /* 이번 주기에 주변 목록을 보낼지 */
+
+    if (query_adapter_state(&powered, &discovering) < 0) {   /* 조회 실패 = 어댑터 없음 */
+        table_size = 0;                                /* 측정 불가 — 목록 버림 */
+        g_free(adapter_path);                          /* 옛 경로 해제 */
+        adapter_path = find_adapter_path(conn);        /* 다시 꽂으면 hci1 일 수 있어 다시 찾음 */
+        adapter_status = "NOT FOUND - not sending";    /* 화면 표시 */
+    } else if (!powered) {                             /* 전원 꺼짐 (bluetoothctl power off·rfkill) */
+        table_size = 0;                                /* 측정 불가 — 목록 버림 */
+        adapter_status = "POWERED OFF - not sending";  /* 화면 표시 */
+    } else if (!discovering) {                         /* 켜졌는데 탐색 멈춤 (다시 켬·bluetoothd 재시작) */
+        table_size = 0;                                /* 멈춰 있던 동안의 목록 버림 */
+        adapter_status = (start_discovery() == 0)      /* 탐색 재시작 시도 */
+            ? "discovery restarted - sending from next tick"   /* 성공 — 다음 주기부터 전송 */
+            : "discovery retry failed - not sending";          /* 실패 — 다음 주기에 또 시도 */
+    } else {                                           /* 켜짐 + 탐색 중 */
+        adapter_status = "discovering";                /* 화면 표시 */
+        send_bt = 1;                                   /* 정상 — 전송 */
+    }
+
     time_t now = time(NULL);
     for (int i = 0; i < table_size; ) {
         if (now - table[i].last_seen > EXPIRE_SEC) {
@@ -197,32 +271,37 @@ static gboolean on_timer(gpointer user_data)
             t->tm_mon + 1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec);
     }
 
+    mvprintw(1, 0, "adapter %s %s %s: %s",            /* N45 — 어댑터 상태 줄 (아래 행은 전부 +1) */
+        adapter_path, adapter_addr, adapter_modalias, adapter_status);   /* 경로·동글 MAC·USB 번호·상태 */
+
     int top = table_size < MAX_BT_DEVICE ? table_size : MAX_BT_DEVICE;
-    mvprintw(1, 0, "==================== top %d ====================", top);
+    mvprintw(2, 0, "==================== top %d ====================", top);
     for (int i = 0; i < top; i++) {
-        mvprintw(i + 2, 0, "%d. [%s] MAC: %s, RSSI: %d dBm, last seen: %lld",
+        mvprintw(i + 3, 0, "%d. [%s] MAC: %s, RSSI: %d dBm, last seen: %lld",
             i + 1, table[i].name, table[i].mac, table[i].rssi,
             (long long)table[i].last_seen);
     }
-    mvprintw(top + 2, 0, "================================================");
+    mvprintw(top + 3, 0, "================================================");
 
-    scan_connected();
+    int connected_ok = (scan_connected() == 0);       /* 연결 목록 조회 성공 여부 */
 
-    mvprintw(top + 4, 0, "============ CONNECTED BT (%d) ============", connected_size);
+    mvprintw(top + 5, 0, "============ CONNECTED BT (%d) ============", connected_size);
     for (int i = 0; i < connected_size; i++) {
-        mvprintw(top + 5 + i, 0, "CONN. [%s] MAC: %s, last seen: %lld",
+        mvprintw(top + 6 + i, 0, "CONN. [%s] MAC: %s, last seen: %lld",
             connected[i].name, connected[i].mac, (long long)connected[i].last_seen);
     }
 
     refresh();
 
-    if (send_top20() == -1) {
+    if (send_bt && send_top20() == -1) {               /* 탐색 중일 때만 전송 (N45) */
         endwin();
         fprintf(stderr, "[on_timer] send_top20 failed.\n");
         exit(1);
     }
 
-    send_connected();
+    if (connected_ok) {                                /* 조회 실패면 옛 목록이라 안 보냄 */
+        send_connected();                              /* 어댑터가 꺼져도 보냄 — 연결이 실제로 없으니 빈 목록이 사실 */
+    }
     return G_SOURCE_CONTINUE;
 }
 
@@ -256,7 +335,7 @@ static void copy_device_name(GVariant *device, char *name, size_t name_size)
     }
 }
 
-static void scan_connected(void)
+static int scan_connected(void)                    /* 0 성공, -1 실패 */
 {
     GError *err = NULL;
     GVariant *reply = g_dbus_connection_call_sync(conn,
@@ -266,13 +345,14 @@ static void scan_connected(void)
         NULL,
         G_VARIANT_TYPE("(a{oa{sa{sv}}})"),
         G_DBUS_CALL_FLAGS_NONE,
-        -1,
+        BT_DBUS_TIMEOUT_MS,                        /* -1(25초) → 2초 */
         NULL,
         &err);
 
     if (err) {
-        g_error_free(err);
-        return;
+        /* 실패하면 옛 connected 목록이 남는다 — 호출자가 전송을 건너뛴다 */
+        g_error_free(err);                         /* 오류 해제 */
+        return -1;                                 /* 실패 알림 */
     }
 
     connected_size = 0;
@@ -312,6 +392,7 @@ static void scan_connected(void)
 
     g_variant_unref(objs);
     g_variant_unref(reply);
+    return 0;                                      /* 성공 */
 }
 
 static void show_bt_event(void)
@@ -455,12 +536,14 @@ static gchar *find_adapter_path(GDBusConnection *connection)
         NULL,
         G_VARIANT_TYPE("(a{oa{sa{sv}}})"),
         G_DBUS_CALL_FLAGS_NONE,
-        -1,
+        BT_DBUS_TIMEOUT_MS,                        /* -1(25초) → 2초 — 타이머에서도 부르므로 */
         NULL,
         &err);
 
     if (err) {
-        fprintf(stderr, "GetManagedObjects failed: %s\n", err->message);
+        if (!tui_started) {                        /* TUI 중이면 화면 깨지므로 생략 */
+            fprintf(stderr, "GetManagedObjects failed: %s\n", err->message);
+        }
         g_error_free(err);
         return g_strdup("/org/bluez/hci0");
     }
@@ -495,6 +578,75 @@ static gchar *find_adapter_path(GDBusConnection *connection)
     return adapter_path;
 }
 
+/* N45 — 어댑터 전원·탐색 상태를 묻는다. 0 성공, -1 실패(어댑터 객체 없음·bluetoothd 없음).
+   시그널 대신 매 주기 직접 묻는다 — 시그널을 놓치거나 어댑터가 통째로 사라져도 "실패" 로 잡힌다 */
+static int query_adapter_state(gboolean *powered, gboolean *discovering)
+{
+    GError *err = NULL;                                        /* 호출 오류 */
+    GVariant *reply = g_dbus_connection_call_sync(conn,
+        "org.bluez", adapter_path,                             /* 대상: 현재 어댑터 */
+        "org.freedesktop.DBus.Properties", "GetAll",           /* 속성 전부 조회 */
+        g_variant_new("(s)", "org.bluez.Adapter1"),            /* 어댑터 인터페이스 */
+        G_VARIANT_TYPE("(a{sv})"),                             /* 응답: 속성 사전 */
+        G_DBUS_CALL_FLAGS_NONE, BT_DBUS_TIMEOUT_MS, NULL, &err);   /* 2초 상한 */
+    if (err) {                                                 /* 어댑터 없음 등 */
+        g_error_free(err);                                     /* 오류 해제 */
+        snprintf(adapter_addr, sizeof(adapter_addr), "?");     /* 화면: 동글 정보 모름 */
+        adapter_modalias[0] = '\0';                            /* 화면: 비움 */
+        return -1;                                             /* 실패 */
+    }
+
+    GVariant *props;                                           /* 속성 사전 */
+    g_variant_get(reply, "(@a{sv})", &props);                  /* 튜플에서 꺼냄 */
+    *powered = FALSE;                                          /* 없으면 꺼짐으로 */
+    *discovering = FALSE;                                      /* 없으면 탐색 안 함으로 */
+    g_variant_lookup(props, "Powered", "b", powered);          /* 전원 */
+    g_variant_lookup(props, "Discovering", "b", discovering);  /* 탐색 중 */
+
+    const gchar *s = NULL;                                     /* 문자열 속성 임시 (props 가 소유) */
+    if (g_variant_lookup(props, "Address", "&s", &s)) {        /* 동글 MAC */
+        snprintf(adapter_addr, sizeof(adapter_addr), "%s", s); /* unref 전에 복사 */
+    }
+    if (g_variant_lookup(props, "Modalias", "&s", &s)) {       /* USB 제조사·제품 번호 (없을 수 있음) */
+        snprintf(adapter_modalias, sizeof(adapter_modalias), "%s", s);   /* 복사 */
+    } else {
+        adapter_modalias[0] = '\0';                            /* 없으면 비움 */
+    }
+    g_variant_unref(props);                                    /* 해제 */
+    g_variant_unref(reply);                                    /* 해제 */
+    return 0;                                                  /* 성공 */
+}
+
+/* N45 — 탐색 필터 설정 + 탐색 시작. main() 에 있던 것을 옮겼다.
+   시작할 때, 그리고 켜졌는데 탐색이 멈춰 있을 때 부른다. 실패해도 종료하지 않는다 */
+static int start_discovery(void)
+{
+    GError *err = NULL;                                        /* 호출 오류 */
+    GVariant *filter = g_variant_new_parsed(
+        "{'Transport': <'auto'>, 'DuplicateData': <true>}");   /* BR/EDR+LE, RSSI 갱신 계속 받기 */
+    GVariant *ret = g_dbus_connection_call_sync(conn,
+        "org.bluez", adapter_path, "org.bluez.Adapter1", "SetDiscoveryFilter",
+        g_variant_new_tuple(&filter, 1), NULL,                 /* 인자: 필터 사전 */
+        G_DBUS_CALL_FLAGS_NONE, BT_DBUS_TIMEOUT_MS, NULL, &err);   /* 2초 상한 */
+    if (ret) g_variant_unref(ret);                             /* 빈 응답도 해제 (예전엔 샜다) */
+    if (err) {                                                 /* 필터 실패는 치명적 아님 */
+        if (!tui_started) fprintf(stderr, "SetDiscoveryFilter failed: %s\n", err->message);
+        g_clear_error(&err);                                   /* 오류 비우고 계속 */
+    }
+
+    ret = g_dbus_connection_call_sync(conn,
+        "org.bluez", adapter_path, "org.bluez.Adapter1", "StartDiscovery",
+        NULL, NULL,                                            /* 인자·응답 없음 */
+        G_DBUS_CALL_FLAGS_NONE, BT_DBUS_TIMEOUT_MS, NULL, &err);   /* 2초 상한 */
+    if (ret) g_variant_unref(ret);                             /* 빈 응답 해제 */
+    if (err) {                                                 /* 전원 꺼짐·rfkill 등 */
+        if (!tui_started) fprintf(stderr, "StartDiscovery failed: %s\n", err->message);
+        g_error_free(err);                                     /* 오류 해제 */
+        return -1;                                             /* 실패 — 다음 주기에 재시도 */
+    }
+    return 0;                                                  /* 성공 */
+}
+
 int main(void)
 {
     tail_trace_init("detector_bt");
@@ -513,7 +665,7 @@ int main(void)
         return 1;
     }
 
-    gchar *adapter_path = find_adapter_path(conn);
+    adapter_path = find_adapter_path(conn);            /* 전역에 저장 — 타이머가 씀 */
     fprintf(stdout, "BT adapter path: %s\n", adapter_path);
 
     g_dbus_connection_signal_subscribe(conn, "org.bluez",
@@ -546,46 +698,14 @@ int main(void)
         NULL,
         NULL);
 
-    GVariant *filter = g_variant_new_parsed(
-        "{'Transport': <'auto'>, 'DuplicateData': <true>}");
-    g_dbus_connection_call_sync(conn,
-        "org.bluez",
-        adapter_path,
-        "org.bluez.Adapter1",
-        "SetDiscoveryFilter",
-        g_variant_new_tuple(&filter, 1),
-        NULL,
-        G_DBUS_CALL_FLAGS_NONE,
-        -1,
-        NULL,
-        &err);
-
-    if (err) {
-        fprintf(stderr, "SetDiscoveryFilter failed: %s\n", err->message);
-        g_clear_error(&err);
-    }
-
-    g_dbus_connection_call_sync(conn,
-        "org.bluez",
-        adapter_path,
-        "org.bluez.Adapter1",
-        "StartDiscovery",
-        NULL,
-        NULL,
-        G_DBUS_CALL_FLAGS_NONE,
-        -1,
-        NULL,
-        &err);
-
-    if (err) {
-        fprintf(stderr, "StartDiscovery failed: %s\n", err->message);
-        g_error_free(err);
-        g_free(adapter_path);
-        close(aggregator_sock_fd);
-        return 1;
+    /* 예전에는 탐색 시작 실패면 종료해 BT 를 켜도 복구되지 않았다(N45).
+       이제 계속 돌고 10초마다 재시도한다. 그동안 전송하지 않으므로 BT 정책은 차단된다 */
+    if (start_discovery() < 0) {                       /* 탐색 시작 시도 */
+        fprintf(stderr, "BT discovery not started - retrying every 10 s\n");   /* 종료 대신 경고 */
     }
 
     initscr();
+    tui_started = 1;                                   /* 이후 stderr 출력 금지 */
     noecho();
 
     g_timeout_add_seconds(10, on_timer, NULL);

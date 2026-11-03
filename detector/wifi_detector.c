@@ -22,13 +22,18 @@
  * 화면 배치(행 번호). 주변 WiFi 목록이 2행부터 최대 WIFI_CONTEXT_NEEDED 줄을
  * 쓰고 바로 아래 구분선이 오므로, 그 뒤 행들은 목록 길이 기준으로 계산한다.
  *   0행            : 시각·동작 표시
- *   1 ~ N+2행      : [WIFI] 목록과 위아래 구분선
- *   N+4, N+5행     : 연결된 WiFi
- *   N+7행          : 스캔 실패 표시
+ *   1행            : 인터페이스·무선 상태 (N46)
+ *   2행            : NetworkManager·링크 상태 (표시만, 판정에 안 씀)
+ *   3 ~ N+4행      : [WIFI] 목록과 위아래 구분선
+ *   N+6, N+7행     : 연결된 WiFi
+ *   N+9행          : 스캔 실패 표시
  */
-#define TUI_WIFI_LIST_ROW 2
-#define TUI_CONNECTED_ROW (WIFI_CONTEXT_NEEDED + 4)
-#define TUI_SCAN_FAIL_ROW (WIFI_CONTEXT_NEEDED + 7)
+#define TUI_STATUS_ROW 1                                   /* 상태 줄 (N46) */
+#define TUI_NM_ROW 2                                       /* NM·링크 상태 줄 */
+#define TUI_WIFI_HEADER_ROW 3                              /* [WIFI] 구분선 (1 → 3) */
+#define TUI_WIFI_LIST_ROW 4                                /* 목록 시작 (2 → 4) */
+#define TUI_CONNECTED_ROW (WIFI_CONTEXT_NEEDED + 6)        /* +4 → +6 */
+#define TUI_SCAN_FAIL_ROW (WIFI_CONTEXT_NEEDED + 9)        /* +7 → +9 */
 
 /* 스캔 주기(초). 30 → 15 — 방을 나간 뒤 판정이 바뀌기까지의 시간을 줄인다.
  * 스캔 한 번에 sleep(5) 가 들어가므로 여유가 있다. 신선도 임계(90초)와는 무관.
@@ -66,6 +71,131 @@ static int set_socket(void)
 }
 
 /*============================ WIFI =============================*/
+
+/* N46 — 무선 상태 (TUI 상태 줄용) */
+static char wifi_iface[32] = "?";                      /* wpa_cli 가 고른 인터페이스 이름 */
+static char wifi_state[32] = "?";                      /* wpa_state 값 (COMPLETED·SCANNING…) */
+
+/*
+ * N46 — 무선을 측정할 수 있는 상태인지 wpa_cli status 로 확인한다.
+ * 무선을 끄면(비행기 모드·rfkill) 스캔 결과가 머리줄만 나와 "AP 0개" 로 보내질 수 있다.
+ * timestamp 는 "보낸 시각" 이라 그러면 "주변에 아무 AP 도 없음" 으로 판정된다.
+ * 반환: 0 = 측정 가능, -1 = wpa_supplicant 응답 없음(동글 뽑힘 등), -2 = 무선 꺼짐
+ * DISCONNECTED·SCANNING·INACTIVE 는 무선이 켜져 있고 연결만 안 된 것이라 측정 가능이다
+ */
+static int query_wpa_state(void)
+{
+    snprintf(wifi_state, sizeof(wifi_state), "?");     /* 이번 조회 전 초기화 */
+    snprintf(wifi_iface, sizeof(wifi_iface), "?");     /* 응답 없으면 "?" 로 보이게 */
+
+    FILE *fp = popen("wpa_cli status 2>/dev/null", "r");   /* stderr 는 화면 깨므로 버림 */
+    if (fp == NULL) {                                  /* 실행 실패 */
+        return -1;                                     /* 측정 불가 */
+    }
+
+    char line[256] = {0};                              /* 한 줄 */
+    int found = 0;                                     /* wpa_state 줄을 봤는지 */
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (sscanf(line, "Selected interface '%31[^']'", wifi_iface) == 1) {   /* 인터페이스 이름 */
+            continue;                                  /* 다음 줄 */
+        }
+        if (strncmp(line, "wpa_state=", 10) == 0) {    /* 상태 줄 */
+            sscanf(line + 10, "%31s", wifi_state);     /* 값만 */
+            found = 1;                                 /* 봤음 */
+        }
+    }
+    pclose(fp);                                        /* 닫기 */
+
+    if (!found) {                                      /* 응답 없음 */
+        return -1;                                     /* wpa_supplicant 없음·인터페이스 없음 */
+    }
+    if (strcmp(wifi_state, "INTERFACE_DISABLED") == 0) {   /* 무선 꺼짐 */
+        return -2;                                     /* 측정 불가 */
+    }
+    return 0;                                          /* 측정 가능 */
+}
+
+/* 명령 출력 첫 줄을 읽어 줄바꿈을 뗀다. 실패하면 "?" */
+static void read_first_line(const char *cmd, char *out, size_t out_size)
+{
+    snprintf(out, out_size, "?");                      /* 기본값 */
+    FILE *fp = popen(cmd, "r");                        /* 실행 */
+    if (fp == NULL) {                                  /* 실행 실패 */
+        return;                                        /* "?" 그대로 */
+    }
+    char line[64] = {0};                               /* 한 줄 */
+    if (fgets(line, sizeof(line), fp) != NULL) {       /* 첫 줄 */
+        line[strcspn(line, "\n")] = '\0';              /* 줄바꿈 제거 */
+        if (line[0] != '\0') {                         /* 비어 있지 않으면 */
+            snprintf(out, out_size, "%s", line);       /* 복사 */
+        }
+    }
+    pclose(fp);                                        /* 닫기 */
+}
+
+/*
+ * NetworkManager·링크 상태를 화면 2행에 그린다. **표시만 하고 판정에는 쓰지 않는다** —
+ * 감지기는 wpa_supplicant 에 직접 묻고, NM 이 없는 PC 도 있기 때문이다.
+ * "왜 안 보내는지" 를 화면에서 바로 가르려는 용도다 (networking off·unmanaged·link down 등)
+ * 예: nm net:enabled radio:enabled | wlx90de803214ba=disconnected if=up carrier=no
+ */
+static void draw_nm_info(void)
+{
+    char net[32];                                      /* NM 전체 (enabled/disabled) */
+    char radio[32];                                    /* WiFi 라디오 (enabled/disabled) */
+    read_first_line("nmcli networking 2>/dev/null", net, sizeof(net));     /* NM 없으면 "?" */
+    read_first_line("nmcli radio wifi 2>/dev/null", radio, sizeof(radio)); /* NM 없으면 "?" */
+
+    char info[256];                                    /* 화면에 찍을 한 줄 */
+    int len = snprintf(info, sizeof(info), "nm net:%s radio:%s |", net, radio);   /* 앞부분 */
+
+    /* 장치별 상태: -t 는 "장치:종류:상태" 한 줄씩 (상태에 공백 있을 수 있음 — connected (externally)) */
+    FILE *fp = popen("nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null", "r");
+    int wifi_devs = 0;                                 /* 찾은 WiFi 장치 수 */
+    if (fp != NULL) {
+        char line[128] = {0};                          /* 한 줄 */
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            char dev[32] = {0}, type[16] = {0}, state[48] = {0};   /* 칸별 */
+            if (sscanf(line, "%31[^:]:%15[^:]:%47[^\n]", dev, type, state) != 3) {   /* 형식 다르면 */
+                continue;                              /* 건너뜀 */
+            }
+            if (strcmp(type, "wifi") != 0) {           /* WiFi 장치만 (p2p·이더넷 제외) */
+                continue;                              /* 건너뜀 */
+            }
+
+            /* operstate 는 AP 미접속이면 인터페이스가 켜져 있어도 "down" 이라 헷갈린다.
+               그래서 "켜져 있나(if)" 와 "AP 에 붙었나(carrier)" 를 나눠 보인다 (NM 과 무관한 커널 값) */
+            char cmd[96];                              /* 읽을 명령 */
+            char flags[16];                            /* 인터페이스 플래그 (예: 0x1003) */
+            char carrier[8];                           /* 1 = AP 접속, 0 = 미접속 */
+            snprintf(cmd, sizeof(cmd), "cat /sys/class/net/%s/flags 2>/dev/null", dev);     /* 플래그 파일 */
+            read_first_line(cmd, flags, sizeof(flags));                                     /* 없으면 "?" */
+            snprintf(cmd, sizeof(cmd), "cat /sys/class/net/%s/carrier 2>/dev/null", dev);   /* 꺼져 있으면 읽기 실패 */
+            read_first_line(cmd, carrier, sizeof(carrier));                                 /* 없으면 "?" */
+
+            const char *if_up = "?";                   /* 인터페이스 켜짐 여부 */
+            if (flags[0] != '?') {                     /* 읽었으면 */
+                if_up = (strtoul(flags, NULL, 16) & 0x1) ? "up" : "down";   /* IFF_UP 비트 */
+            }
+            const char *car = (carrier[0] == '1') ? "yes"   /* AP 에 붙음 */
+                            : (carrier[0] == '0') ? "no"    /* 켜져 있지만 미접속 */
+                            : "-";                          /* 인터페이스 꺼짐 — 값 없음 */
+
+            if (len < (int)sizeof(info)) {             /* 넘치지 않을 때만 덧붙임 */
+                len += snprintf(info + len, sizeof(info) - len, " %s=%s if=%s carrier=%s",
+                                dev, state, if_up, car);
+            }
+            wifi_devs++;                               /* 셈 */
+        }
+        pclose(fp);                                    /* 닫기 */
+    }
+    if (wifi_devs == 0 && len < (int)sizeof(info)) {   /* NM 이 없거나 WiFi 장치를 모름 */
+        snprintf(info + len, sizeof(info) - len, " (no wifi device in nmcli)");
+    }
+
+    mvprintw(TUI_NM_ROW, 0, "%s", info);               /* 2행에 출력 */
+    clrtoeol();                                        /* 이전 긴 문구 잔상 제거 */
+}
 
 /*
  * 세기 내림차순으로 정렬된 목록에서 WIFI_SIGNAL_FLOOR 이상인 앞부분 개수.
@@ -130,12 +260,32 @@ static int scan_wifi(Wifi *wifis)
      */
     memset(wifis, 0, sizeof(Wifi) * WIFI_SCAN_MAX);
 
-    int system_result =
-        system("wpa_cli scan > /dev/null 2>&1");
+    /*
+     * N46 — 예전에는 system() 의 실행 실패(-1)만 봐서 스캔이 거부돼도(FAIL)
+     * 이전 결과를 새 결과처럼 읽었다. 이제 응답을 읽어 OK 일 때만 진행한다.
+     * FAIL-BUSY 는 다른 스캔(NetworkManager 등)이 이미 도는 중이라 결과가 곧 갱신되므로 허용한다
+     */
+    FILE *scan_fp = popen("wpa_cli scan 2>/dev/null", "r");   /* 스캔 요청 */
+    if (scan_fp == NULL) {                                    /* 실행 실패 */
+        return -1;                                            /* 스캔 실패 */
+    }
 
-    if (system_result == -1) {
-        fprintf(stderr, "wpa_cli scan execution failed\n");
-        return -1;
+    char reply[64] = {0};                                     /* 응답 한 줄 */
+    int scan_ok = 0;                                          /* OK 를 받았는지 */
+    while (fgets(reply, sizeof(reply), scan_fp) != NULL) {
+        if (strncmp(reply, "Selected interface", 18) == 0) {  /* -i 없이 부르면 붙는 머리줄 */
+            continue;                                         /* 건너뜀 */
+        }
+        if (strncmp(reply, "OK", 2) == 0 ||                   /* 스캔 시작됨 */
+            strncmp(reply, "FAIL-BUSY", 9) == 0) {            /* 이미 스캔 중 */
+            scan_ok = 1;                                      /* 진행 */
+        }
+        break;                                                /* 응답은 한 줄 */
+    }
+    pclose(scan_fp);                                          /* 닫기 */
+
+    if (!scan_ok) {                                           /* FAIL·무응답 */
+        return -1;                                            /* 스캔 실패 — 전송 안 함 */
     }
 
     /* Wi-Fi 스캔 완료 대기 */
@@ -212,7 +362,7 @@ static int scan_wifi(Wifi *wifis)
         print_count = WIFI_CONTEXT_NEEDED;
     }
 
-    mvprintw(1,
+    mvprintw(TUI_WIFI_HEADER_ROW,                      /* 1 → 2 (상태 줄 자리 비움) */
              0,
              "============================== [WIFI] ==============================");
 
@@ -570,8 +720,29 @@ int main(void)
         /* 스캔 전에 만료 설정을 다시 건다. 결과는 0행 오른쪽에 표시 */
         mvprintw(0, 50, "bss_exp=1 %s", set_bss_expiration() ? "OK  " : "FAIL");
 
-        int wifi_count =
-            scan_wifi(wifis);
+        /* N46 — 무선을 측정할 수 있을 때만 스캔·전송한다. 아니면 안 보내 90초 뒤 CONTEXT_TIMEOUT */
+        int state = query_wpa_state();                 /* 0 가능 / -1 응답 없음 / -2 꺼짐 */
+        const char *status;                            /* 상태 줄 문구 (ncurses 와이드 미지원이라 영어) */
+        int wifi_count;                                /* 스캔 결과 개수, 실패면 -1 */
+
+        if (state == -2) {                             /* 무선 꺼짐 */
+            status = "RADIO OFF - not sending";        /* 표시 */
+            wifi_count = -1;                           /* 실패 경로로 */
+        } else if (state == -1) {                      /* wpa_supplicant 응답 없음 */
+            status = "wpa: no interface - not sending";   /* NM 이 인터페이스를 빼거나 wpa_supplicant 가 없음 */
+            wifi_count = -1;                           /* 실패 경로로 */
+        } else {
+            wifi_count = scan_wifi(wifis);             /* 스캔 */
+            status = (wifi_count < 0)
+                ? "scan failed - not sending"          /* 스캔 거부·결과 없음 */
+                : "scanning";                          /* 정상 */
+        }
+
+        mvprintw(TUI_STATUS_ROW, 0, "iface %s  wpa_state=%s: %s",   /* 상태 줄 */
+                 wifi_iface, wifi_state, status);
+        clrtoeol();                                    /* 이전 긴 문구 잔상 제거 */
+        draw_nm_info();                                /* NM·링크 상태 줄 (표시만) */
+        refresh();                                     /* 반영 */
 
         if (wifi_count < 0) {
             /*
@@ -597,6 +768,12 @@ int main(void)
                      consecutive_scan_failures);
 
             clrtoeol();
+
+            /* N46 — 보내지 않는 목록이 화면에 남아 정상처럼 보이지 않게 목록 영역을 지운다 */
+            for (int row = TUI_WIFI_LIST_ROW; row <= TUI_WIFI_LIST_ROW + WIFI_CONTEXT_NEEDED; row++) {
+                move(row, 0);                          /* 줄 처음 */
+                clrtoeol();                            /* 지움 */
+            }
             refresh();
         } else {
             /* 복구되었으면 실패 표시를 지운다. */
