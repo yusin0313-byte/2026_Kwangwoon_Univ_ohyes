@@ -238,11 +238,13 @@ static int keep_device(struct udev_device *device)
     return strcmp(sub, "sound") == 0;
 }
 
-static void init_scanning(struct udev *udev)
+/* 현재 장치를 udev 로 전부 훑어 표에 넣는다. 0 성공, -1 실패(열거 불가).
+   verbose = 0 이면 [init] 줄을 안 찍는다 — 10초마다 다시 열거할 때 터미널 도배 방지 */
+static int init_scanning(struct udev *udev, int verbose)
 {
     struct udev_enumerate *enumerate = udev_enumerate_new(udev);
     if (!enumerate) {
-        return;
+        return -1;                                         /* 열거 객체 못 만듦 — 측정 불가 (N47) */
     }
 
     udev_enumerate_add_match_subsystem(enumerate, "usb");
@@ -250,7 +252,10 @@ static void init_scanning(struct udev *udev)
     udev_enumerate_add_match_subsystem(enumerate, "drm");
     udev_enumerate_add_match_subsystem(enumerate, "input");
     udev_enumerate_add_match_subsystem(enumerate, "sound");
-    udev_enumerate_scan_devices(enumerate);
+    if (udev_enumerate_scan_devices(enumerate) < 0) {      /* 열거 실패 */
+        udev_enumerate_unref(enumerate);                   /* 해제 */
+        return -1;                                         /* 측정 불가 — 빈 표를 보내면 "장치 없음" 이 된다 */
+    }
 
     struct udev_list_entry *list = udev_enumerate_get_list_entry(enumerate);
     struct udev_list_entry *entry;
@@ -276,13 +281,48 @@ static void init_scanning(struct udev *udev)
         extract_id(device, model, serial, name);
         dev_table_add(path, sub, model, serial, name);
 
-        printf("[init] sub=\"%s\" name=\"%s\" model=\"%s\" serial=\"%s\" | count=%d\n",
-            sub, name, model, serial, dev_table_count);
+        if (verbose) {                                     /* 시작할 때만 출력 */
+            printf("[init] sub=\"%s\" name=\"%s\" model=\"%s\" serial=\"%s\" | count=%d\n",
+                sub, name, model, serial, dev_table_count);
+        }
 
         udev_device_unref(device);
     }
 
     udev_enumerate_unref(enumerate);
+    return 0;                                              /* 성공 */
+}
+
+/*
+ * N47 — 표를 비우고 다시 열거한다. 0 성공, -1 실패.
+ * 이벤트(add/remove)만 믿으면 두 경우에 표가 굳는다:
+ *   ① 모니터·프로젝터 — 커넥터에 add/remove 가 안 오고 그래픽카드의 change 만 온다
+ *   ② 이벤트 유실 — netlink 버퍼가 넘치면 놓친 변화가 영영 반영 안 된다
+ * 실패하면 옛 표를 되돌려 둔다(이벤트 경로는 계속 쓰게). 호출자는 실패면 보내지 않는다
+ */
+static int rescan_table(struct udev *udev)
+{
+    static DevEntry old[DEVICE_MAX];                       /* 옛 표 (스택 대신 static — 크다) */
+    int old_count = dev_table_count;                       /* 옛 개수 */
+    memcpy(old, dev_table, sizeof(DevEntry) * old_count);  /* 옛 표 보관 */
+
+    dev_table_count = 0;                                   /* 표 비움 */
+    if (init_scanning(udev, 0) < 0) {                      /* 조용히 다시 열거 */
+        memcpy(dev_table, old, sizeof(DevEntry) * old_count);   /* 실패 — 옛 표 복원 */
+        dev_table_count = old_count;                       /* 개수 복원 */
+        return -1;                                         /* 실패 알림 */
+    }
+
+    /* 다시 열거하면 connected_at 이 지금 시각으로 찍힌다 — 같은 syspath 면 옛 값 유지 */
+    for (int i = 0; i < dev_table_count; i++) {            /* 새 표 각 항목 */
+        for (int j = 0; j < old_count; j++) {              /* 옛 표에서 찾기 */
+            if (strcmp(dev_table[i].syspath, old[j].syspath) == 0) {   /* 같은 장치 */
+                dev_table[i].info.connected_at = old[j].info.connected_at;   /* 처음 본 시각 유지 */
+                break;                                     /* 다음 항목 */
+            }
+        }
+    }
+    return 0;                                              /* 성공 */
 }
 
 int main(void)
@@ -322,19 +362,26 @@ int main(void)
         return 1;
     }
 
-    init_scanning(udev);
-    send_table();
+    if (init_scanning(udev, 1) == 0) {                     /* 시작 열거 성공했을 때만 */
+        send_table();                                      /* 전송 */
+    } else {
+        fprintf(stderr, "udev enumerate failed - retrying every 10 s\n");   /* 실패 — 주기 재열거가 재시도 */
+    }
 
     time_t last_periodic_send = time(NULL);
 
     while (1) {
-        /* 장치 변경 이벤트가 없어도 10초마다 현재 목록을 재전송한다. */
+        /* 장치 변경 이벤트가 없어도 10초마다 현재 목록을 재전송한다.
+           N47 — 보내기 전에 다시 열거해 놓친 변화(모니터·이벤트 유실)를 바로잡고,
+           열거에 실패하면 보내지 않는다 → 30초 뒤 CONTEXT_TIMEOUT (빈 표로 "없음" 판정 방지) */
         time_t now = time(NULL);
         if (now != (time_t)-1 &&
             (last_periodic_send == (time_t)-1 ||
              now < last_periodic_send ||
              difftime(now, last_periodic_send) >= 10.0)) {
-            send_table();
+            if (rescan_table(udev) == 0) {                 /* 다시 열거 성공 */
+                send_table();                              /* 전송 */
+            }
             last_periodic_send = now;
         }
 
@@ -344,18 +391,30 @@ int main(void)
             continue;
         }
 
+        const char *action = udev_device_get_action(device);
+        const char *sub = udev_device_get_subsystem(device);
+
+        /* N47 — 모니터 연결·해제는 그래픽카드(card0)의 change 로만 온다.
+           card0 은 status 속성이 없어 keep_device() 에서 걸러지므로 그 전에 본다 → 즉시 재열거 */
+        if (action && sub && strcmp(action, "change") == 0 && strcmp(sub, "drm") == 0) {
+            if (rescan_table(udev) == 0) {                 /* 커넥터 status 다시 읽음 */
+                send_table();                              /* 바로 반영 */
+                printf("[change] drm rescan | count=%d\n", dev_table_count);   /* 한 줄 기록 */
+            }
+            udev_device_unref(device);                     /* 해제 */
+            continue;                                      /* 다음 이벤트 */
+        }
+
         if (!keep_device(device)) {
             udev_device_unref(device);
             continue;
         }
 
-        const char *action = udev_device_get_action(device);
         if (!action || (strcmp(action, "add") != 0 && strcmp(action, "remove") != 0)) {
             udev_device_unref(device);
             continue;
         }
 
-        const char *sub = udev_device_get_subsystem(device);
         const char *path = udev_device_get_syspath(device);
         char model[64];
         char serial[64];
