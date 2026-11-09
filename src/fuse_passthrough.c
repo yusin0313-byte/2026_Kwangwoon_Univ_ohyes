@@ -134,6 +134,10 @@ static char log_path[PATH_MAX] = "fuse_log.txt";
 /* 정책 원문과 항목별 판정은 민감하고 양이 많다. 기본 감사 로그에는 오류·차단·문맥
    변경만 남기고, 원인이 필요할 때만 환경 변수로 상세 추적을 켠다. */
 static int policy_trace_enabled = 0;
+/* 빈도 높은 콜백(getattr·open·read·write 등)의 성공 줄 기록 여부.
+   기본 꺼짐 — 한 줄마다 fopen/fclose 를 해서 콜백당 시스템 콜이 3~4번 늘어난다.
+   CAAFS_LOG_SUCCESS=1 이면 예전처럼 남긴다. 실패·차단 줄은 이 값과 무관하게 항상 남는다. */
+static int success_log_enabled = 0;
 static int readdir_profile_enabled = 0;
 static int policy_cache_enabled = 1;
 static int policy_cache_profile_enabled = 0;
@@ -153,8 +157,10 @@ static void init_policy_runtime_options(void)
     const char *cache = getenv("CAAFS_POLICY_CACHE");
     const char *cache_profile = getenv("CAAFS_POLICY_CACHE_PROFILE");
     const char *generation_file = getenv("CAAFS_POLICY_GENERATION_FILE");
+    const char *success_log = getenv("CAAFS_LOG_SUCCESS");
 
     policy_trace_enabled = trace != NULL && strcmp(trace, "1") == 0;
+    success_log_enabled = success_log != NULL && strcmp(success_log, "1") == 0;
     readdir_profile_enabled = profile != NULL && strcmp(profile, "1") == 0;
     policy_cache_enabled = cache == NULL || strcmp(cache, "0") != 0;
     policy_cache_profile_enabled =
@@ -201,7 +207,8 @@ static void init_log_path(void)
     }
 }
 
-static void write_log(const char *fmt, ...)
+/* 로그 한 줄을 fuse_log.txt 에 덧붙인다. 가변 인자는 호출자가 va_list 로 넘긴다. */
+static void vwrite_log(const char *fmt, va_list ap)
 {
     FILE *fp = fopen(log_path, "a");
 
@@ -239,13 +246,43 @@ static void write_log(const char *fmt, ...)
         fprintf(fp, "[TIME_ERROR] pid = %d ", pid);
     }
 
-    va_list ap;
-    va_start(ap, fmt);
     vfprintf(fp, fmt, ap);
-    va_end(ap);
 
     fprintf(fp, "\n");
     fclose(fp);
+}
+
+/* 항상 남기는 로그(실패·차단·상태 변경 등) */
+static void write_log(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vwrite_log(fmt, ap);
+    va_end(ap);
+}
+
+/* 빈도 높은 콜백의 성공 줄 전용. 꺼져 있으면 fopen 전에 돌아간다. */
+static void write_success_log(const char *fmt, ...)
+{
+    if (!success_log_enabled) {
+        return;
+    }
+
+    va_list ap;
+    va_start(ap, fmt);
+    vwrite_log(fmt, ap);
+    va_end(ap);
+}
+
+static void log_result(const char *op, const char *path, int result);
+
+/* log_result 의 빈도 높은 콜백판 — 실패는 항상, 성공은 플래그가 켜졌을 때만 남긴다. */
+static void log_op_result(const char *op, const char *path, int result)
+{
+    if (result >= 0 && !success_log_enabled) {
+        return;
+    }
+    log_result(op, path, result);
 }
 
 static void log_result(const char *op, const char *path, int result)
@@ -1001,6 +1038,17 @@ static unsigned long policy_cache_lru_clock;
 static char observed_policy_generation_token[128];
 static bool observed_policy_generation_initialized;
 
+/* 마지막으로 내용을 읽은 토큰 파일의 신원. 그 파일을 연 fd 를 닫지 않고 보관해
+   inode 가 해제되지 않게 한다 — 그래야 inode 번호가 재사용되지 않아
+   "stat 이 같다 = 교체되지 않았다" 가 성립한다. 전부 policy_generation_file_lock 안에서만 만진다. */
+static int observed_generation_fd = -1;
+static struct stat observed_generation_stat;
+static bool observed_generation_present;      /* 지난번에 토큰 파일이 있었나 */
+static bool observed_generation_ready = true; /* 지난번 판단: UPDATING 이 아니었나 */
+/* 토큰 파일 내용을 실제로 읽은 횟수(느린 경로). 정책 저장 횟수 수준이면 정상이다.
+   프로파일 여부와 무관하게 센다 — 테스트가 "다시 안 읽었다" 를 확인하는 데 쓴다. */
+static unsigned long generation_file_reads;
+
 static void policy_cache_count(_Atomic unsigned long *counter)
 {
     if (policy_cache_profile_enabled) {
@@ -1169,6 +1217,7 @@ static void policy_cache_destroy(void)
         write_log("[POLICY_CACHE_PROFILE] node_hits=%lu node_misses=%lu "
                   "route_hits=%lu route_misses=%lu invalidations=%lu "
                   "evictions=%lu xattr_size=%lu xattr_read=%lu parsed_lines=%lu "
+                  "generation_reads=%lu "
                   "memory_limit=%u node_limit=%d route_limit=%d",
                   atomic_load(&policy_cache_counters.node_hits),
                   atomic_load(&policy_cache_counters.node_misses),
@@ -1179,6 +1228,7 @@ static void policy_cache_destroy(void)
                   atomic_load(&policy_cache_counters.xattr_size_lookups),
                   atomic_load(&policy_cache_counters.xattr_value_reads),
                   atomic_load(&policy_cache_counters.parsed_lines),
+                  generation_file_reads,
                   POLICY_CACHE_MEMORY_LIMIT,
                   POLICY_NODE_CACHE_MAX_ENTRIES,
                   POLICY_ROUTE_CACHE_MAX_ENTRIES);
@@ -1192,37 +1242,99 @@ static void policy_cache_destroy(void)
         policy_route_cache_clear_locked(i);
     }
     pthread_mutex_unlock(&policy_cache_lock);
+
+    /* 보관하던 토큰 파일 fd 를 닫는다. 닫으면 그 inode 번호가 재사용될 수 있으므로
+       기억한 신원도 버려, 다음 확인은 반드시 내용을 다시 읽게 한다. */
+    pthread_mutex_lock(&policy_generation_file_lock);
+    if (observed_generation_fd >= 0) {
+        close(observed_generation_fd);
+        observed_generation_fd = -1;
+    }
+    observed_generation_present = false;
+    observed_policy_generation_initialized = false;
+    pthread_mutex_unlock(&policy_generation_file_lock);
 }
 
 /* The API writes a new opaque token after committing an xattr update.  Reading
  * it at resolve boundaries gives the next completed API request a happens-after
- * invalidation without caching a security decision indefinitely. */
+ * invalidation without caching a security decision indefinitely.
+ *
+ * 판정마다 불린다. 평소에는 stat 1번으로 "토큰 파일이 교체됐나" 만 보고, 교체됐을 때만
+ * 내용을 읽어 지난번 토큰과 비교한다(토큰 형식·비교 의미는 이전과 같다). 쓰는 쪽은
+ * 임시 파일 + rename 으로 교체하므로 갱신마다 inode 가 바뀐다. 마지막으로 읽은 파일의 fd 를
+ * 보관해 그 inode 번호가 재사용되지 않게 한다(observed_generation_fd). */
+static bool generation_stat_same(const struct stat *a, const struct stat *b)
+{
+    /* inode 가 같아도 제자리 덮어쓰기(printf > 파일)면 size·시각이 바뀐다 */
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+           a->st_size == b->st_size &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+           a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+           a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
+           a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
 static bool policy_cache_sync_external_generation(void)
 {
     if (!policy_cache_enabled) {
         return false;
     }
 
-    char token[sizeof(observed_policy_generation_token)] = {0};
     pthread_mutex_lock(&policy_generation_file_lock);
-    int fd = open(policy_generation_file, O_RDONLY | O_CLOEXEC);
+
+    /* 1) 빠른 경로: 지난번에 읽은 그 파일 그대로인지 stat 으로만 본다 */
+    struct stat current;
+    bool present;
+    if (stat(policy_generation_file, &current) == 0) {
+        present = true;
+    } else if (errno == ENOENT) {
+        present = false;
+    } else {
+        /* If the explicit invalidation source cannot be checked, bypass the
+         * persistent cache for this decision rather than risk stale policy. */
+        pthread_mutex_unlock(&policy_generation_file_lock);
+        return false;
+    }
+
+    if (observed_policy_generation_initialized &&
+        present == observed_generation_present &&
+        (!present || generation_stat_same(&current, &observed_generation_stat))) {
+        bool remembered_ready = observed_generation_ready;
+        pthread_mutex_unlock(&policy_generation_file_lock);
+        return remembered_ready;
+    }
+
+    /* 2) 느린 경로: 처음이거나 교체됨 → 내용을 읽는다 */
+    generation_file_reads++;
+    char token[sizeof(observed_policy_generation_token)] = {0};
+    int fd = -1;
+    struct stat opened;
+    memset(&opened, 0, sizeof(opened));
+
+    if (present) {
+        fd = open(policy_generation_file, O_RDONLY | O_CLOEXEC);
+        if (fd < 0 && errno != ENOENT) {
+            pthread_mutex_unlock(&policy_generation_file_lock);
+            return false;
+        }
+        /* fd < 0 && ENOENT: stat 과 open 사이에 지워졌다 → "파일 없음" 으로 처리 */
+    }
 
     if (fd >= 0) {
-        ssize_t length = read(fd, token, sizeof(token) - 1);
-        int saved_errno = errno;
-        close(fd);
-
+        /* stat 과 open 사이에 교체됐을 수 있으므로, 실제로 읽는 파일의 신원을 fstat 으로 잡는다 */
+        ssize_t length = -1;
+        if (fstat(fd, &opened) == 0) {
+            length = read(fd, token, sizeof(token) - 1);
+        }
         if (length < 0) {
+            /* 신원을 갱신하지 않으므로 다음 호출도 느린 경로로 다시 시도한다(fail-close 유지) */
+            int saved_errno = errno;
+            close(fd);
             errno = saved_errno;
             pthread_mutex_unlock(&policy_generation_file_lock);
             return false;
         }
         token[length] = '\0';
-    } else if (errno != ENOENT) {
-        /* If the explicit invalidation source cannot be checked, bypass the
-         * persistent cache for this decision rather than risk stale policy. */
-        pthread_mutex_unlock(&policy_generation_file_lock);
-        return false;
     }
 
     if (!observed_policy_generation_initialized) {
@@ -1241,6 +1353,19 @@ static bool policy_cache_sync_external_generation(void)
      * If it crashes in between, persistent reuse stays disabled indefinitely;
      * that failure mode is slower but cannot retain an old authorization. */
     bool ready = strncmp(token, "UPDATING:", strlen("UPDATING:")) != 0;
+
+    /* 3) 신원 교체: 옛 fd 를 닫고 방금 읽은 파일의 fd 를 보관한다.
+       새 fd 를 먼저 쥔 상태라 옛 inode 번호가 지금 읽은 파일에 재사용됐을 수는 없다. */
+    if (observed_generation_fd >= 0) {
+        close(observed_generation_fd);
+    }
+    observed_generation_fd = fd;                 /* 파일이 없으면 -1 */
+    observed_generation_present = (fd >= 0);
+    if (fd >= 0) {
+        observed_generation_stat = opened;
+    }
+    observed_generation_ready = ready;
+
     pthread_mutex_unlock(&policy_generation_file_lock);
     return ready;
 }
@@ -2392,7 +2517,7 @@ static int caf_getattr(const char *path,
 
     result = 0;
 
-    log_result("getattr", path, result);
+    log_op_result("getattr", path, result);    /* 성공 줄 — 기본 꺼짐 */
 
     return result;
 }
@@ -2440,7 +2565,7 @@ static int caf_opendir(const char *path,
 
     closedir(directory);
 
-    log_result("opendir", path, 0);
+    log_op_result("opendir", path, 0);         /* 성공 줄 — 기본 꺼짐 */
 
     return 0;
 }
@@ -3068,7 +3193,7 @@ static int caf_open(const char *path,
 
     open_notify(path);                         /* 누가 열었는지 external_app 에 알린다(deny 시 창 닫기용) */
 
-    write_log("op=open path=%s flags=%d result=0",
+    write_success_log("op=open path=%s flags=%d result=0",   /* 기본 꺼짐 */
               path,
               fi->flags);
 
@@ -3151,7 +3276,7 @@ static int caf_read(const char *path,
         return error_result;
     }
 
-    write_log("op=read path=%s size=%zu offset=%ld result=%zd",
+    write_success_log("op=read path=%s size=%zu offset=%ld result=%zd",   /* 기본 꺼짐 */
               path,
               size,
               (long)offset,
@@ -3211,7 +3336,7 @@ static int caf_write(const char *path,
         return error_result;
     }
 
-    write_log("op=write path=%s size=%zu offset=%ld result=%zd",
+    write_success_log("op=write path=%s size=%zu offset=%ld result=%zd",   /* 기본 꺼짐 */
               path,
               size,
               (long)offset,
@@ -3358,7 +3483,7 @@ static int caf_release(const char *path,
         result = 0;
     }
 
-    log_result("release", path, result);
+    log_op_result("release", path, result);    /* 실패만 항상, 성공은 기본 꺼짐 */
 
     return result;
 }
@@ -3440,11 +3565,21 @@ static int caf_getxattr(const char *path,
         }
     }
 
-    write_log("op=getxattr path=%s name=%s size=%zu result=%zd",
-              path,
-              name,
-              size,
-              result);
+    /* 성공과 -ENODATA(그 xattr 없음 — 정책 없는 파일에서 흔한 정상 응답)는 기본 꺼짐,
+       그 밖의 실패만 항상 남긴다. */
+    if (result >= 0 || result == -ENODATA) {
+        write_success_log("op=getxattr path=%s name=%s size=%zu result=%zd",
+                          path,
+                          name,
+                          size,
+                          result);
+    } else {
+        write_log("op=getxattr path=%s name=%s size=%zu result=%zd",
+                  path,
+                  name,
+                  size,
+                  result);
+    }
 
     return (int)result;
 }
@@ -3504,10 +3639,17 @@ static int caf_listxattr(const char *path,
         }
     }
 
-    write_log("op=listxattr path=%s size=%zu result=%zd",
-              path,
-              size,
-              result);
+    if (result >= 0) {                          /* 성공 줄 — 기본 꺼짐 */
+        write_success_log("op=listxattr path=%s size=%zu result=%zd",
+                          path,
+                          size,
+                          result);
+    } else {
+        write_log("op=listxattr path=%s size=%zu result=%zd",
+                  path,
+                  size,
+                  result);
+    }
 
     return (int)result;
 }

@@ -868,12 +868,14 @@ if prepare_fixtures; then
     fi
     pause
 
+    # 성공한 open·read 줄은 기본으로 안 남는다(CAAFS_LOG_SUCCESS=1 일 때만).
+    # 그래서 항상 남는 [BLOCK] 줄로 기록·한글을 함께 확인한다.
     ask 4 "로그에 조작 기록이 남는다" \
         "위 명령으로 로그 끝부분을 본다" \
-        "op=open, [BLOCK] 같은 줄이 보인다" || true
+        "deny_대상.txt 의 [BLOCK] op=open 줄이 보인다" || true
 
     ask 4 "한글 파일명이 안 깨진다" \
-        "같은 로그에서 '한글파일.txt' 와 '04_한글이름' 을 찾는다" \
+        "같은 [BLOCK] 줄에서 'deny_대상.txt' 를 찾는다" \
         "이름이 그대로 읽힌다 (\\xEC\\x95\\x88 같은 게 아니라)" || true
 else
     auto_result 4 "로그 확인" "SKIP" "$MOUNT 가 마운트돼 있지 않다"

@@ -630,6 +630,104 @@ static void test_generation_read_failure_retries_uncached(void)
     policy_cache_invalidate("generation_failure_test_cleanup");
 }
 
+/* 토큰 파일을 rename 없이 제자리에 덮어쓴다(inode 유지). size·시각 비교로 잡히는지 보려는 용도 */
+static void overwrite_generation_token_in_place(const char *token)
+{
+    int fd = open(policy_generation_file, O_WRONLY | O_TRUNC);
+    assert(fd >= 0);
+    assert(write(fd, token, strlen(token)) == (ssize_t)strlen(token));
+    assert(close(fd) == 0);
+}
+
+/* 토큰 파일이 그대로면 판정마다 stat 만 하고 내용을 다시 읽지 않는다 */
+static void test_generation_unchanged_file_is_not_reread(void)
+{
+    physical_path(policy_generation_file, "/policy-generation");
+    publish_generation_token("COMMITTED:steady\n");
+    assert(policy_cache_sync_external_generation());
+
+    unsigned long reads = generation_file_reads;
+    unsigned long generation = atomic_load(&policy_generation);
+    for (int i = 0; i < 5; i++) {
+        assert(policy_cache_sync_external_generation());
+    }
+    assert(generation_file_reads == reads);
+    assert(atomic_load(&policy_generation) == generation);
+}
+
+/* 같은 길이의 다른 토큰으로 rename 교체해도 다음 확인에서 무효화된다.
+   (보관 fd 가 옛 inode 를 쥐고 있어 새 파일은 반드시 다른 inode 다) */
+static void test_generation_same_length_replacement_invalidates(void)
+{
+    physical_path(policy_generation_file, "/policy-generation");
+    publish_generation_token("COMMITTED:aaaa\n");
+    assert(policy_cache_sync_external_generation());
+    unsigned long reads = generation_file_reads;
+    unsigned long generation = atomic_load(&policy_generation);
+
+    publish_generation_token("COMMITTED:bbbb\n");
+    assert(policy_cache_sync_external_generation());
+    assert(generation_file_reads == reads + 1);
+    assert(atomic_load(&policy_generation) > generation);
+
+    /* 같은 내용으로 다시 교체하면 읽기는 하지만 무효화는 하지 않는다(이전과 같은 의미) */
+    generation = atomic_load(&policy_generation);
+    publish_generation_token("COMMITTED:bbbb\n");
+    assert(policy_cache_sync_external_generation());
+    assert(atomic_load(&policy_generation) == generation);
+}
+
+/* UPDATING 상태로 남으면(쓰는 중 크래시) 다시 읽지 않고도 계속 "캐시 안 씀" 이다 */
+static void test_generation_updating_stays_uncached(void)
+{
+    physical_path(policy_generation_file, "/policy-generation");
+    publish_generation_token("UPDATING:cccc\n");
+    assert(!policy_cache_sync_external_generation());
+
+    unsigned long reads = generation_file_reads;
+    assert(!policy_cache_sync_external_generation());
+    assert(!policy_cache_sync_external_generation());
+    assert(generation_file_reads == reads);
+
+    publish_generation_token("COMMITTED:cccc\n");
+    assert(policy_cache_sync_external_generation());
+}
+
+/* 제자리 덮어쓰기(길이가 다름)도 size 비교로 잡힌다 */
+static void test_generation_in_place_overwrite_is_detected(void)
+{
+    physical_path(policy_generation_file, "/policy-generation");
+    publish_generation_token("COMMITTED:dd\n");
+    assert(policy_cache_sync_external_generation());
+    unsigned long generation = atomic_load(&policy_generation);
+
+    overwrite_generation_token_in_place("COMMITTED:dddddddd\n");
+    assert(policy_cache_sync_external_generation());
+    assert(atomic_load(&policy_generation) > generation);
+}
+
+/* 토큰 파일이 없어지면 한 번 읽고(빈 토큰으로 무효화), 계속 없으면 다시 읽지 않는다 */
+static void test_generation_missing_file_is_remembered(void)
+{
+    physical_path(policy_generation_file, "/policy-generation");
+    publish_generation_token("COMMITTED:eeee\n");
+    assert(policy_cache_sync_external_generation());
+    unsigned long generation = atomic_load(&policy_generation);
+
+    assert(unlink(policy_generation_file) == 0);
+    assert(policy_cache_sync_external_generation());
+    assert(atomic_load(&policy_generation) > generation);
+
+    unsigned long reads = generation_file_reads;
+    assert(policy_cache_sync_external_generation());
+    assert(generation_file_reads == reads);
+
+    /* 다시 생기면 읽는다. main 끝의 unlink 를 위해 파일을 남겨 둔다 */
+    publish_generation_token("COMMITTED:ffff\n");
+    assert(policy_cache_sync_external_generation());
+    assert(generation_file_reads == reads + 1);
+}
+
 static void test_cache_hit_and_disabled_results_are_identical(void)
 {
     make_directory("/cache_equivalence");
@@ -1208,6 +1306,11 @@ int main(void)
     test_rename_over_unprotected_target_adds_nothing();
     test_external_generation_invalidates_next_access();
     test_generation_read_failure_retries_uncached();
+    test_generation_unchanged_file_is_not_reread();
+    test_generation_same_length_replacement_invalidates();
+    test_generation_updating_stays_uncached();
+    test_generation_in_place_overwrite_is_detected();
+    test_generation_missing_file_is_remembered();
     test_cache_hit_and_disabled_results_are_identical();
     test_cache_capacity_boundaries();
     test_policy_cache_parse_boundaries();

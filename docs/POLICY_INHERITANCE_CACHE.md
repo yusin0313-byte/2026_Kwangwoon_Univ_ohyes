@@ -65,6 +65,11 @@ lock을 사용해 정책 쓰기 구간을 직렬화한다. 이 writer들과 데�
 2. writer가 xattr을 추가·수정·삭제한다.
 3. writer가 `COMMITTED:<token>`을 atomic replace로 게시하고 lock을 해제한다.
 
+게시는 반드시 **임시 파일에 쓴 뒤 `rename`으로 교체**한다(2026-11-09 변경·우분투 확인(`make test-c` 통과) — 데몬은 판정마다
+`stat` 만 하고 `(dev, ino, size, mtime, ctime)` 이 바뀌었을 때만 내용을 읽는다. 마지막으로 읽은 파일의 fd 를
+보관해 inode 번호 재사용을 막는다. 제자리 덮어쓰기는 size·시각으로만 잡혀 같은 길이를 1~4ms 안에 다시 쓰면 놓칠 수 있다.
+확인은 `make test-c` 의 `test_generation_*`).
+
 데몬은 `UPDATING`을 보면 영구 캐시를 우회한다. writer가 중간에 실패하거나 종료되어도
 오래된 판정을 재사용하지 않고 느린 xattr 직접 조회 경로에 머무는 fail-safe 방식이다.
 QA와 성능 실행기는 각 실행별 generation 파일을 데몬과 공유하고 fixture xattr 변경
