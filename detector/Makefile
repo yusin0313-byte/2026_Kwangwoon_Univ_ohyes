@@ -1,6 +1,7 @@
 CC:=gcc
 CFLAGS := -Wall -I../include $(shell pkg-config --cflags gio-2.0 libudev)
-LDFLAGS := -lncurses $(shell pkg-config --libs gio-2.0)
+# ncursesw(와이드 문자판) — 한글 BT 이름·SSID 를 TUI 에 그리려면 필요하다
+LDFLAGS := -lncursesw $(shell pkg-config --libs gio-2.0)
 LDFLAGS_UDEV := $(shell pkg-config --libs libudev)
 
 SRCS := bt_detector_dbus.c

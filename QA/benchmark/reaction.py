@@ -19,7 +19,7 @@ QA-RUN:   python3 QA/benchmark/reaction.py check
   external_app 에 팝업을 보내는데 빈도 제한이 없어, 해제를 기다리는 동안 팝업이 쏟아진다.
   stat 의 숨김 판정도 open 과 같은 정책 평가(그 순간의 공유 메모리 스냅샷)를 탄다.
 - 시각은 Enter 를 누른 순간(t0)과 판정이 뒤집힌 첫 stat(t1). 사람 반응 오차(~0.3초)는
-  WiFi 15초·BT 60초 주기에 비해 작다. USB 는 오차가 상대적으로 크니 여러 번 한다.
+  WiFi 15초·BT 20초 만료에 비해 작다. USB 는 오차가 상대적으로 크니 여러 번 한다.
 - 50ms 간격으로 본다 — 해상도 50ms.
 
 결과: QA/.artifacts/benchmark/reaction/reaction.csv (실행할 때마다 이어 쓴다)
@@ -52,7 +52,7 @@ AXES = ("wifi", "bt", "process", "network", "device")
 # 코드에서 계산한 감지 지연(2026-10-19 확인). report 가 실측과 나란히 보여 준다.
 EXPECTED = {
     "wifi": "약 0~20초 (15초 주기 + 스캔 내 5초 대기, wifi_detector.c:36,142)",
-    "bt": "사라짐 약 60~70초 (EXPIRE_SEC 60 + 10초 타이머) / 나타남 미확인",
+    "bt": "사라짐 약 20~30초 (EXPIRE_SEC 20 + 10초 타이머) / 나타남 미확인",
     "process": "약 0~1초 (1초 주기, process_detector.c:230)",
     "network": "gw·subnet·vpn 약 0~30초 (30초 주기)",
     "device": "약 0~1초 (udev 이벤트, 0.1초 폴링)",

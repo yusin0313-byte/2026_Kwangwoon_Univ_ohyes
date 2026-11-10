@@ -1,9 +1,9 @@
 /*
  * QA-LEVEL: L0
- * QA-WHAT:  감지기의 순수 로직 (PID 필터·신호 정렬·MAC 변환)
+ * QA-WHAT:  감지기의 순수 로직 (PID 필터·신호 정렬·MAC 변환·SSID 이스케이프 해제)
  * QA-NEEDS: 빌드만
  * QA-RUN:   make test-c
- * QA-COVERS: C3 C5 C7 C9 C11
+ * QA-COVERS: C3 C5 C7 C9 C11 C18
  */
 #include <assert.h>
 #include <stdio.h>
@@ -85,6 +85,53 @@ static void test_default_route_parser(void)
         interface, sizeof(interface)) == -1);
 }
 
+/* wpa_cli SSID 이스케이프 해제 — 한글 SSID 가 \xNN 으로 오는 것을 원래 바이트로 */
+static void test_ssid_unescape(void)
+{
+    char ssid[33] = {0};   /* Wifi.ssid 와 같은 크기 */
+
+    /* 한글: "연구실" = UTF-8 ec97b0 eab5ac ec8ba4 (9바이트) */
+    assert(detector_unescape_ssid("\\xec\\x97\\xb0\\xea\\xb5\\xac\\xec\\x8b\\xa4",
+                                  ssid, sizeof(ssid)) == 9);
+    assert(strcmp(ssid, "\xec\x97\xb0\xea\xb5\xac\xec\x8b\xa4") == 0);   /* "연구실" */
+
+    /* ASCII 는 그대로, 대문자 16진도 받는다 */
+    assert(detector_unescape_ssid("Lab 5G", ssid, sizeof(ssid)) == 6);
+    assert(strcmp(ssid, "Lab 5G") == 0);
+    assert(detector_unescape_ssid("\\xEC\\x97\\xB0", ssid, sizeof(ssid)) == 3);
+    assert(strcmp(ssid, "\xec\x97\xb0") == 0);
+
+    /* printf_encode 의 나머지 이스케이프 */
+    assert(detector_unescape_ssid("a\\\\b\\\"c\\td", ssid, sizeof(ssid)) == 7);
+    assert(strcmp(ssid, "a\\b\"c\td") == 0);
+
+    /* 틀린 이스케이프는 글자 그대로 */
+    assert(detector_unescape_ssid("\\xZ1", ssid, sizeof(ssid)) == 4);
+    assert(strcmp(ssid, "\\xZ1") == 0);
+    assert(detector_unescape_ssid("end\\x4", ssid, sizeof(ssid)) == 6);
+    assert(strcmp(ssid, "end\\x4") == 0);
+    assert(detector_unescape_ssid("tail\\", ssid, sizeof(ssid)) == 5);
+    assert(strcmp(ssid, "tail\\") == 0);
+    assert(detector_unescape_ssid("\\q", ssid, sizeof(ssid)) == 2);
+    assert(strcmp(ssid, "\\q") == 0);
+
+    /* 32바이트 SSID 를 \xNN 128자로 받아도 ssid[33] 에 꼭 맞는다 */
+    char escaped[129] = {0};
+    for (int i = 0; i < 32; i++) memcpy(escaped + i * 4, "\\x41", 4);   /* 'A' × 32 */
+    assert(detector_unescape_ssid(escaped, ssid, sizeof(ssid)) == 32);
+    assert(strlen(ssid) == 32 && ssid[31] == 'A');
+
+    /* 출력 버퍼가 작으면 넘치지 않고 멈춘다 */
+    char small[4] = {0};
+    assert(detector_unescape_ssid("abcdef", small, sizeof(small)) == 3);
+    assert(strcmp(small, "abc") == 0);
+
+    /* 인자 오류 */
+    assert(detector_unescape_ssid(NULL, ssid, sizeof(ssid)) == -1);
+    assert(detector_unescape_ssid("a", NULL, sizeof(ssid)) == -1);
+    assert(detector_unescape_ssid("a", ssid, 0) == -1);
+}
+
 int main(void)
 {
     test_process_id_filter();
@@ -92,6 +139,7 @@ int main(void)
     test_bluez_mac_conversion();
     test_device_deduplication_rules();
     test_default_route_parser();
+    test_ssid_unescape();
     puts("PASS: detector pure-logic tests");
     return 0;
 }

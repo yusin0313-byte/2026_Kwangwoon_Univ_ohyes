@@ -13,10 +13,15 @@
 #include <sys/timerfd.h>
 
 #include <ncurses.h>
+#include <locale.h>     /* setlocale — 한글 SSID 를 TUI 에 그리기 위해 */
 
 #include "caafs_socket.h"
 #include "caafs_struct.h"
 #include "tail_latency_trace.h"
+#include "detector_utils.h"   /* detector_unescape_ssid() */
+
+/* wpa_cli 가 이스케이프한 SSID 를 받을 임시 버퍼 — 32바이트가 전부 \xNN 이면 128자 */
+#define WIFI_SSID_ESCAPED_LEN 128
 
 /*
  * 화면 배치(행 번호). 주변 WiFi 목록이 2행부터 최대 WIFI_CONTEXT_NEEDED 줄을
@@ -331,13 +336,17 @@ static int scan_wifi(Wifi *wifis)
         memset(&ap, 0, sizeof(ap));
 
         int frequency = 0;
+        char ssid_escaped[WIFI_SSID_ESCAPED_LEN + 1] = {0};   /* \xNN 형태 그대로 */
 
         int parsed = sscanf(line,
-                            "%17s %d %d %*s %32[^\n]",
+                            "%17s %d %d %*s %128[^\n]",
                             ap.bssid,
                             &frequency,
                             &ap.signal,
-                            ap.ssid);
+                            ssid_escaped);
+
+        /* \xec\x98\x81 → 원래 UTF-8 바이트(한글). ssid[33] 에 최대 32바이트 */
+        detector_unescape_ssid(ssid_escaped, ap.ssid, sizeof(ap.ssid));
 
         /*
          * BSSID, 주파수, 신호 세기까지 읽힌 경우 저장한다.
@@ -420,9 +429,11 @@ static int get_connected_wifi(Wifi *out)
                    "%17s",
                    out->bssid);
         } else if (strncmp(line, "ssid=", 5) == 0) {
-            sscanf(line + 5,
-                   "%32[^\n]",
-                   out->ssid);
+            /* 스캔 목록과 같이 이스케이프된 채로 받아 원래 바이트로 푼다 */
+            char ssid_escaped[WIFI_SSID_ESCAPED_LEN + 1] = {0};
+            if (sscanf(line + 5, "%128[^\n]", ssid_escaped) == 1) {
+                detector_unescape_ssid(ssid_escaped, out->ssid, sizeof(out->ssid));
+            }
         } else if (strncmp(line,
                            "wpa_state=COMPLETED",
                            19) == 0) {
@@ -674,6 +685,7 @@ int main(void)
 
     uint64_t expiration_count = 0;
 
+    setlocale(LC_ALL, "");   /* initscr 전에 — UTF-8 로케일이어야 ncursesw 가 한글을 그린다 */
     initscr();
     noecho();
 

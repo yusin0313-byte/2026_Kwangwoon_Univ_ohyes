@@ -9,7 +9,8 @@ PKG_MODULES := gio-2.0 fuse3
 CFLAGS := -Wall -g -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -Iinclude $(shell pkg-config --cflags $(PKG_MODULES))
 
 # [링커 플래그 분리]
-LDFLAGS_CTX  := -lpthread -lncurses -lrt $(shell pkg-config --libs gio-2.0)
+# 수집기 TUI 는 ncursesw(와이드 문자판) — 한글 이름·SSID 표시용
+LDFLAGS_CTX  := -lpthread -lncursesw -lrt $(shell pkg-config --libs gio-2.0)
 LDFLAGS_FUSE := -lpthread -lrt $(shell pkg-config --libs fuse3)
 
 # [소스 및 오브젝트]

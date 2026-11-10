@@ -35,6 +35,15 @@ static char adapter_modalias[64] = "";             /* USB 제조사·제품 번�
 static int tui_started = 0;                        /* initscr() 뒤면 1 — stderr 출력이 화면을 깨므로 안 찍음 */
 #define BT_DBUS_TIMEOUT_MS 2000                    /* 동기 호출 상한 2초 (기본 -1 은 25초라 타이머가 멈춤) */
 
+/* N49 — BlueZ 는 Discovering=yes 인데 컨트롤러가 광고 보고를 멈추는 경우가 있다(2026-11-10 VM 실측).
+   Discovering 만 보면 "주변에 아무도 없음" 을 계속 보내게 되므로, 실제 기기 이벤트가 끊긴 시간을 따로 잰다 */
+#define BT_SILENCE_SEC 30                          /* 탐색 중인데 이 시간 동안 기기 이벤트 0 이면 정체 */
+#define BT_POWER_CYCLE_MIN_SEC 300                 /* 전원 껐다 켜기 최소 간격 (연결 기기가 끊기므로) */
+static time_t last_scan_event = 0;                 /* 마지막 Device1 측정 이벤트 시각 (0 = 기준 없음) */
+static int silence_stage = 0;                      /* 0 정상, 1 이상 = 정체 복구 중 */
+static time_t stage_at = 0;                        /* 마지막 복구 시도 시각 */
+static time_t last_power_cycle = 0;                /* 마지막 전원 껐다 켠 시각 */
+
 static int aggregator_sock_fd = -1;
 static struct sockaddr_un addr;
 
@@ -42,6 +51,8 @@ static int scan_connected(void);                   /* 0 성공, -1 실패 */
 static gchar *find_adapter_path(GDBusConnection *connection);           /* 어댑터 경로 찾기 */
 static int query_adapter_state(gboolean *powered, gboolean *discovering); /* 0 성공, -1 실패 */
 static int start_discovery(void);                  /* 0 성공, -1 실패 */
+static void stop_discovery(void);                  /* N49 — 실패 무시 */
+static int set_adapter_powered(gboolean on);       /* N49 — 0 성공, -1 실패 */
 
 static int set_socket(void)
 {
@@ -234,20 +245,50 @@ static gboolean on_timer(gpointer user_data)
 
     if (query_adapter_state(&powered, &discovering) < 0) {   /* 조회 실패 = 어댑터 없음 */
         table_size = 0;                                /* 측정 불가 — 목록 버림 */
+        last_scan_event = 0;                           /* N49 — 탐색 재개 때부터 다시 셈 */
         g_free(adapter_path);                          /* 옛 경로 해제 */
         adapter_path = find_adapter_path(conn);        /* 다시 꽂으면 hci1 일 수 있어 다시 찾음 */
         adapter_status = "NOT FOUND - not sending";    /* 화면 표시 */
     } else if (!powered) {                             /* 전원 꺼짐 (bluetoothctl power off·rfkill) */
         table_size = 0;                                /* 측정 불가 — 목록 버림 */
+        last_scan_event = 0;                           /* N49 — 탐색 재개 때부터 다시 셈 */
         adapter_status = "POWERED OFF - not sending";  /* 화면 표시 */
     } else if (!discovering) {                         /* 켜졌는데 탐색 멈춤 (다시 켬·bluetoothd 재시작) */
         table_size = 0;                                /* 멈춰 있던 동안의 목록 버림 */
+        last_scan_event = 0;                           /* N49 — 탐색 재개 때부터 다시 셈 */
         adapter_status = (start_discovery() == 0)      /* 탐색 재시작 시도 */
             ? "discovery restarted - sending from next tick"   /* 성공 — 다음 주기부터 전송 */
             : "discovery retry failed - not sending";          /* 실패 — 다음 주기에 또 시도 */
     } else {                                           /* 켜짐 + 탐색 중 */
-        adapter_status = "discovering";                /* 화면 표시 */
-        send_bt = 1;                                   /* 정상 — 전송 */
+        time_t t0 = time(NULL);                        /* 지금 */
+        if (last_scan_event == 0) {                    /* 탐색 막 확인 — 여기서부터 셈 */
+            last_scan_event = t0;
+        }
+        if (t0 - last_scan_event < BT_SILENCE_SEC) {   /* 기기 이벤트 들어오는 중 = 정상 */
+            silence_stage = 0;                         /* 복구 단계 초기화 */
+            adapter_status = "discovering";            /* 화면 표시 */
+            send_bt = 1;                               /* 정상 — 전송 */
+        } else {                                       /* N49 — Discovering 인데 보고 0 = 측정 불가 */
+            table_size = 0;                            /* 목록 버림, 전송 안 함 → 30초 뒤 CONTEXT_TIMEOUT */
+            if (silence_stage == 0) {                  /* 1차: 탐색 껐다 다시 걸기 */
+                stop_discovery();                      /* 이미 탐색 중이면 Start 가 무시되므로 먼저 끔 */
+                start_discovery();                     /* 다시 시작 */
+                silence_stage = 1;
+                stage_at = t0;
+                adapter_status = "NO EVENTS 30s - scan restarted, not sending";
+            } else if (t0 - stage_at >= BT_SILENCE_SEC /* 1차 뒤에도 30초 조용 */
+                    && (last_power_cycle == 0
+                        || t0 - last_power_cycle >= BT_POWER_CYCLE_MIN_SEC)) {   /* 5분 간격 제한 */
+                set_adapter_powered(FALSE);            /* 2차: 전원 껐다 켜기 (실측 복구 방법) */
+                set_adapter_powered(TRUE);             /* 다음 주기에 !discovering 분기가 탐색을 다시 건다 */
+                last_power_cycle = t0;
+                silence_stage = 2;
+                stage_at = t0;
+                adapter_status = "NO EVENTS - power cycled, not sending";
+            } else {                                   /* 대기 중 (다음 복구까지) */
+                adapter_status = "NO EVENTS - not sending";
+            }
+        }
     }
 
     time_t now = time(NULL);
@@ -433,6 +474,7 @@ static void on_interfaces_added(GDBusConnection *connection, const gchar *sender
         g_variant_unref(iface_dict);
         return;
     }
+    last_scan_event = time(NULL);                  /* N49 — 기기 발견 = 스캔 살아 있음 */
 
     gchar mac[18] = {0};
     extract_mac(path, mac, sizeof(mac));
@@ -479,6 +521,7 @@ static void on_properties_changed(GDBusConnection *connection, const gchar *send
 
     GVariant *rssi_value = g_variant_lookup_value(changed, "RSSI", NULL);
     if (rssi_value) {
+        last_scan_event = time(NULL);              /* N49 — RSSI 수신 = 스캔 살아 있음 (임계 필터 전) */
         gchar mac[18] = {0};
         char name[BT_NAME_SIZE] = {0};
 
@@ -614,6 +657,38 @@ static int query_adapter_state(gboolean *powered, gboolean *discovering)
     }
     g_variant_unref(props);                                    /* 해제 */
     g_variant_unref(reply);                                    /* 해제 */
+    return 0;                                                  /* 성공 */
+}
+
+/* N49 — 탐색 중지 (bluetoothctl scan off 와 같음). 정체 1차 복구에서 다시 걸기 전에 끈다.
+   이미 멈춰 있으면 BlueZ 가 오류를 주지만 곧 다시 시작하므로 무시한다 */
+static void stop_discovery(void)
+{
+    GError *err = NULL;                                        /* 호출 오류 */
+    GVariant *ret = g_dbus_connection_call_sync(conn,
+        "org.bluez", adapter_path, "org.bluez.Adapter1", "StopDiscovery",
+        NULL, NULL,                                            /* 인자·응답 없음 */
+        G_DBUS_CALL_FLAGS_NONE, BT_DBUS_TIMEOUT_MS, NULL, &err);   /* 2초 상한 */
+    if (ret) g_variant_unref(ret);                             /* 빈 응답 해제 */
+    if (err) g_error_free(err);                                /* 실패 무시 */
+}
+
+/* N49 — 어댑터 전원 설정 (bluetoothctl power off/on 과 같음). 정체 2차 복구용.
+   연결된 BT 기기가 끊기므로 BT_POWER_CYCLE_MIN_SEC 간격으로만 부른다 */
+static int set_adapter_powered(gboolean on)
+{
+    GError *err = NULL;                                        /* 호출 오류 */
+    GVariant *ret = g_dbus_connection_call_sync(conn,
+        "org.bluez", adapter_path,
+        "org.freedesktop.DBus.Properties", "Set",              /* 속성 하나 설정 */
+        g_variant_new("(ssv)", "org.bluez.Adapter1", "Powered",
+            g_variant_new_boolean(on)),                        /* Powered = on */
+        NULL, G_DBUS_CALL_FLAGS_NONE, BT_DBUS_TIMEOUT_MS, NULL, &err);   /* 2초 상한 */
+    if (ret) g_variant_unref(ret);                             /* 빈 응답 해제 */
+    if (err) {                                                 /* 권한 없음·어댑터 없음 등 */
+        g_error_free(err);                                     /* 오류 해제 */
+        return -1;                                             /* 실패 — 다음 5분 뒤 재시도 */
+    }
     return 0;                                                  /* 성공 */
 }
 

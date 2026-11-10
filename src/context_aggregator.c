@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 
 #include <stdarg.h>   /* tui_line() 의 가변 인자 */
+#include <locale.h>   /* setlocale — 한글 BT 이름·SSID 를 TUI 에 그리기 위해 */
 
 #include "context_aggregator.h"
 #include "shm_context.h"
@@ -754,6 +755,7 @@ int main(void)
 
     struct epoll_event events[10];
 
+    setlocale(LC_ALL, "");   /* initscr 전에 — UTF-8 로케일이어야 ncursesw 가 한글을 그린다 */
     initscr();
     noecho();
     curs_set(0);

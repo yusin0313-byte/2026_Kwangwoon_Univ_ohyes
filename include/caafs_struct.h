@@ -14,7 +14,10 @@
 #define MAX_CONNECTED_BT 8
 #define MAX_BT_SHOW 10
 #define BT_NAME_SIZE 248
-#define EXPIRE_SEC 60
+/* BT 기기를 이 시간(초) 동안 못 보면 표에서 뺀다.
+   전송 타이머 10초보다 길어야 한 주기 누락으로 안 빠진다.
+   사라짐 반영 = EXPIRE_SEC + 0~10초 */
+#define EXPIRE_SEC 20
 #define RSSI_THRESHOLD -80
 
 typedef struct
